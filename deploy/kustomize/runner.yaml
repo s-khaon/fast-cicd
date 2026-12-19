@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: Apache-2.0
+# M1 构建 Runner：rootless BuildKit，pull 模型领取控制面任务。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fast-cicd-runner
+  labels:
+    app.kubernetes.io/name: fast-cicd
+    app.kubernetes.io/instance: fast-cicd
+    app.kubernetes.io/part-of: fast-cicd
+    app.kubernetes.io/component: runner
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fast-cicd
+      app.kubernetes.io/instance: fast-cicd
+      app.kubernetes.io/component: runner
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fast-cicd
+        app.kubernetes.io/instance: fast-cicd
+        app.kubernetes.io/part-of: fast-cicd
+        app.kubernetes.io/component: runner
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        # rootless BuildKit 的 --oci-worker-no-process-sandbox 需要 Unconfined。
+        seccompProfile:
+          type: Unconfined
+      containers:
+        - name: runner
+          image: ghcr.io/fast-cicd/fast-cicd-runner:0.1.0
+          command: ["/fast-cicd-runner"]
+          env:
+            - name: FAST_CICD_CONTROL_PLANE_URL
+              value: "http://fast-cicd.fast-cicd.svc"
+            - name: FAST_CICD_RUNNER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: fast-cicd-app
+                  key: runner-token
+            - name: FAST_CICD_RUNNER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: FAST_CICD_RUNNER_WORKDIR
+              value: "/tmp/fast-cicd-runner"
+            - name: FAST_CICD_MAX_SNAPSHOT_BYTES
+              value: "209715200"
+            - name: FAST_CICD_REGISTRY_INSECURE
+              value: "false"
+            - name: FAST_CICD_LOG_LEVEL
+              value: "info"
+            - name: HTTP_PROXY
+              value: ""
+            - name: HTTPS_PROXY
+              value: ""
+            - name: NO_PROXY
+              value: "localhost,127.0.0.1,.svc,.cluster.local"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            - name: work
+              mountPath: /tmp
+      volumes:
+        - name: work
+          emptyDir:
+            sizeLimit: 10Gi

@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: Apache-2.0
+{{- if eq .Values.runner.mode "internal" }}
+{{- $controlPlane := default (printf "http://%s.%s.svc" (include "fast-cicd.fullname" .) .Release.Namespace) .Values.runner.controlPlaneURL }}
+{{- $mirrors := list }}
+{{- range $host, $list := .Values.runner.mirrors }}
+{{- $mirrors = append $mirrors (printf "%s=%s" $host (join "|" $list)) }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "fast-cicd.fullname" . }}-runner
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fast-cicd.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+spec:
+  replicas: {{ .Values.runner.replicas }}
+  selector:
+    matchLabels:
+      {{- include "fast-cicd.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: runner
+  template:
+    metadata:
+      labels:
+        {{- include "fast-cicd.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: runner
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        # rootless BuildKit 的 --oci-worker-no-process-sandbox 需要 Unconfined。
+        seccompProfile:
+          type: Unconfined
+      containers:
+        - name: runner
+          image: "{{ .Values.runner.image.repository }}:{{ default .Chart.AppVersion .Values.runner.image.tag }}"
+          imagePullPolicy: {{ .Values.runner.image.pullPolicy }}
+          command: ["/fast-cicd-runner"]
+          env:
+            - name: FAST_CICD_CONTROL_PLANE_URL
+              value: {{ $controlPlane | quote }}
+            - name: FAST_CICD_RUNNER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "fast-cicd.secretName" . }}
+                  key: runner-token
+            - name: FAST_CICD_RUNNER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: FAST_CICD_RUNNER_WORKDIR
+              value: /tmp/fast-cicd-runner
+            - name: FAST_CICD_RUNNER_POLL_INTERVAL
+              value: {{ .Values.runner.pollInterval | quote }}
+            - name: FAST_CICD_MAX_SNAPSHOT_BYTES
+              value: {{ .Values.config.maxSnapshotBytes | quote }}
+            - name: FAST_CICD_REGISTRY_INSECURE
+              value: {{ .Values.runner.insecureRegistry | quote }}
+            - name: FAST_CICD_REGISTRY_MIRRORS
+              value: {{ join ";" $mirrors | quote }}
+            - name: FAST_CICD_LOG_LEVEL
+              value: {{ .Values.config.logLevel | quote }}
+            - name: HTTP_PROXY
+              value: {{ .Values.runner.env.httpProxy | quote }}
+            - name: HTTPS_PROXY
+              value: {{ .Values.runner.env.httpsProxy | quote }}
+            - name: http_proxy
+              value: {{ .Values.runner.env.httpProxy | quote }}
+            - name: https_proxy
+              value: {{ .Values.runner.env.httpsProxy | quote }}
+            - name: NO_PROXY
+              value: {{ .Values.runner.env.noProxy | quote }}
+            - name: no_proxy
+              value: {{ .Values.runner.env.noProxy | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.runner.resources | nindent 12 }}
+          volumeMounts:
+            - name: work
+              mountPath: /tmp
+      volumes:
+        - name: work
+          emptyDir:
+            sizeLimit: {{ .Values.runner.cache.emptyDirSizeLimit }}
+{{- end }}

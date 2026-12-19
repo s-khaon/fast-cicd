@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fast-cicd
+  labels:
+    app.kubernetes.io/name: fast-cicd
+    app.kubernetes.io/instance: fast-cicd
+    app.kubernetes.io/part-of: fast-cicd
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fast-cicd
+      app.kubernetes.io/instance: fast-cicd
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fast-cicd
+        app.kubernetes.io/instance: fast-cicd
+        app.kubernetes.io/part-of: fast-cicd
+    spec:
+      serviceAccountName: fast-cicd
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: migrate
+          image: ghcr.io/fast-cicd/fast-cicd:0.1.0
+          command: ["/fast-cicd", "migrate"]
+          env: &appEnv
+            - name: FAST_CICD_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: fast-cicd-app
+                  key: database-url
+            - name: FAST_CICD_MASTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: fast-cicd-app
+                  key: master-key
+            - name: FAST_CICD_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: fast-cicd-app
+                  key: session-secret
+            - name: FAST_CICD_BOOTSTRAP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: fast-cicd-app
+                  key: bootstrap-password
+            - name: FAST_CICD_BOOTSTRAP_EMAIL
+              valueFrom:
+                configMapKeyRef:
+                  name: fast-cicd
+                  key: FAST_CICD_BOOTSTRAP_EMAIL
+            - name: FAST_CICD_RUNNER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: fast-cicd-app
+                  key: runner-token
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+      containers:
+        - name: control-plane
+          image: ghcr.io/fast-cicd/fast-cicd:0.1.0
+          command: ["/fast-cicd"]
+          args: ["serve"]
+          ports:
+            - name: http
+              containerPort: 8080
+          env: *appEnv
+          envFrom:
+            - configMapRef:
+                name: fast-cicd
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fast-cicd
+  labels:
+    app.kubernetes.io/name: fast-cicd
+    app.kubernetes.io/instance: fast-cicd
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+  selector:
+    app.kubernetes.io/name: fast-cicd
+    app.kubernetes.io/instance: fast-cicd
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: fast-cicd
+  labels:
+    app.kubernetes.io/name: fast-cicd
+    app.kubernetes.io/instance: fast-cicd
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: fast-cicd.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: fast-cicd
+                port:
+                  name: http

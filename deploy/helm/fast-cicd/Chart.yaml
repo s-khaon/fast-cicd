@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v2
+name: fast-cicd
+description: fast-cicd 控制面、构建 Runner 与 K3s 部署执行（安装不依赖 Docker）
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.27.0-0"
+home: https://github.com/fast-cicd/fast-cicd
+sources:
+  - https://github.com/fast-cicd/fast-cicd
+keywords:
+  - cicd
+  - k3s
+  - kubernetes
+  - delivery
