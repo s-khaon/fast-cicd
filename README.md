@@ -3,7 +3,7 @@
 给「已经有 Dockerfile 和 K3s、发布还在手写 YAML」的小团队，一条 15 分钟跑通的路径：
 **接仓库 → 构建镜像 → AI 补全 AppSpec → 人工确认 → 部署到指定 namespace → 一键回滚。**
 
-当前版本 **0.1.0**（首个开源 MVP）· Apache-2.0 · Go 1.25 · K3s ≥ v1.27
+当前版本 **0.1.1**（首个开源 MVP）· Apache-2.0 · Go 1.25 · K3s ≥ v1.27
 
 ![架构](docs/assets/architecture.svg)
 
@@ -73,7 +73,7 @@ fast-cicd 把这条链路收进一个自托管平台：**平台不安装/不升�
 ```bash
 # 1. 安装（首次安装会生成主密钥、会话密钥、数据库密码、Runner 令牌与管理员初始密码）
 helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
-  --version 0.1.0 \
+  --version 0.1.1 \
   --namespace fast-cicd --create-namespace \
   --set ingress.host=fast-cicd.example.com
 
@@ -90,10 +90,10 @@ kubectl -n fast-cicd get secret fast-cicd-app \
 
 ```bash
 # 1. 构建并推送两个镜像（只有这一步需要 Docker/BuildKit）
-docker build -t registry.example.com/fast-cicd/fast-cicd:0.1.0 .
-docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:0.1.0 .
-docker push registry.example.com/fast-cicd/fast-cicd:0.1.0
-docker push registry.example.com/fast-cicd/fast-cicd-runner:0.1.0
+docker build -t registry.example.com/fast-cicd/fast-cicd:0.1.1 .
+docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:0.1.1 .
+docker push registry.example.com/fast-cicd/fast-cicd:0.1.1
+docker push registry.example.com/fast-cicd/fast-cicd-runner:0.1.1
 
 # 2. 安装（示例 values 只使用保留域名，按需替换）
 helm install fast-cicd ./deploy/helm/fast-cicd \

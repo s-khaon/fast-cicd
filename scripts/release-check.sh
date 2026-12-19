@@ -73,15 +73,17 @@ fi
 # 5. 清单
 if command -v helm >/dev/null 2>&1; then
   helm lint deploy/helm/fast-cicd >/dev/null && info "helm lint 通过" || err "helm lint 失败"
-  helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd >/dev/null \
+  helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0 >/dev/null \
     && info "helm template 通过" || err "helm template 失败"
 else
   warn "未安装 helm，跳过 chart 校验"
 fi
 if command -v kubectl >/dev/null 2>&1; then
-  kubectl kustomize deploy/kustomize >/dev/null && info "kustomize 通过" || err "kustomize 失败"
+  kubectl kustomize deploy/kustomize >/dev/null && info "kustomize 通过（kubectl）" || err "kustomize 失败"
+elif command -v kustomize >/dev/null 2>&1; then
+  kustomize build deploy/kustomize >/dev/null && info "kustomize 通过（kustomize）" || err "kustomize 失败"
 else
-  warn "未安装 kubectl，跳过 kustomize 校验"
+  warn "未安装 kubectl/kustomize，跳过 kustomize 校验"
 fi
 
 # 6. SPDX 与密钥扫描

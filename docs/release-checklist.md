@@ -1,11 +1,11 @@
 # 发布前检查清单
 
-适用版本：v0.1.0。自动检查：`bash scripts/release-check.sh`；人工检查按下表逐项确认。
+适用版本：v0.1.1。自动检查：`bash scripts/release-check.sh`；人工检查按下表逐项确认。
 
 ## 1. 版本与产物
 
-- [ ] `VERSION`、`Makefile`、`deploy/helm/fast-cicd/Chart.yaml`、`cmd/*/main.go`、`Dockerfile*`、`deploy/kustomize/kustomization.yaml` 均为 `0.1.0`
-- [ ] `CHANGELOG.md` 的 `0.1.0` 段落完整，日期正确
+- [ ] `VERSION`、`Makefile`、`deploy/helm/fast-cicd/Chart.yaml`、`cmd/*/main.go`、`Dockerfile*`、`deploy/kustomize/kustomization.yaml` 均为 `0.1.1`
+- [ ] `CHANGELOG.md` 的 `0.1.1` 段落完整，日期正确
 - [ ] `README.md`、`docs/*.md` 中的版本号、镜像 tag、chart 版本一致
 - [ ] `helm lint`、`helm template`、`kubectl kustomize` 通过
 - [ ] `go test ./...` 与 PostgreSQL 集成测试通过；CI 的 race 任务通过
@@ -51,9 +51,9 @@
 ## 6. 供应链与发布流水线
 
 - [ ] `.goreleaser.yaml` 可生成 linux/darwin/windows × amd64/arm64 二进制、`checksums.txt` 与 SBOM
-- [ ] `.github/workflows/release.yml` 在测试 tag 上跑通（建议先 `v0.1.0-rc.1`）
-- [ ] Release 附件包含 `checksums.txt`、各平台二进制、`fast-cicd-0.1.0.tgz`
-- [ ] 镜像 `ghcr.io/<owner>/<repo>:0.1.0` 与 `-runner:0.1.0` 为多架构，带 SBOM/Provenance
+- [ ] `.github/workflows/release.yml` 在测试 tag 上跑通（建议先 `v0.1.1-rc.1`）
+- [ ] Release 附件包含 `checksums.txt`、各平台二进制、`fast-cicd-0.1.1.tgz`
+- [ ] 镜像 `ghcr.io/<owner>/<repo>:0.1.1` 与 `-runner:0.1.1` 为多架构，带 SBOM/Provenance
 - [ ] Helm chart 推送 `oci://ghcr.io/<owner>/charts/fast-cicd`
 - [ ] `sha256sum -c checksums.txt` 校验通过
 - [ ] （建议，后续版本）cosign 签名与 attestation
@@ -77,12 +77,12 @@
 bash scripts/release-check.sh
 
 # 2. 打标签（DCO 不适用于 tag；确保 main 已合并）
-git tag -a v0.1.0 -m "fast-cicd v0.1.0"
-git push origin v0.1.0
+git tag -a v0.1.1 -m "fast-cicd v0.1.1"
+git push origin v0.1.1
 
 # 3. 等待 release workflow 完成，检查 draft release 附件与镜像
-gh release view v0.1.0 --json assets
-docker buildx imagetools inspect ghcr.io/<owner>/<repo>:0.1.0
+gh release view v0.1.1 --json assets
+docker buildx imagetools inspect ghcr.io/<owner>/<repo>:0.1.1
 
 # 4. 发布 draft release，更新 CHANGELOG 链接与公告
 ```

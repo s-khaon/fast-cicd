@@ -5,6 +5,28 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-19
+
+控制台视觉重做，对齐交互原型；API 契约、元素 ID 与业务逻辑保持不变。
+
+### Changed
+
+- 新增应用外壳：深色侧栏分区导航、56–58px 顶栏、空间切换、移动端横向导航。
+- 重做登录页：左侧品牌与能力说明、右侧登录卡片，桌面与移动端分别适配。
+- 统一设计语言：卡片、表格、表单、按钮、状态徽章、证据/校验列表、日志与代码块、空状态与错误态。
+- 响应式适配 1440 桌面、平板折叠侧栏与 390 手机，表格横向滚动、表单单列、日志自适应。
+- 部署状态改为语义徽章（成功/失败/回滚/进行中），构建与 AppSpec 状态同步徽章化。
+- 版本升级为 `0.1.1`（`VERSION`、二进制、Chart、kustomize、Dockerfile 与文档示例）。
+
+### Notes
+
+- 未引入 CDN、外部字体或内联脚本/样式，继续满足 `style-src 'self'` 与 `script-src 'self'`。
+- 图标全部为内联 SVG；无新增图片资源。
+- 未修改任何 API、数据模型、迁移或部署/回滚逻辑。
+
+[Unreleased]: https://github.com/s-khaon/fast-cicd/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.1
+
 ## [0.1.0] - 2026-12-18
 
 首个开源版本（MVP），覆盖 M0–M3 的完整链路：接入 → 构建 → AI AppSpec → 人工确认 → K3s 部署 → 回滚。
@@ -46,5 +68,4 @@
 - 仓库不含真实密钥、内网地址或 kubeconfig；示例统一使用 `example.com`、`198.51.100.0/24` 与 `<CHANGE_ME_...>`。
 - 全历史 gitleaks 零命中；CI 持续校验。
 
-[Unreleased]: https://github.com/fast-cicd/fast-cicd/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/fast-cicd/fast-cicd/releases/tag/v0.1.0
+[0.1.0]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.0

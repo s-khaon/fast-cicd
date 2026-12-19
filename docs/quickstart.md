@@ -18,7 +18,7 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 
 ```bash
 helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
-  --version 0.1.0 \
+  --version 0.1.1 \
   --namespace fast-cicd --create-namespace \
   --set ingress.host=fast-cicd.example.com
 ```
@@ -27,10 +27,10 @@ helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
 
 ```bash
 # 1. 构建并推送镜像（只在这一步需要 Docker/BuildKit）
-docker build -t registry.example.com/fast-cicd/fast-cicd:0.1.0 .
-docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:0.1.0 .
-docker push registry.example.com/fast-cicd/fast-cicd:0.1.0
-docker push registry.example.com/fast-cicd/fast-cicd-runner:0.1.0
+docker build -t registry.example.com/fast-cicd/fast-cicd:0.1.1 .
+docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:0.1.1 .
+docker push registry.example.com/fast-cicd/fast-cicd:0.1.1
+docker push registry.example.com/fast-cicd/fast-cicd-runner:0.1.1
 
 # 2. 安装
 helm install fast-cicd ./deploy/helm/fast-cicd \

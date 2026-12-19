@@ -35,7 +35,7 @@ spec:
           type: Unconfined
       containers:
         - name: runner
-          image: ghcr.io/fast-cicd/fast-cicd-runner:0.1.0
+          image: ghcr.io/fast-cicd/fast-cicd-runner:0.1.1
           command: ["/fast-cicd-runner"]
           env:
             - name: FAST_CICD_CONTROL_PLANE_URL

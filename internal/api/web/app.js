@@ -160,6 +160,7 @@ async function selectSpace(space) {
   $("#deploy-plan").disabled = true;
   $("#deployment-detail").hidden = true;
   $("#deployment-history").replaceChildren();
+  $("#deployment-status").className = "badge muted";
   $("#deployment-status").textContent = "尚未部署";
   output("已选择空间，加载凭证与 target…");
   await Promise.all([loadCredentials(), loadTargets(), loadAudit(), loadProjects()]);
@@ -441,7 +442,7 @@ function closeBuildStream() {
 function setBuildStatus(text, error = false) {
   const node = $("#build-status");
   node.textContent = text;
-  node.className = error ? "error" : "muted";
+  node.className = error ? "badge err" : "badge muted";
 }
 
 function appendBuildLine(line) {
@@ -507,7 +508,7 @@ async function triggerBuild(event) {
 function setSpecStatus(text, error = false) {
   const node = $("#spec-status");
   node.textContent = text;
-  node.className = error ? "error" : "muted";
+  node.className = error ? "badge err" : "badge muted";
 }
 
 function renderSpecEvidence(evidence) {
@@ -692,7 +693,7 @@ async function confirmSpec() {
     state.deployment = null;
     stopDeploymentPoll();
     $("#deployment-detail").hidden = true;
-    $("#deployment-status").textContent = "plan 已确认，可以部署";
+    setDeploymentStatus("plan 已确认，可以部署", "info");
     output({ plan: data.plan, state: data.state });
   } catch (err) {
     setSpecStatus(err.message, true);
@@ -711,6 +712,28 @@ function deploymentTerminal(status) {
   return status === "SUCCEEDED" || status === "FAILED" || status === "ROLLED_BACK";
 }
 
+function deploymentTone(status) {
+  switch (status) {
+    case "SUCCEEDED":
+      return "ok";
+    case "FAILED":
+      return "err";
+    case "ROLLED_BACK":
+      return "warn";
+    case "QUEUED":
+    case "DEPLOYING":
+      return "info";
+    default:
+      return "muted";
+  }
+}
+
+function setDeploymentStatus(text, tone = "muted") {
+  const node = $("#deployment-status");
+  node.textContent = text;
+  node.className = `badge ${tone}`;
+}
+
 function renderDeployment(data) {
   const dep = data.deployment || data;
   if (!dep || !dep.id) return;
@@ -720,8 +743,7 @@ function renderDeployment(data) {
   const error = dep.error_code ? ` · ${dep.error_code}: ${dep.error_detail || ""}` : "";
   const access = health.access_url ? ` · 访问地址 ${health.access_url}` : "";
   const dry = health.dry_run ? " · dry-run" : "";
-  $("#deployment-status").textContent = `${dep.status} · revision ${dep.revision}${dry}`;
-  $("#deployment-status").className = dep.status === "FAILED" ? "error" : "muted";
+  setDeploymentStatus(`${dep.status} · revision ${dep.revision}${dry}`, deploymentTone(dep.status));
   $("#deployment-meta").textContent =
     `deployment ${dep.id} · digest ${dep.image_digest} · namespace ${dep.namespace}${error}${access}`;
   const tbody = $("#deployment-pods tbody");
@@ -760,8 +782,7 @@ async function openDeployment(id) {
       state.deploymentTimer = setTimeout(() => pollDeployment(id), 2000);
     }
   } catch (err) {
-    $("#deployment-status").textContent = err.message;
-    $("#deployment-status").className = "error";
+    setDeploymentStatus(err.message, "err");
   }
 }
 
@@ -771,15 +792,13 @@ async function pollDeployment(id) {
     renderDeployment(data);
     if (deploymentTerminal(data.deployment.status)) {
       stopDeploymentPoll();
-      $("#deployment-status").className = "muted";
       await loadDeploymentHistory();
       return;
     }
     state.deploymentTimer = setTimeout(() => pollDeployment(id), 2000);
   } catch (err) {
     stopDeploymentPoll();
-    $("#deployment-status").textContent = err.message;
-    $("#deployment-status").className = "error";
+    setDeploymentStatus(err.message, "err");
   }
 }
 
@@ -812,8 +831,7 @@ async function deployCurrentPlan() {
   if (!state.plan) return;
   try {
     $("#deploy-plan").disabled = true;
-    $("#deployment-status").textContent = "正在部署…";
-    $("#deployment-status").className = "muted";
+    setDeploymentStatus("正在部署…", "info");
     const data = await api(`/plans/${state.plan.plan_hash}/deploy`, { method: "POST", body: {} });
     renderDeployment(data.deployment);
     await loadDeploymentHistory();
@@ -823,8 +841,7 @@ async function deployCurrentPlan() {
     }
     output({ deployment: data.deployment });
   } catch (err) {
-    $("#deployment-status").textContent = err.message;
-    $("#deployment-status").className = "error";
+    setDeploymentStatus(err.message, "err");
     $("#deploy-plan").disabled = false;
     output(err.message);
   }
@@ -846,8 +863,7 @@ async function rollbackCurrentDeployment() {
     }
     output({ rollback: data.deployment, previous_revision: data.previous_revision });
   } catch (err) {
-    $("#deployment-status").textContent = err.message;
-    $("#deployment-status").className = "error";
+    setDeploymentStatus(err.message, "err");
     output(err.message);
   }
 }
@@ -1019,6 +1035,32 @@ function bind() {
       setBuildStatus(err.message, true);
     }
   });
+
+  // 分区导航：点击后同步高亮（不做路由，仅滚动定位）。
+  for (const link of document.querySelectorAll(".nav-item, .mobile-nav a")) {
+    link.addEventListener("click", () => {
+      const href = link.getAttribute("href");
+      for (const item of document.querySelectorAll(".nav-item, .mobile-nav a")) {
+        item.classList.toggle("active", item.getAttribute("href") === href);
+      }
+    });
+  }
+
+  // 滚动时同步高亮当前分区。
+  if ("IntersectionObserver" in window) {
+    const links = [...document.querySelectorAll(".nav-item, .mobile-nav a")];
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const href = "#" + entry.target.id;
+          for (const item of links) item.classList.toggle("active", item.getAttribute("href") === href);
+        }
+      },
+      { rootMargin: "-90px 0px -65% 0px", threshold: 0 }
+    );
+    for (const section of document.querySelectorAll("main section[id]")) observer.observe(section);
+  }
 }
 
 bind();
