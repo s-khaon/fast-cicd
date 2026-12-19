@@ -16,7 +16,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -o /out/fast-cicd-runner ./cmd/runner
 
 # 复用 rootless BuildKit 镜像内的 buildkitd/buildctl 与 rootless 运行环境。
-FROM moby/buildkit:v0.18.2-rootless
+FROM moby/buildkit:v0.35.2-rootless
 USER root
 COPY --from=build /out/fast-cicd-runner /fast-cicd-runner
 RUN chmod 0755 /fast-cicd-runner
