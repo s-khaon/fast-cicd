@@ -61,13 +61,9 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           {
-            echo "app_tags<<EOF"
+            echo "tags<<EOF"
             echo "${IMAGE_REPO}:${GITHUB_REF_NAME}"
             [[ "${version}" == *-* ]] || echo "${IMAGE_REPO}:latest"
-            echo "EOF"
-            echo "runner_tags<<EOF"
-            echo "${IMAGE_REPO}-runner:${GITHUB_REF_NAME}"
-            [[ "${version}" == *-* ]] || echo "${IMAGE_REPO}-runner:latest"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
@@ -81,34 +77,15 @@ jobs:
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
             COMMIT=${{ github.sha }}
-          tags: ${{ steps.meta.outputs.app_tags }}
+          tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=Apache-2.0
           provenance: false
-      - name: build runner
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile.runner
-          platforms: linux/amd64,linux/arm64
-          push: true
-          build-args: |
-            VERSION=${{ steps.meta.outputs.version }}
-            COMMIT=${{ github.sha }}
-          tags: ${{ steps.meta.outputs.runner_tags }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.licenses=Apache-2.0
-          provenance: false
-      - name: verify pushed manifests
-        run: |
-          docker buildx imagetools inspect "${IMAGE_REPO}:${GITHUB_REF_NAME}"
-          docker buildx imagetools inspect "${IMAGE_REPO}-runner:${GITHUB_REF_NAME}"
+      - name: verify pushed manifest
+        run: docker buildx imagetools inspect "${IMAGE_REPO}:${GITHUB_REF_NAME}"
 
   chart:
     name: helm chart
