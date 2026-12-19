@@ -18,7 +18,7 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 
 ```bash
 helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
-  --version 0.1.1 \
+  --version 0.1.2 \
   --namespace fast-cicd --create-namespace \
   --set ingress.host=fast-cicd.example.com
 ```
@@ -27,10 +27,10 @@ helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
 
 ```bash
 # 1. 构建并推送镜像（只在这一步需要 Docker/BuildKit）
-docker build -t registry.example.com/fast-cicd/fast-cicd:0.1.1 .
-docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:0.1.1 .
-docker push registry.example.com/fast-cicd/fast-cicd:0.1.1
-docker push registry.example.com/fast-cicd/fast-cicd-runner:0.1.1
+docker build -t registry.example.com/fast-cicd/fast-cicd:0.1.2 .
+docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:0.1.2 .
+docker push registry.example.com/fast-cicd/fast-cicd:0.1.2
+docker push registry.example.com/fast-cicd/fast-cicd-runner:0.1.2
 
 # 2. 安装
 helm install fast-cicd ./deploy/helm/fast-cicd \
@@ -75,7 +75,7 @@ curl -fsS http://fast-cicd.example.com/api/v1/version
 ```bash
 # Helm：复用已有 Secret，不会轮换主密钥
 helm upgrade fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
-  --version 0.1.1 -n fast-cicd --reuse-values
+  --version 0.1.2 -n fast-cicd --reuse-values
 # 或本地 chart
 helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd \
   -f examples/helm/values-quickstart.yaml --reuse-values

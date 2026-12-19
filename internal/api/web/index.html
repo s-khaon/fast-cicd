@@ -6,10 +6,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>fast-cicd 控制台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f46e5'/%3E%3Ctext x='16' y='21' font-family='system-ui' font-size='12' font-weight='700' fill='white' text-anchor='middle'%3Efc%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
-  <!-- 登录页：左侧品牌与卖点，右侧登录卡片 -->
+  <!-- 登录 -->
   <div id="login-panel" class="login">
     <section class="login-left">
       <div class="login-brand">
@@ -22,27 +23,18 @@
       <div class="login-hero">
         <span class="eyebrow">K3s · Dockerfile · AI AppSpec</span>
         <h1>从仓库到<br><em>可回滚的部署</em>，<br>一条链路。</h1>
-        <p>
-          接入 GitHub、自建 GitLab 或服务器路径，用项目里的 Dockerfile 构建镜像，
-          由 AI 补全部署信息，人工确认后发布到指定 namespace。
-        </p>
+        <p>接入 GitHub、自建 GitLab 或服务器路径，用项目里的 Dockerfile 构建镜像，由 AI 补全部署信息，人工确认后发布到指定 namespace。</p>
         <div class="login-points">
           <div class="login-point">
-            <span class="lp-ic" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 4v5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V7l7-4z"/><path d="M9 12l2 2 4-4"/></svg>
-            </span>
+            <span class="lp-ic" aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 4v5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V7l7-4z"/><path d="M9 12l2 2 4-4"/></svg></span>
             <div><b>只读接入，源码不落盘</b><span>快照经 Runner 流式消费，控制面不保存源码</span></div>
           </div>
           <div class="login-point">
-            <span class="lp-ic" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg>
-            </span>
+            <span class="lp-ic" aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg></span>
             <div><b>namespace 级最小权限</b><span>拒绝 cluster-admin，凭证加密存储并做权限自检</span></div>
           </div>
           <div class="login-point">
-            <span class="lp-ic" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3v12"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9a9 9 0 01-9 9"/></svg>
-            </span>
+            <span class="lp-ic" aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3v12"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9a9 9 0 01-9 9"/></svg></span>
             <div><b>确认闸门与一键回滚</b><span>固定 Schema 渲染清单，回滚复用历史 digest 不重新构建</span></div>
           </div>
         </div>
@@ -53,7 +45,6 @@
         <span>安装不需要 Docker</span>
       </div>
     </section>
-
     <section class="login-right">
       <div class="login-card">
         <span class="badge ai">自托管控制台</span>
@@ -74,17 +65,17 @@
           </button>
         </form>
         <p id="login-error" class="form-error" role="alert"></p>
-        <p class="login-note">
-          初始管理员密码保存在安装命名空间的 <code>fast-cicd-app</code> Secret 中。
-        </p>
+        <p class="login-note">初始管理员密码保存在安装命名空间的 <code>fast-cicd-app</code> Secret 中。</p>
       </div>
     </section>
   </div>
 
-  <!-- 应用外壳：侧栏 + 顶栏 + 内容区 -->
+  <!-- 应用外壳 -->
   <div id="app-panel" class="app" hidden>
-    <aside class="sidebar">
-      <a class="brand" href="#top" aria-label="回到顶部">
+    <div id="scrim" class="scrim" data-action="close-nav" hidden></div>
+
+    <aside id="sidebar" class="sidebar">
+      <a class="brand" href="#/overview" aria-label="fast-cicd 概览">
         <span class="logo">fc</span>
         <span class="brand-text">
           <b class="brand-name">fast-cicd</b>
@@ -92,421 +83,87 @@
         </span>
       </a>
 
-      <nav class="nav" aria-label="分区导航">
+      <nav class="nav" aria-label="主导航">
         <div class="nav-group">工作台</div>
-        <a class="nav-item active" href="#section-space">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-          <span>空间与概览</span>
+        <a class="nav-item" href="#/overview" data-route="overview" title="概览">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>概览</span>
         </a>
-        <a class="nav-item" href="#section-access">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 4v5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V7l7-4z"/><path d="M9 12l2 2 4-4"/></svg>
-          <span>凭证与目标</span>
+        <a class="nav-item" href="#/projects" data-route="projects" title="项目">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7l8-4 8 4-8 4-8-4z"/><path d="M4 12l8 4 8-4"/><path d="M4 17l8 4 8-4"/></svg>
+          <span>项目</span>
         </a>
-        <a class="nav-item" href="#section-projects">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7l8-4 8 4-8 4-8-4z"/><path d="M4 12l8 4 8-4"/><path d="M4 17l8 4 8-4"/></svg>
-          <span>项目与构建</span>
+        <a class="nav-item" href="#/builds" data-route="builds" title="构建">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+          <span>构建</span>
         </a>
-        <a class="nav-item" href="#section-spec">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.8 4.7L18.5 9l-4.7 1.8L12 15.5l-1.8-4.7L5.5 9l4.7-1.3L12 3z"/><path d="M18 15l.9 2.1 2.1.9-2.1.9L18 21l-.9-2.1-2.1-.9 2.1-.9L18 15z"/></svg>
-          <span>AppSpec 与确认</span>
+        <a class="nav-item" href="#/deployments" data-route="deployments" title="部署">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 15c-1.5 1.5-2 5-2 5s3.5-.5 5-2"/><path d="M9 13l-4 4"/><path d="M14 4c3 0 6 3 6 6l-5 5-6-6 5-5z"/><circle cx="15.5" cy="8.5" r="1.4"/></svg>
+          <span>部署</span>
         </a>
-        <a class="nav-item" href="#section-deploy">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 15c-1.5 1.5-2 5-2 5s3.5-.5 5-2"/><path d="M9 13l-4 4"/><path d="M14 4c3 0 6 3 6 6l-5 5-6-6 5-5z"/><circle cx="15.5" cy="8.5" r="1.4"/></svg>
-          <span>部署与回滚</span>
+
+        <div class="nav-group">资源</div>
+        <a class="nav-item" href="#/resources/credentials" data-route="resources" title="凭证与仓库">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 4l3 3M14 6l3 3"/></svg>
+          <span>凭证与仓库</span>
         </a>
-        <a class="nav-item" href="#section-audit">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4z"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>
-          <span>审计与输出</span>
+        <a class="nav-item" href="#/resources/targets" data-route="resources" title="K8s 目标">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 4v5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V7l7-4z"/><path d="M9 12l2 2 4-4"/></svg>
+          <span>K8s 目标</span>
+        </a>
+
+        <div class="nav-group">设置与审计</div>
+        <a class="nav-item" href="#/settings/members" data-route="settings" title="成员">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M16 5a3 3 0 010 6M21 20c0-2.5-1.5-4.7-4-5.6"/></svg>
+          <span>成员</span>
+        </a>
+        <a class="nav-item" href="#/settings/runners" data-route="settings" title="执行器">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 10h8M8 14h5"/></svg>
+          <span>执行器</span>
+        </a>
+        <a class="nav-item" href="#/settings/audit" data-route="settings" title="审计">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h14v18H5z"/><path d="M9 8h6M9 12h6M9 16h4"/></svg>
+          <span>审计</span>
+        </a>
+        <a class="nav-item" href="#/settings/space" data-route="settings" title="空间设置">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.6v.2h-4v-.2a1.7 1.7 0 00-1-1.6 1.7 1.7 0 00-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.6-1H2.8v-4H3a1.7 1.7 0 001.6-1 1.7 1.7 0 00-.3-1.9L4.2 7 7 4.2l.1.1a1.7 1.7 0 001.9.3 1.7 1.7 0 001-1.6v-.2h4V3a1.7 1.7 0 001 1.6 1.7 1.7 0 001.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 00-.3 1.9 1.7 1.7 0 001.6 1h.2v4H21a1.7 1.7 0 00-1.6 1z"/></svg>
+          <span>空间设置</span>
         </a>
       </nav>
 
       <div class="side-foot">
         <div class="avatar" aria-hidden="true">fc</div>
         <div class="u">
-          <b>自托管实例</b>
-          <i>Apache-2.0 · K3s</i>
+          <b id="side-user">fast-cicd</b>
+          <i id="side-space">未选择空间</i>
         </div>
       </div>
     </aside>
 
     <div class="main">
       <header class="topbar">
-        <div class="mobile-brand">
-          <span class="logo sm">fc</span>
-          <b>fast-cicd</b>
-        </div>
-        <div class="crumb">
-          <b>控制台</b>
-          <span class="sep">/</span>
-          <span>工作台</span>
-        </div>
+        <button id="menu-btn" class="icon-btn menu-btn" type="button" data-action="toggle-nav" aria-label="打开导航">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+        <div id="crumbs" class="crumbs"></div>
         <div class="top-right">
+          <select id="space-select" class="space-select" aria-label="切换空间"></select>
           <span id="health" class="badge muted">检查中…</span>
-          <span id="version" class="badge outline">v0.1.1</span>
+          <span id="version" class="badge outline">v0.1.2</span>
           <span id="who" class="who"></span>
-          <button id="logout" class="btn ghost sm" hidden>退出</button>
+          <button id="logout" class="btn ghost sm" type="button" hidden>退出</button>
         </div>
       </header>
 
-      <nav class="mobile-nav" aria-label="移动端分区导航">
-        <a class="active" href="#section-space">空间</a>
-        <a href="#section-access">凭证与目标</a>
-        <a href="#section-projects">项目与构建</a>
-        <a href="#section-spec">AppSpec</a>
-        <a href="#section-deploy">部署与回滚</a>
-        <a href="#section-audit">审计</a>
-      </nav>
-
-      <main class="page" id="top">
-        <div class="page-head">
-          <div class="page-head-text">
-            <div class="page-title" id="space-title">未选择空间</div>
-            <p class="page-sub">凭证加密存储、namespace 级权限自检、构建、AI AppSpec、部署与回滚。</p>
-          </div>
-          <div class="head-actions">
-            <span class="badge outline">namespace 级权限</span>
-            <span class="badge outline">M3 部署链路</span>
-          </div>
-        </div>
-
-        <section id="section-space" class="card">
-          <div class="card-head">
-            <div>
-              <div class="card-title">工作空间</div>
-              <div class="card-sub">选择空间后加载凭证、K3s 目标、项目与部署记录</div>
-            </div>
-            <div class="right">
-              <span class="badge outline">owner · member · viewer</span>
-            </div>
-          </div>
-          <div class="card-body">
-            <ul id="space-list" class="space-list"></ul>
-            <div class="divider"></div>
-            <form id="space-form" class="inline-form">
-              <input id="space-name" class="input" placeholder="新团队空间名称" required>
-              <button type="submit" class="btn">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
-                创建空间
-              </button>
-            </form>
-          </div>
-        </section>
-
-        <section id="section-access" class="stack">
-          <div class="grid g2">
-            <div class="card">
-              <div class="card-head">
-                <div>
-                  <div class="card-title">集群凭证</div>
-                  <div class="card-sub">AES-256-GCM 加密，仅展示指纹</div>
-                </div>
-                <div class="right"><span class="badge muted">只读</span></div>
-              </div>
-              <div class="card-body tight">
-                <div class="table-wrap">
-                  <table id="credential-table" class="table">
-                    <thead><tr><th>类型</th><th>指纹</th><th>状态</th><th class="right">操作</th></tr></thead>
-                    <tbody></tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-
-            <div class="card">
-              <div class="card-head">
-                <div>
-                  <div class="card-title">K3s 目标</div>
-                  <div class="card-sub">namespace 级凭证与权限自检</div>
-                </div>
-                <div class="right"><span class="badge muted">最小权限</span></div>
-              </div>
-              <div class="card-body tight">
-                <div class="table-wrap">
-                  <table id="target-table" class="table">
-                    <thead><tr><th>名称</th><th>namespace</th><th>状态</th><th class="right">操作</th></tr></thead>
-                    <tbody></tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <div class="card-title">接入 K3s</div>
-                <div class="card-sub">仅接受 namespace 级 ServiceAccount token 或 kubeconfig</div>
-              </div>
-              <div class="right"><span class="badge warn">拒绝 cluster-admin</span></div>
-            </div>
-            <div class="card-body">
-              <form id="target-form" class="form-grid">
-                <label class="field">名称<input id="target-name" class="input" placeholder="dev" required></label>
-                <label class="field">namespace<input id="target-namespace" class="input" placeholder="app-a" required></label>
-                <label class="field">IngressClass<input id="target-ingress" class="input" value="traefik"></label>
-                <label class="field">Base Domain<input id="target-domain" class="input" placeholder="apps.example.com"></label>
-                <label class="field">认证方式
-                  <select id="target-auth-type" class="select">
-                    <option value="sa_token">ServiceAccount token</option>
-                    <option value="kubeconfig">kubeconfig</option>
-                  </select>
-                </label>
-                <div class="field-spacer" aria-hidden="true"></div>
-                <label class="field wide" data-auth="sa_token">API Server<input id="target-api-server" class="input" placeholder="https://198.51.100.10:6443"></label>
-                <label class="field wide" data-auth="sa_token">SA Token<textarea id="target-token" class="textarea" rows="3" placeholder="eyJhbGciOi..."></textarea></label>
-                <label class="field wide" data-auth="sa_token">集群 CA（PEM，可留空使用系统根证书）<textarea id="target-ca" class="textarea" rows="3"></textarea></label>
-                <label class="field wide" data-auth="kubeconfig" hidden>kubeconfig<textarea id="target-kubeconfig" class="textarea" rows="8" placeholder="apiVersion: v1..."></textarea></label>
-                <div class="wide">
-                  <button type="submit" class="btn primary">
-                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
-                    创建 target
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>
-        </section>
-
-        <section id="section-projects" class="stack">
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <div class="card-title">项目</div>
-                <div class="card-sub">GitHub / 自建 GitLab / SSH 路径，只读接入</div>
-              </div>
-              <div class="right"><span class="badge info">rootless BuildKit</span></div>
-            </div>
-            <div class="card-body tight">
-              <div class="table-wrap">
-                <table id="project-table" class="table">
-                  <thead><tr><th>项目</th><th>来源</th><th>镜像仓库</th><th>状态</th><th>最近构建</th><th class="right">操作</th></tr></thead>
-                  <tbody></tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-
-          <div class="split">
-            <div class="card">
-              <div class="card-head">
-                <div>
-                  <div class="card-title">新建项目</div>
-                  <div class="card-sub">分支与 Dockerfile 会在线校验，失败不落库</div>
-                </div>
-              </div>
-              <div class="card-body">
-                <form id="project-form" class="form-grid">
-                  <label class="field">项目名称<input id="project-name" class="input" placeholder="demo-app" required></label>
-                  <label class="field">来源
-                    <select id="project-source" class="select">
-                      <option value="github">GitHub</option>
-                      <option value="gitlab">自建 GitLab</option>
-                      <option value="ssh_path">SSH 路径</option>
-                    </select>
-                  </label>
-                  <label class="field wide" data-source="github">GitHub 仓库（owner/repo）<input id="project-repo" class="input" placeholder="acme/demo"></label>
-                  <label class="field wide" data-source="gitlab">GitLab 地址<input id="project-endpoint" class="input" placeholder="https://gitlab.example.com"></label>
-                  <label class="field wide" data-source="gitlab">GitLab 项目路径<input id="project-gitlab-repo" class="input" placeholder="group/demo"></label>
-                  <label class="field wide" data-source="ssh_path">SSH 主机[:端口]<input id="project-ssh-host" class="input" placeholder="git.example.com:22"></label>
-                  <label class="field wide" data-source="ssh_path">服务器目录<input id="project-ssh-path" class="input" placeholder="/srv/repos/demo"></label>
-                  <label class="field wide" data-source="ssh_path">Git 分支<input id="project-ssh-ref" class="input" placeholder="main"></label>
-                  <label class="field">默认分支<input id="project-branch" class="input" placeholder="main"></label>
-                  <label class="field">Dockerfile 路径<input id="project-dockerfile" class="input" value="Dockerfile"></label>
-                  <label class="field">源码凭证<select id="project-source-credential" class="select" required></select></label>
-                  <label class="field">Harbor 凭证<select id="project-registry-credential" class="select"></select></label>
-                  <label class="field wide">镜像仓库（可留空自动生成，如 team/demo-app）<input id="project-image-repo" class="input" placeholder="team/demo-app"></label>
-                  <div class="wide form-actions">
-                    <button type="submit" class="btn primary">校验并创建</button>
-                    <button type="button" id="project-refresh-refs" class="btn">探测分支</button>
-                    <span id="project-refs" class="hint"></span>
-                  </div>
-                </form>
-              </div>
-            </div>
-
-            <div class="card build-card">
-              <div class="card-head">
-                <div>
-                  <div class="card-title">触发构建</div>
-                  <div class="card-sub">日志经 SSE 实时回放</div>
-                </div>
-                <div class="right"><span id="build-status" class="badge muted">尚未选择构建</span></div>
-              </div>
-              <div class="card-body">
-                <form id="build-form" class="stack-form">
-                  <label class="field">项目<select id="build-project" class="select" required></select></label>
-                  <label class="field">分支<input id="build-ref" class="input" placeholder="分支（留空用默认分支）"></label>
-                  <label class="field">构建参数<input id="build-args" class="input" placeholder="VERSION=1.0.0,DEBUG=false"></label>
-                  <div class="form-actions">
-                    <button type="submit" class="btn primary">开始构建</button>
-                    <button type="button" id="build-cancel" class="btn" disabled>取消</button>
-                  </div>
-                </form>
-                <pre id="build-logs" class="log" aria-live="polite"></pre>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <section id="section-spec" class="stack">
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <div class="card-title">AppSpec 与确认闸门</div>
-                <div class="card-sub">AI 只补全结构化字段；固定模板渲染清单，每个字段都有来源与置信度</div>
-              </div>
-              <div class="right"><span id="spec-status" class="badge muted">尚未生成</span></div>
-            </div>
-            <div class="card-body">
-              <div class="inline-form toolbar">
-                <label class="field grow">项目<select id="spec-project" class="select" required></select></label>
-                <label class="field grow">成功构建<select id="spec-build" class="select"></select></label>
-                <button type="button" id="spec-generate" class="btn primary">
-                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.8 4.7L18.5 9l-4.7 1.8L12 15.5l-1.8-4.7L5.5 9l4.7-1.3L12 3z"/></svg>
-                  生成 AppSpec
-                </button>
-              </div>
-
-              <div id="spec-editor" class="spec-editor" hidden>
-                <div class="section-title">确认表单 <span id="spec-fill" class="badge ai">自动填充 0%</span></div>
-                <form id="spec-form" class="form-grid">
-                  <label class="field">应用名<input id="spec-app-name" class="input"></label>
-                  <label class="field">镜像 digest（只读）<input id="spec-image" class="input locked" readonly></label>
-                  <label class="field">副本数<input id="spec-replicas" class="input" type="number" min="1" max="50"></label>
-                  <label class="field">容器端口<input id="spec-container-port" class="input" type="number" min="1" max="65535"></label>
-                  <label class="field">Service 端口<input id="spec-service-port" class="input" type="number" min="1" max="65535"></label>
-                  <label class="field">CPU requests<input id="spec-cpu-req" class="input" placeholder="100m"></label>
-                  <label class="field">内存 requests<input id="spec-mem-req" class="input" placeholder="128Mi"></label>
-                  <label class="field">CPU limits<input id="spec-cpu-lim" class="input" placeholder="500m"></label>
-                  <label class="field">内存 limits<input id="spec-mem-lim" class="input" placeholder="512Mi"></label>
-                  <label class="field">readiness 路径<input id="spec-probe-path" class="input" placeholder="/healthz"></label>
-                  <label class="field">readiness 端口<input id="spec-probe-port" class="input" type="number" min="1" max="65535"></label>
-                  <label class="field">更新策略
-                    <select id="spec-strategy" class="select">
-                      <option value="RollingUpdate">RollingUpdate</option>
-                      <option value="Recreate">Recreate</option>
-                    </select>
-                  </label>
-                  <label class="check-field"><input id="spec-ingress-enabled" type="checkbox"><span>启用 Ingress</span></label>
-                  <label class="check-field"><input id="spec-ingress-tls" type="checkbox"><span>启用 TLS</span></label>
-                  <label class="field">Ingress host<input id="spec-ingress-host" class="input" placeholder="app.example.com"></label>
-                  <label class="field">Ingress path<input id="spec-ingress-path" class="input" placeholder="/"></label>
-                  <label class="field wide">环境变量（JSON，可编辑；敏感值请用 secret_ref）<textarea id="spec-env" class="textarea" rows="5"></textarea></label>
-                  <div class="wide form-actions">
-                    <button type="submit" class="btn primary">保存修改</button>
-                    <button type="button" id="spec-confirm" class="btn">确认并生成 DeployPlan</button>
-                  </div>
-                </form>
-
-                <div class="divider"></div>
-                <div class="grid g2">
-                  <div>
-                    <div class="section-title">字段证据</div>
-                    <ul id="spec-evidence" class="list evidence-list"></ul>
-                  </div>
-                  <div>
-                    <div class="section-title">校验问题</div>
-                    <ul id="spec-issues" class="list issue-list"></ul>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <div class="card-title">DeployPlan</div>
-                <div class="card-sub">不可变计划，默认 30 分钟过期；修改字段会立即失效</div>
-              </div>
-              <div class="right"><span class="badge outline">plan</span></div>
-            </div>
-            <div class="card-body">
-              <p id="plan-meta" class="plan-meta muted">尚未生成</p>
-              <div class="plan-grid">
-                <div>
-                  <div class="section-title">清单 diff</div>
-                  <pre id="plan-diff" class="code-light" aria-live="polite"></pre>
-                </div>
-                <div>
-                  <div class="section-title">渲染清单</div>
-                  <pre id="plan-manifest" class="log"></pre>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <section id="section-deploy" class="card">
-          <div class="card-head">
-            <div>
-              <div class="card-title">部署与回滚</div>
-              <div class="card-sub">预检 → server-side apply → rollout/readiness → revision</div>
-            </div>
-            <div class="right"><span id="deployment-status" class="badge muted">尚未部署</span></div>
-          </div>
-          <div class="card-body">
-            <div class="form-actions">
-              <button type="button" id="deploy-plan" class="btn primary" disabled>
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 15c-1.5 1.5-2 5-2 5s3.5-.5 5-2"/><path d="M9 13l-4 4"/><path d="M14 4c3 0 6 3 6 6l-5 5-6-6 5-5z"/></svg>
-                部署当前 DeployPlan
-              </button>
-              <button type="button" id="deployment-refresh" class="btn">刷新部署详情</button>
-            </div>
-
-            <div id="deployment-detail" class="deployment-detail" hidden>
-              <p id="deployment-meta" class="mono deploy-meta"></p>
-
-              <div class="section-title">Pod 状态</div>
-              <div class="table-wrap">
-                <table id="deployment-pods" class="table">
-                  <thead><tr><th>Pod</th><th>Phase</th><th>Ready</th><th>重启</th><th>容器状态</th></tr></thead>
-                  <tbody></tbody>
-                </table>
-              </div>
-
-              <div class="section-title">部署事件与 Pod 日志</div>
-              <pre id="deployment-events" class="log" aria-live="polite"></pre>
-
-              <div class="form-actions">
-                <button type="button" id="deployment-rollback" class="btn danger">回滚到上一成功 revision</button>
-              </div>
-            </div>
-
-            <div class="section-title">部署历史</div>
-            <ul id="deployment-history" class="list history-list"></ul>
-          </div>
-        </section>
-
-        <section id="section-audit" class="grid g2">
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <div class="card-title">最近审计</div>
-                <div class="card-sub">owner 可查看空间内的关键操作</div>
-              </div>
-            </div>
-            <div class="card-body tight">
-              <ul id="audit-list" class="list audit-list"></ul>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <div class="card-title">运行输出</div>
-                <div class="card-sub">最近一次请求的原始响应或错误详情</div>
-              </div>
-              <div class="right"><span class="badge outline">debug</span></div>
-            </div>
-            <div class="card-body tight">
-              <pre id="output" class="log output-log" aria-live="polite"></pre>
-            </div>
-          </div>
-        </section>
+      <main id="content" class="content">
+        <div id="page" class="page"></div>
       </main>
     </div>
   </div>
+
+  <div id="drawer-root"></div>
+  <div id="modal-root"></div>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
 
   <script src="/app.js"></script>
 </body>

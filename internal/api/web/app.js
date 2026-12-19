@@ -1,103 +1,219 @@
 // SPDX-License-Identifier: Apache-2.0
-/* global fetch, document, window */
+// fast-cicd v2 控制台：hash 路由、分区视图、部署向导与资源管理。
+// 约束：仅使用同源 API；不引入外部依赖；所有动态文本经 esc() 转义。
+
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+
+function esc(value) {
+  return String(value == null ? "" : value).replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[ch]);
+}
+
+function fmtTime(value) {
+  if (!value) return "—";
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleString("zh-CN", { hour12: false });
+}
+
+function fmtDuration(start, end) {
+  if (!start) return "—";
+  const a = new Date(start).getTime();
+  const b = end ? new Date(end).getTime() : Date.now();
+  if (Number.isNaN(a) || Number.isNaN(b) || b < a) return "—";
+  const sec = Math.round((b - a) / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const rest = sec % 60;
+  return `${min}m ${rest}s`;
+}
+
+function fmtBytes(n) {
+  if (!n) return "—";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MiB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GiB`;
+}
+
+function shortDigest(value, head = 19) {
+  if (!value) return "—";
+  return value.length > head ? `${value.slice(0, head)}…` : value;
+}
+
+function statusTone(status) {
+  const map = {
+    SUCCEEDED: "ok", ACTIVE: "ok", VERIFIED: "ok", CONFIRMED: "ok",
+    FAILED: "err", TIMEOUT: "err", INVALID: "err",
+    ROLLED_BACK: "warn", CANCELED: "warn", NEEDS_INPUT: "warn", PENDING: "warn",
+    BUILDING: "info", PUSHING: "info", QUEUED: "info", DEPLOYING: "info", PENDING_CONFIRM: "info",
+    SUPERSEDED: "muted", DRAFT: "muted",
+  };
+  return map[status] || "muted";
+}
+
+function badge(status) {
+  return `<span class="badge ${statusTone(status)}">${esc(status || "UNKNOWN")}</span>`;
+}
+
+function sourceLabel(kind) {
+  return { github: "GitHub", gitlab: "自建 GitLab", ssh_path: "SSH 路径" }[kind] || kind || "—";
+}
+
+function toast(message, tone = "ok") {
+  const node = document.createElement("div");
+  node.className = `toast ${tone}`;
+  node.textContent = message;
+  $("#toasts").append(node);
+  setTimeout(() => node.remove(), tone === "err" ? 6500 : 4200);
+}
+
+function notice(tone, message) {
+  return `<div class="notice ${tone}">${message}</div>`;
+}
+
+async function api(path, options = {}) {
+  const method = options.method || "GET";
+  const init = { method, credentials: "same-origin", headers: {} };
+  if (options.body !== undefined) {
+    init.headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(options.body);
+  } else if (method !== "GET") {
+    // 写操作统一要求 application/json，空请求体也发送 {}。
+    init.headers["Content-Type"] = "application/json";
+    init.body = "{}";
+  }
+  const res = await fetch(`/api/v1${path}`, init);
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try { data = JSON.parse(text); } catch { data = { raw: text }; }
+  }
+  if (res.status === 401) {
+    showLogin();
+    throw new Error("登录已过期，请重新登录");
+  }
+  if (!res.ok) {
+    const err = new Error((data && data.error && data.error.message) || `请求失败（HTTP ${res.status}）`);
+    err.code = data && data.error && data.error.code;
+    err.details = (data && data.error && data.error.details) || [];
+    throw err;
+  }
+  return data;
+}
 
 const state = {
   user: null,
   spaces: [],
   space: null,
-  credentials: [],
+  creds: [],
+  targets: [],
   projects: [],
-  build: null,
+  members: [],
+  audit: [],
+  errors: {},
+  details: {},
+  deps: {},
+  loadedAt: { details: {}, deps: {} },
+  route: { name: "overview" },
+  seq: 0,
   events: null,
-  spec: null,
-  specAppSpec: null,
-  specEvidence: null,
-  specValidation: null,
-  plan: null,
+  buildData: null,
   deployment: null,
-  deploymentTimer: null,
+  depTimer: null,
+  planTimer: null,
+  spec: null,
+  specRaw: null,
+  evidence: null,
+  validation: null,
+  plan: null,
+  planState: null,
+  wizard: null,
+  list: {},
 };
 
-const $ = (sel) => document.querySelector(sel);
-
-function el(tag, attrs = {}, ...children) {
-  const node = document.createElement(tag);
-  for (const [key, value] of Object.entries(attrs)) {
-    if (value === undefined || value === null || value === false) continue;
-    if (key === "class") node.className = value;
-    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
-    else node.setAttribute(key, value);
-  }
-  for (const child of children) {
-    if (child === null || child === undefined) continue;
-    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
-  }
-  return node;
+function listState(key) {
+  if (!state.list[key]) state.list[key] = { page: 1, q: "", status: "", project: "", dense: false, size: 10 };
+  return state.list[key];
 }
 
-async function api(path, { method = "GET", body } = {}) {
-  const headers = {};
-  if (method !== "GET") headers["Content-Type"] = "application/json";
-  const res = await fetch("/api/v1" + path, {
-    method,
-    credentials: "same-origin",
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  let data = {};
-  try {
-    data = await res.json();
-  } catch {
-    data = {};
-  }
-  if (!res.ok) {
-    const err = data.error || {};
-    const details = Array.isArray(err.details) && err.details.length ? "\n- " + err.details.join("\n- ") : "";
-    const e = new Error(`${err.code || "HTTP_" + res.status}: ${err.message || "请求失败"}${details}`);
-    e.status = res.status;
-    throw e;
-  }
-  return data;
+function paginate(items, key, size) {
+  const ls = listState(key);
+  if (size) ls.size = size;
+  const total = Math.max(1, Math.ceil(items.length / ls.size));
+  if (ls.page > total) ls.page = total;
+  const start = (ls.page - 1) * ls.size;
+  return { rows: items.slice(start, start + ls.size), total, ls };
 }
 
-function output(value) {
-  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
-  $("#output").textContent = text;
+function pager(key, total, page, size) {
+  if (total <= 1) return "";
+  const parts = [`<span>共 ${total} 页</span>`];
+  parts.push(`<button type="button" class="btn sm" data-action="page" data-key="${esc(key)}" data-page="${page - 1}" ${page <= 1 ? "disabled" : ""}>上一页</button>`);
+  parts.push(`<span class="current">${page}</span>`);
+  parts.push(`<button type="button" class="btn sm" data-action="page" data-key="${esc(key)}" data-page="${page + 1}" ${page >= total ? "disabled" : ""}>下一页</button>`);
+  return `<div class="pager">${parts.join("")}</div>`;
 }
 
-function fmtTime(value) {
-  if (!value) return "-";
-  const d = new Date(value);
-  return Number.isNaN(d.getTime()) ? value : d.toLocaleString();
+function table(headers, rows, empty = "暂无数据", dense = false) {
+  const head = headers.map((h) => (typeof h === "string" ? h : `<th class="${h.cls || ""}">${h.label}</th>`)).join("");
+  const body = rows.length
+    ? rows.map((cells) => `<tr>${cells.join("")}</tr>`).join("")
+    : `<tr><td colspan="${headers.length}">${esc(empty)}</td></tr>`;
+  return `<div class="table-wrap"><table class="table ${dense ? "dense" : ""}"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
 }
 
-function setHealth(ok, text) {
-  const badge = $("#health");
-  badge.textContent = text;
-  badge.className = "badge " + (ok ? "ok" : "bad");
+function td(content, cls = "") { return `<td class="${cls}">${content}</td>`; }
+function th(label, cls = "") { return `<th class="${cls}">${label}</th>`; }
+
+function pageHead(title, sub, actions = "") {
+  return `<div class="page-head">
+    <div class="page-head-text"><div class="page-title">${title}</div><p class="page-sub">${sub}</p></div>
+    ${actions ? `<div class="head-actions">${actions}</div>` : ""}
+  </div>`;
 }
 
-async function boot() {
-  try {
-    const res = await fetch("/healthz");
-    setHealth(res.ok, res.ok ? "healthy" : "unhealthy");
-  } catch {
-    setHealth(false, "unreachable");
-  }
-  try {
-    const version = await fetch("/api/v1/version").then((r) => r.json());
-    $("#version").textContent = version.version || "dev";
-  } catch {
-    /* ignore */
-  }
-  try {
-    await loadMe();
-  } catch (err) {
-    $("#app-panel").hidden = true;
-    $("#login-panel").hidden = false;
-    if (err.status !== 401) {
-      $("#login-error").textContent = err.message;
-    }
+function emptyState(title, hint, action = "") {
+  return `<div class="empty">
+    <div class="empty-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16v12H4z"/><path d="M4 11h16M9 7V5h6v2"/></svg></div>
+    <b>${esc(title)}</b><span>${esc(hint)}</span>${action}
+  </div>`;
+}
+
+function showLogin() {
+  cleanupView();
+  state.user = null;
+  $("#app-panel").hidden = true;
+  $("#login-panel").hidden = false;
+  $("#login-password").value = "";
+}
+
+function showApp() {
+  $("#login-panel").hidden = true;
+  $("#app-panel").hidden = false;
+}
+
+function setSpaceLabels() {
+  $("#side-user").textContent = state.user ? (state.user.display_name || state.user.email) : "fast-cicd";
+  $("#side-space").textContent = state.space ? `${state.space.name} · ${state.space.role || "member"}` : "未选择空间";
+  $("#who").textContent = state.user ? `${state.user.display_name || ""} <${state.user.email}>` : "";
+}
+
+function renderSpaceSelect() {
+  const select = $("#space-select");
+  select.replaceChildren();
+  for (const space of state.spaces) {
+    const opt = document.createElement("option");
+    opt.value = space.id;
+    opt.textContent = `${space.name} · ${space.role || "member"}`;
+    opt.selected = state.space && state.space.id === space.id;
+    select.append(opt);
   }
 }
 
@@ -105,963 +221,2400 @@ async function loadMe() {
   const me = await api("/me");
   state.user = me.user;
   state.spaces = me.spaces || [];
-  $("#login-panel").hidden = true;
-  $("#app-panel").hidden = false;
-  $("#who").textContent = `${state.user.display_name} <${state.user.email}>`;
   $("#logout").hidden = false;
-  renderSpaces();
-}
-
-function renderSpaces() {
-  const list = $("#space-list");
-  list.replaceChildren();
-  if (!state.spaces.length) {
-    list.append(el("li", { class: "muted" }, "还没有空间"));
+  const version = await api("/version").catch(() => null);
+  if (version && version.version) $("#version").textContent = `v${version.version}`;
+  const saved = localStorage.getItem("fc.space");
+  const space = state.spaces.find((item) => item.id === saved) || state.spaces[0];
+  if (!space) {
+    showApp();
+    setSpaceLabels();
+    renderSpaceSelect();
+    $("#page").innerHTML = emptyState("没有可访问的空间", "请联系空间 owner 授予成员权限。");
     return;
   }
-  for (const space of state.spaces) {
-    const active = state.space && state.space.id === space.id;
-    list.append(
-      el(
-        "li",
-        {},
-        el(
-          "button",
-          {
-            class: "space-btn" + (active ? " active" : ""),
-            onclick: () => selectSpace(space),
-          },
-          `${space.name} (${space.role})`
-        )
-      )
-    );
-  }
+  await selectSpace(space);
 }
 
 async function selectSpace(space) {
   state.space = space;
-  state.projects = [];
-  state.credentials = [];
+  localStorage.setItem("fc.space", space.id);
+  state.details = {};
+  state.deps = {};
+  state.loadedAt = { details: {}, deps: {} };
   state.spec = null;
-  state.specAppSpec = null;
-  state.specEvidence = null;
-  state.specValidation = null;
+  state.specRaw = null;
+  state.evidence = null;
+  state.validation = null;
   state.plan = null;
-  state.deployment = null;
-  stopDeploymentPoll();
-  closeBuildStream();
-  renderSpaces();
-  $("#space-title").textContent = `${space.name} · ${space.slug}`;
-  $("#spec-editor").hidden = true;
-  $("#spec-status").textContent = "尚未生成";
-  $("#plan-meta").textContent = "尚未生成";
-  $("#plan-diff").textContent = "";
-  $("#plan-manifest").textContent = "";
-  $("#deploy-plan").disabled = true;
-  $("#deployment-detail").hidden = true;
-  $("#deployment-history").replaceChildren();
-  $("#deployment-status").className = "badge muted";
-  $("#deployment-status").textContent = "尚未部署";
-  output("已选择空间，加载凭证与 target…");
-  await Promise.all([loadCredentials(), loadTargets(), loadAudit(), loadProjects()]);
+  state.planState = null;
+  state.wizard = null;
+  state.buildData = null;
+  cleanupView();
+  renderSpaceSelect();
+  setSpaceLabels();
+  await loadBase();
 }
 
-async function loadCredentials() {
-  const tbody = $("#credential-table tbody");
-  tbody.replaceChildren();
-  try {
-    const data = await api(`/spaces/${state.space.id}/credentials`);
-    state.credentials = data.items || [];
-    renderCredentialOptions();
-    if (!state.credentials.length) {
-      tbody.append(el("tr", {}, el("td", { colspan: "4", class: "muted" }, "暂无凭证")));
-      return;
-    }
-    for (const cred of data.items) {
-      const status = cred.revoked_at ? "已撤销" : "有效";
-      const action = cred.revoked_at
-        ? el("span", { class: "muted" }, "-")
-        : el(
-            "button",
-            {
-              class: "danger small",
-              onclick: async () => {
-                if (!window.confirm("确认撤销该凭证？撤销后相关 target 无法再执行自检。")) return;
-                try {
-                  await api(`/spaces/${state.space.id}/credentials/${cred.id}`, { method: "DELETE" });
-                  await loadCredentials();
-                  output("凭证已撤销");
-                } catch (err) {
-                  output(err.message);
-                }
-              },
-            },
-            "撤销"
-          );
-      tbody.append(el("tr", {}, el("td", {}, cred.type), el("td", {}, cred.fingerprint), el("td", {}, status), el("td", {}, action)));
-    }
-  } catch (err) {
-    tbody.append(el("tr", {}, el("td", { colspan: "4", class: "error" }, err.message)));
-  }
-}
-
-async function loadTargets() {
-  const tbody = $("#target-table tbody");
-  tbody.replaceChildren();
-  try {
-    const data = await api(`/spaces/${state.space.id}/targets`);
-    if (!data.items.length) {
-      tbody.append(el("tr", {}, el("td", { colspan: "4", class: "muted" }, "暂无 target")));
-      return;
-    }
-    for (const target of data.items) {
-      tbody.append(
-        el(
-          "tr",
-          {},
-          el("td", {}, target.name),
-          el("td", {}, target.namespace),
-          el("td", {}, target.status),
-          el(
-            "td",
-            {},
-            el(
-              "button",
-              { class: "small", onclick: () => probeTarget(target) },
-              "权限自检"
-            ),
-            " ",
-            el(
-              "button",
-              { class: "secondary small", onclick: () => listNamespaces(target) },
-              "namespace"
-            )
-          )
-        )
-      );
-    }
-  } catch (err) {
-    tbody.append(el("tr", {}, el("td", { colspan: "4", class: "error" }, err.message)));
-  }
-}
-
-async function probeTarget(target) {
-  output(`正在自检 ${target.name}/${target.namespace}…`);
-  try {
-    const data = await api(`/spaces/${state.space.id}/targets/${target.id}/probe`, { method: "POST", body: {} });
-    output(data);
-    await loadTargets();
-    await loadAudit();
-  } catch (err) {
-    output(err.message);
-    await loadTargets();
-  }
-}
-
-async function listNamespaces(target) {
-  try {
-    const data = await api(`/spaces/${state.space.id}/targets/${target.id}/namespaces`);
-    output(data);
-  } catch (err) {
-    output(err.message);
-  }
-}
-
-async function loadAudit() {
-  const list = $("#audit-list");
-  list.replaceChildren();
-  try {
-    const data = await api(`/spaces/${state.space.id}/audit-events?limit=20`);
-    if (!data.items.length) {
-      list.append(el("li", { class: "muted" }, "暂无审计记录"));
-      return;
-    }
-    for (const event of data.items) {
-      list.append(
-        el(
-          "li",
-          {},
-          `${fmtTime(event.created_at)} · ${event.action} · ${event.result} · ${event.resource_type}`
-        )
-      );
-    }
-  } catch (err) {
-    if (err.status === 403) {
-      list.append(el("li", { class: "muted" }, "仅 owner 可查看审计"));
+async function loadBase() {
+  if (!state.space) return;
+  const sid = state.space.id;
+  state.errors = {};
+  const results = await Promise.allSettled([
+    api(`/spaces/${sid}/credentials`),
+    api(`/spaces/${sid}/targets`),
+    api(`/spaces/${sid}/projects`),
+    api(`/spaces/${sid}/members`),
+    api(`/spaces/${sid}/audit-events?limit=20`),
+  ]);
+  const names = ["credentials", "targets", "projects", "members", "audit"];
+  const setters = [
+    (v) => { state.creds = v.items || []; },
+    (v) => { state.targets = v.items || []; },
+    (v) => { state.projects = v.items || []; },
+    (v) => { state.members = v.items || []; },
+    (v) => { state.audit = v.items || []; },
+  ];
+  results.forEach((result, index) => {
+    if (result.status === "fulfilled") {
+      setters[index](result.value);
     } else {
-      list.append(el("li", { class: "error" }, err.message));
+      state.errors[names[index]] = result.reason.message;
+      if (names[index] === "credentials") state.creds = [];
+      if (names[index] === "targets") state.targets = [];
+      if (names[index] === "projects") state.projects = [];
+      if (names[index] === "members") state.members = [];
+      if (names[index] === "audit") state.audit = [];
     }
+  });
+}
+
+function cleanupView() {
+  if (state.events) { state.events.close(); state.events = null; }
+  if (state.depTimer) { clearTimeout(state.depTimer); state.depTimer = null; }
+  if (state.planTimer) { clearInterval(state.planTimer); state.planTimer = null; }
+  closeDrawer();
+  closeModal();
+}
+
+// ---------- 路由 ----------
+function parseRoute() {
+  const raw = (location.hash || "#/overview").slice(1);
+  const [path, queryString] = raw.split("?");
+  const segments = path.split("/").filter(Boolean);
+  const query = new URLSearchParams(queryString || "");
+  const [first, second, third] = segments;
+  if (!first || first === "overview") return { name: "overview", query };
+  if (first === "projects") {
+    if (!second) return { name: "projects", query };
+    return { name: "project", id: second, tab: third || "overview", query };
+  }
+  if (first === "builds") {
+    if (!second) return { name: "builds", query };
+    return { name: "build", id: second, query };
+  }
+  if (first === "deployments") {
+    if (!second) return { name: "deployments", query };
+    return { name: "deployment", id: second, query };
+  }
+  if (first === "deploy") return { name: "deploy", query };
+  if (first === "resources") return { name: "resources", tab: second || "credentials", query };
+  if (first === "settings") return { name: "settings", tab: second || "members", query };
+  return { name: "overview", unknown: true, query };
+}
+
+function navigate(hash) {
+  if (location.hash === hash) {
+    route();
+  } else {
+    location.hash = hash;
   }
 }
 
-const SOURCE_CREDENTIAL_TYPES = { github: "git", gitlab: "gitlab", ssh_path: "ssh" };
-
-function renderCredentialOptions() {
-  const sourceSelect = $("#project-source-credential");
-  const registrySelect = $("#project-registry-credential");
-  if (!sourceSelect || !registrySelect) return;
-  const kind = $("#project-source").value;
-  const wantType = SOURCE_CREDENTIAL_TYPES[kind];
-  const fill = (select, types, placeholder) => {
-    select.replaceChildren();
-    select.append(el("option", { value: "" }, placeholder));
-    for (const cred of state.credentials) {
-      if (cred.revoked_at || !types.includes(cred.type)) continue;
-      select.append(el("option", { value: cred.id }, `${cred.type} · ${cred.fingerprint.slice(0, 18)}`));
-    }
-  };
-  fill(sourceSelect, [wantType], "选择源码凭证");
-  fill(registrySelect, ["registry"], "选择 Harbor 凭证（可留空）");
+function setCrumbs(route) {
+  const crumb = (parts) => parts
+    .map((part, i) => (i === parts.length - 1 ? `<span class="current">${esc(part)}</span>` : `<b>${esc(part)}</b>`))
+    .join('<span class="sep">/</span>');
+  let parts = ["工作台", "概览"];
+  if (route.name === "projects") parts = ["工作台", "项目"];
+  if (route.name === "project") {
+    const project = projectOf(route.id);
+    parts = ["项目", project ? project.name : "项目", { overview: "概览", builds: "构建", deployments: "部署", settings: "设置" }[route.tab] || route.tab];
+  }
+  if (route.name === "builds") parts = ["工作台", "构建"];
+  if (route.name === "build") parts = ["构建", route.id.slice(0, 8)];
+  if (route.name === "deployments") parts = ["工作台", "部署"];
+  if (route.name === "deployment") parts = ["部署", route.id.slice(0, 8)];
+  if (route.name === "deploy") parts = ["部署", "新建部署"];
+  if (route.name === "resources") parts = ["资源", route.tab === "targets" ? "K8s 目标" : "凭证与仓库"];
+  if (route.name === "settings") parts = ["设置与审计", { members: "成员", runners: "执行器", audit: "审计", space: "空间设置" }[route.tab] || route.tab];
+  $("#crumbs").innerHTML = crumb(parts);
 }
 
-function toggleProjectSource() {
-  const kind = $("#project-source").value;
-  for (const node of document.querySelectorAll("[data-source]")) {
-    node.hidden = node.dataset.source !== kind;
+function setActiveNav(route) {
+  const group = { overview: "overview", projects: "projects", project: "projects", builds: "builds", build: "builds", deployments: "deployments", deployment: "deployments", deploy: "deployments", resources: "resources", settings: "settings" }[route.name];
+  for (const item of $$(".nav-item")) {
+    const target = item.dataset.route;
+    const exact = route.name === "resources" ? item.getAttribute("href").endsWith(`/${route.tab}`) : route.name === "settings" ? item.getAttribute("href").endsWith(`/${route.tab}`) : true;
+    item.classList.toggle("active", target === group && exact);
   }
-  renderCredentialOptions();
 }
 
-function projectSourcePayload(kind) {
-  if (kind === "github") {
-    return { repo_ref: $("#project-repo").value.trim(), endpoint: "" };
-  }
-  if (kind === "gitlab") {
-    return { repo_ref: $("#project-gitlab-repo").value.trim(), endpoint: $("#project-endpoint").value.trim() };
-  }
-  return {
-    repo_ref: $("#project-ssh-ref").value.trim() || "main",
-    endpoint: $("#project-ssh-host").value.trim(),
-    path: $("#project-ssh-path").value.trim(),
-  };
+function loadingPage() {
+  return `<div class="stack"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>`;
 }
 
-async function loadProjects() {
-  const tbody = $("#project-table tbody");
-  const select = $("#build-project");
-  const specSelect = $("#spec-project");
-  if (!tbody || !select) return;
-  tbody.replaceChildren();
-  select.replaceChildren();
-  if (specSelect) specSelect.replaceChildren();
+async function route() {
+  let parsed = parseRoute();
+  if (parsed.unknown) {
+    history.replaceState(null, "", "#/overview");
+    parsed = { name: "overview", query: new URLSearchParams() };
+  }
+  if (!state.user) return;
+  state.route = parsed;
+  const seq = ++state.seq;
+  cleanupView();
+  setCrumbs(parsed);
+  setActiveNav(parsed);
+  closeNav();
+  $("#page").innerHTML = loadingPage();
   try {
-    const data = await api(`/spaces/${state.space.id}/projects`);
-    state.projects = data.items || [];
-    if (!state.projects.length) {
-      tbody.append(el("tr", {}, el("td", { colspan: "6", class: "muted" }, "暂无项目")));
-      select.append(el("option", { value: "" }, "暂无项目"));
-      if (specSelect) specSelect.append(el("option", { value: "" }, "暂无项目"));
-      return;
-    }
-    for (const project of state.projects) {
-      tbody.append(
-        el(
-          "tr",
-          {},
-          el("td", {}, project.name),
-          el("td", {}, project.source_kind),
-          el("td", {}, project.image_repository),
-          el("td", {}, project.status),
-          el("td", {}, "-"),
-          el(
-            "td",
-            {},
-            el(
-              "button",
-              {
-                class: "small",
-                onclick: () => {
-                  $("#build-project").value = project.id;
-                  $("#build-ref").value = "";
-                },
-              },
-              "选择构建"
-            )
-          )
-        )
-      );
-      select.append(el("option", { value: project.id }, `${project.name} (${project.status})`));
-      if (specSelect) specSelect.append(el("option", { value: project.id }, `${project.name} (${project.status})`));
-    }
-    if (!select.value && state.projects.length) {
-      select.value = state.projects[0].id;
-    }
-    if (specSelect && !specSelect.value && state.projects.length) {
-      specSelect.value = state.projects[0].id;
-      await loadSpecBuilds();
-    }
+    await loadRouteData(parsed);
   } catch (err) {
-    tbody.append(el("tr", {}, el("td", { colspan: "6", class: "error" }, err.message)));
+    if (seq === state.seq) toast(err.message, "err");
   }
+  if (seq !== state.seq) return;
+  renderCurrent();
 }
 
-async function loadSpecBuilds() {
-  const select = $("#spec-build");
-  if (!select || !state.space) return;
-  const projectId = $("#spec-project").value;
-  select.replaceChildren();
-  if (!projectId) {
-    select.append(el("option", { value: "" }, "请选择项目"));
+async function loadRouteData(route) {
+  if (route.name === "overview") { await loadRecent(); return; }
+  if (route.name === "project") {
+    await loadProjectDetail(route.id);
+    await loadProjectDeps(route.id);
     return;
   }
-  try {
-    const data = await api(`/spaces/${state.space.id}/projects/${projectId}`);
-    const builds = (data.builds || []).filter((build) => build.status === "SUCCEEDED");
-    if (!builds.length) {
-      select.append(el("option", { value: "" }, "暂无成功构建，请先构建"));
-      return;
-    }
-    for (const build of builds) {
-      select.append(el("option", { value: build.id }, `${build.commit_sha.slice(0, 8)} · ${build.ref || "main"}`));
-    }
-  } catch (err) {
-    select.append(el("option", { value: "" }, err.message));
-  }
-  await loadDeploymentHistory();
+  if (route.name === "builds") { await loadAllBuilds(); return; }
+  if (route.name === "build") { await loadBuild(route.id); return; }
+  if (route.name === "deployments") { await loadAllDeps(); return; }
+  if (route.name === "deployment") { await loadDeployment(route.id); return; }
+  if (route.name === "deploy") { await initWizard(route.query); }
 }
 
-function parseBuildArgs(raw) {
+function renderCurrent() {
+  if (!state.user) return;
+  const route = state.route;
+  let html = "";
+  switch (route.name) {
+    case "overview": html = renderOverview(); break;
+    case "projects": html = renderProjects(); break;
+    case "project": html = renderProject(route); break;
+    case "builds": html = renderBuilds(); break;
+    case "build": html = renderBuild(route); break;
+    case "deployments": html = renderDeployments(); break;
+    case "deployment": html = renderDeployment(route); break;
+    case "deploy": html = renderWizard(); break;
+    case "resources": html = renderResources(route); break;
+    case "settings": html = renderSettings(route); break;
+    default: html = renderOverview();
+  }
+  $("#page").innerHTML = html;
+  afterRender(route);
+}
+
+// ---------- 数据加载 ----------
+function projectOf(id) {
+  return state.projects.find((project) => project.id === id) || null;
+}
+
+function detailOf(id) {
+  const entry = state.details[id];
+  return entry ? entry.data : null;
+}
+
+async function loadProjectDetail(id, force = false) {
+  const at = state.loadedAt.details[id] || 0;
+  if (!force && state.details[id] && Date.now() - at < 8000) return state.details[id].data;
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/${id}`);
+    state.details[id] = { data, at: Date.now() };
+    state.loadedAt.details[id] = Date.now();
+    return data;
+  } catch (err) {
+    state.errors[`project:${id}`] = err.message;
+    throw err;
+  }
+}
+
+async function loadProjectDeps(id, force = false) {
+  const at = state.loadedAt.deps[id] || 0;
+  if (!force && state.deps[id] && Date.now() - at < 8000) return state.deps[id];
+  const data = await api(`/spaces/${state.space.id}/projects/${id}/deployments`);
+  const entry = { items: data.items || [], at: Date.now() };
+  state.deps[id] = entry;
+  state.loadedAt.deps[id] = Date.now();
+  return entry;
+}
+
+async function loadRecent() {
+  const projects = state.projects.slice(0, 6);
+  await Promise.allSettled(projects.map((project) => loadProjectDetail(project.id)));
+  await Promise.allSettled(projects.map((project) => loadProjectDeps(project.id)));
+}
+
+async function loadAllBuilds(force = false) {
+  await Promise.allSettled(state.projects.map((project) => loadProjectDetail(project.id, force)));
+}
+
+async function loadAllDeps(force = false) {
+  await Promise.allSettled(state.projects.map((project) => loadProjectDeps(project.id, force)));
+}
+
+function allBuilds() {
+  const rows = [];
+  for (const project of state.projects) {
+    const data = detailOf(project.id);
+    for (const build of (data && data.builds) || []) {
+      rows.push({ ...build, _project: project });
+    }
+  }
+  return rows.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+}
+
+function allDeps() {
+  const rows = [];
+  for (const project of state.projects) {
+    const entry = state.deps[project.id];
+    for (const dep of (entry && entry.items) || []) {
+      rows.push({ ...dep, _project: project });
+    }
+  }
+  return rows.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+}
+
+async function loadBuild(id, force = false) {
+  if (!force && state.buildData && state.buildData.id === id && Date.now() - state.buildData.at < 4000) return state.buildData.data;
+  const data = await api(`/builds/${id}`);
+  state.buildData = { id, data, at: Date.now() };
+  return data;
+}
+
+async function loadDeployment(id, force = false) {
+  if (!force && state.deployment && state.deployment.id === id && Date.now() - state.deployment.at < 2000) return state.deployment.data;
+  const data = await api(`/deployments/${id}`);
+  state.deployment = { id, data, at: Date.now() };
+  return data;
+}
+
+// ---------- 概览 ----------
+function renderOverview() {
+  const builds = allBuilds();
+  const deps = allDeps();
+  const succeeded = builds.filter((build) => build.status === "SUCCEEDED");
+  const done = [
+    state.targets.length > 0,
+    state.projects.length > 0,
+    succeeded.length > 0,
+    deps.length > 0,
+  ].filter(Boolean).length;
+
+  const kpis = `<div class="kpis">
+    <div class="kpi accent"><div class="k-label">项目</div><div class="k-value">${state.projects.length}</div><div class="k-note">当前空间可部署项目</div></div>
+    <div class="kpi"><div class="k-label">K8s 目标</div><div class="k-value">${state.targets.length}</div><div class="k-note">namespace 级凭证</div></div>
+    <div class="kpi"><div class="k-label">成功构建</div><div class="k-value">${succeeded.length}</div><div class="k-note">最近 ${builds.length} 次构建</div></div>
+    <div class="kpi"><div class="k-label">部署记录</div><div class="k-value">${deps.length}</div><div class="k-note">含回滚产生的新 revision</div></div>
+  </div>`;
+
+  const buildRows = builds.slice(0, 6).map((build) => [
+    td(`<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build._project.name)}</div>`),
+    td(badge(build.status)),
+    td(esc(build.ref || "—"), "mono col-optional"),
+    td(esc(fmtDuration(build.started_at || build.created_at, build.finished_at)), "col-optional"),
+    td(esc(fmtTime(build.created_at)), "col-optional"),
+  ]);
+  const depRows = deps.slice(0, 6).map((dep) => [
+    td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a><div class="cell-sub">${esc(dep._project.name)}</div>`),
+    td(badge(dep.status)),
+    td(`<span class="mono">${esc(shortDigest(dep.image_digest))}</span>`, "col-optional"),
+    td(esc(fmtTime(dep.created_at)), "col-optional"),
+  ]);
+
+  const checklist = `<div class="checklist">
+    ${checkItem(done >= 1, "创建 K8s 目标", "使用 namespace 级 SA token 或 kubeconfig，平台会做权限自检。", "#/resources/targets")}
+    ${checkItem(done >= 2, "接入项目", "GitHub、自建 GitLab 或 SSH 路径，平台只读取源码快照。", "#/projects")}
+    ${checkItem(done >= 3, "完成一次构建", "rootless BuildKit 构建并推送镜像，digest 以仓库回读为准。", "#/builds")}
+    ${checkItem(done >= 4, "确认 AppSpec 并部署", "AI 补全字段，人工确认后生成不可变 DeployPlan。", "#/deploy")}
+  </div>`;
+
+  return `${pageHead(`概览`, `空间 <b>${esc(state.space ? state.space.name : "")}</b> 的资源与最近活动`, `
+      <button class="btn" type="button" data-action="refresh">刷新</button>
+      <button class="btn primary" type="button" data-action="deploy-new">新建部署</button>
+    `)}
+    ${state.errors.projects ? notice("err", esc(state.errors.projects)) : ""}
+    <div class="stack">
+      ${kpis}
+      <div class="grid g2">
+        <div class="card">
+          <div class="card-head"><div><div class="card-title">首次部署检查</div><div class="card-sub">按顺序完成即可跑通全链路</div></div><div class="right"><span class="badge ai">${done}/4</span></div></div>
+          <div class="card-body">${checklist}</div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div><div class="card-title">快捷操作</div><div class="card-sub">常用入口</div></div></div>
+          <div class="card-body">
+            <div class="summary-list">
+              <div class="summary-row"><b>接入项目</b><span><a href="#/projects">项目列表</a> · 创建并校验仓库与 Dockerfile</span></div>
+              <div class="summary-row"><b>触发构建</b><span><a href="#/builds">构建列表</a> · 查看 SSE 日志与镜像 digest</span></div>
+              <div class="summary-row"><b>生成部署</b><span><a href="#/deploy">部署向导</a> · AppSpec → 4 步确认 → DeployPlan</span></div>
+              <div class="summary-row"><b>资源与权限</b><span><a href="#/resources/credentials">凭证</a> · <a href="#/resources/targets">K8s 目标</a></span></div>
+              <div class="summary-row"><b>团队</b><span><a href="#/settings/members">成员与角色</a> · <a href="#/settings/audit">审计事件</a></span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><div><div class="card-title">最近部署</div><div class="card-sub">按创建时间倒序</div></div><div class="right"><a class="btn sm" href="#/deployments">全部部署</a></div></div>
+        <div class="card-body tight">
+          ${table([th("Revision"), th("状态"), th("镜像 digest", "col-optional"), th("时间", "col-optional")], depRows, "暂无部署记录，先完成一次构建与确认。")}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><div><div class="card-title">最近构建</div><div class="card-sub">日志与产物在构建详情中查看</div></div><div class="right"><a class="btn sm" href="#/builds">全部构建</a></div></div>
+        <div class="card-body tight">
+          ${table([th("构建"), th("状态"), th("分支", "col-optional"), th("耗时", "col-optional"), th("时间", "col-optional")], buildRows, "暂无构建记录。")}
+        </div>
+      </div>
+    </div>`;
+}
+
+function checkItem(done, title, hint, href) {
+  return `<div class="check-item ${done ? "done" : ""}">
+    <div class="check-dot">${done ? "✓" : "·"}</div>
+    <div><b>${esc(title)}</b><span>${esc(hint)}</span></div>
+    <a class="btn sm" href="${href}">前往</a>
+  </div>`;
+}
+
+// ---------- 项目列表 ----------
+function renderProjects() {
+  const ls = listState("projects");
+  const query = ls.q.trim().toLowerCase();
+  let items = state.projects.filter((project) => {
+    if (query && ![project.name, project.image_repository, project.source_kind].join(" ").toLowerCase().includes(query)) return false;
+    if (ls.status && project.status !== ls.status) return false;
+    return true;
+  });
+  const { rows, total, ls: current } = paginate(items, "projects");
+  const statuses = [...new Set(state.projects.map((project) => project.status))];
+  const body = rows.map((project) => [
+    td(`<a class="cell-title" href="#/projects/${project.id}">${esc(project.name)}</a><div class="cell-sub">${esc(project.id.slice(0, 8))}</div>`),
+    td(esc(sourceLabel(project.source_kind)), "col-optional"),
+    td(`<span class="mono">${esc(project.image_repository || "—")}</span>`, "col-optional"),
+    td(badge(project.status)),
+    td(esc(fmtTime(project.updated_at)), "col-optional"),
+    td(`<div class="actions"><a class="btn sm" href="#/projects/${project.id}">详情</a></div>`, "right"),
+  ]);
+
+  return `${pageHead("项目", "源码接入、Dockerfile 与镜像仓库配置", `
+      <button class="btn" type="button" data-action="refresh">刷新</button>
+      <button class="btn primary" type="button" data-action="project-drawer">新建项目</button>
+    `)}
+    ${state.errors.projects ? notice("err", esc(state.errors.projects)) : ""}
+    <div class="card">
+      <div class="card-head">
+        <div><div class="card-title">全部项目</div><div class="card-sub">共 ${state.projects.length} 个</div></div>
+        <div class="right">
+          <input class="search" type="search" placeholder="搜索项目 / 镜像仓库" value="${esc(current.q)}" data-filter="projects.q">
+          <select class="filter-select" data-filter="projects.status">
+            <option value="">全部状态</option>
+            ${statuses.map((status) => `<option value="${esc(status)}" ${current.status === status ? "selected" : ""}>${esc(status)}</option>`).join("")}
+          </select>
+          <button class="btn sm" type="button" data-action="dense" data-key="projects">${current.dense ? "标准" : "紧凑"}</button>
+        </div>
+      </div>
+      <div class="card-body tight">
+        ${table([th("项目"), th("来源", "col-optional"), th("镜像仓库", "col-optional"), th("状态"), th("更新时间", "col-optional"), th("", "right")], body, "暂无项目，点击右上角新建。", current.dense)}
+        ${pager("projects", total, current.page, current.size)}
+      </div>
+    </div>`;
+}
+
+// ---------- 项目详情 ----------
+function renderProject(route) {
+  const detail = detailOf(route.id);
+  const project = detail ? detail.project : projectOf(route.id);
+  if (!project) {
+    return `${pageHead("项目", "无法加载项目")}${notice("err", "项目不存在或无权访问。")}<a class="btn" href="#/projects">返回项目列表</a>`;
+  }
+  const tab = route.tab;
+  const deps = state.deps[route.id] ? state.deps[route.id].items : [];
+  const builds = (detail && detail.builds) || [];
+  const tabs = `<div class="tabs">
+    ${projectTab(route.id, "overview", "概览", tab)}
+    ${projectTab(route.id, "builds", `构建 ${builds.length ? `(${builds.length})` : ""}`, tab)}
+    ${projectTab(route.id, "deployments", `部署 ${deps.length ? `(${deps.length})` : ""}`, tab)}
+    ${projectTab(route.id, "settings", "设置", tab)}
+  </div>`;
+  let body = "";
+  if (tab === "builds") body = projectBuildsTab(route.id, builds);
+  else if (tab === "deployments") body = projectDepsTab(route.id, deps);
+  else if (tab === "settings") body = projectSettingsTab(project);
+  else body = projectOverviewTab(project, detail, builds, deps);
+
+  return `${pageHead(esc(project.name), `${esc(sourceLabel(project.source_kind))} · <span class="mono">${esc(project.image_repository || "未设置镜像仓库")}</span>`, `
+      <span class="badge ${statusTone(project.status)}">${esc(project.status)}</span>
+      <button class="btn" type="button" data-action="refresh">刷新</button>
+      <a class="btn primary" href="#/deploy?project=${project.id}">新建部署</a>
+    `)}
+    ${tabs}
+    <div class="stack" data-tab-panel>${body}</div>`;
+}
+
+function projectTab(id, tab, label, active) {
+  return `<a class="tab ${active === tab ? "active" : ""}" href="#/projects/${id}/${tab}">${esc(label)}</a>`;
+}
+
+function projectOverviewTab(project, detail, builds, deps) {
+  const sc = (detail && detail.source_connection) || {};
+  const recentBuilds = builds.slice(0, 5).map((build) => [
+    td(`<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.ref || "—")}</div>`),
+    td(badge(build.status)),
+    td(esc(fmtTime(build.created_at)), "col-optional"),
+  ]);
+  const recentDeps = deps.slice(0, 5).map((dep) => [
+    td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a><div class="cell-sub">${esc(shortDigest(dep.image_digest))}</div>`),
+    td(badge(dep.status)),
+    td(esc(fmtTime(dep.created_at)), "col-optional"),
+  ]);
+  return `<div class="card">
+      <div class="card-head"><div><div class="card-title">项目信息</div><div class="card-sub">创建于 ${esc(fmtTime(project.created_at))}</div></div><div class="right"><span class="badge outline">${esc(project.id)}</span></div></div>
+      <div class="card-body">
+        <div class="meta-grid">
+          <div class="meta-item"><div class="m-label">来源</div><div class="m-value">${esc(sourceLabel(project.source_kind))}</div></div>
+          <div class="meta-item"><div class="m-label">默认分支</div><div class="m-value">${esc(sc.default_branch || "—")}</div></div>
+          <div class="meta-item"><div class="m-label">Dockerfile</div><div class="m-value">${esc(project.dockerfile_path)}</div></div>
+          <div class="meta-item"><div class="m-label">镜像仓库</div><div class="m-value">${esc(project.image_repository || "—")}</div></div>
+          <div class="meta-item"><div class="m-label">仓库 / 路径</div><div class="m-value">${esc(project.repo_ref || sc.path || "—")}</div></div>
+          <div class="meta-item"><div class="m-label">Endpoint</div><div class="m-value">${esc(sc.endpoint || "—")}</div></div>
+          <div class="meta-item"><div class="m-label">目标</div><div class="m-value">${esc(project.target_id || "未绑定")}</div></div>
+          <div class="meta-item"><div class="m-label">最近校验</div><div class="m-value">${esc(fmtTime(sc.last_validated_at))}</div></div>
+        </div>
+      </div>
+    </div>
+    <div class="grid g2">
+      <div class="card">
+        <div class="card-head"><div class="card-title">最近构建</div><div class="right"><a class="btn sm" href="#/projects/${project.id}/builds">全部构建</a></div></div>
+        <div class="card-body tight">${table([th("构建"), th("状态"), th("时间", "col-optional")], recentBuilds, "暂无构建，先去构建页触发。")}</div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div class="card-title">最近部署</div><div class="right"><a class="btn sm" href="#/projects/${project.id}/deployments">全部部署</a></div></div>
+        <div class="card-body tight">${table([th("Revision"), th("状态"), th("时间", "col-optional")], recentDeps, "暂无部署记录。")}</div>
+      </div>
+    </div>`;
+}
+
+function projectBuildsTab(projectId, builds) {
+  const ls = listState(`pbuilds:${projectId}`);
+  const { rows, total, ls: current } = paginate(builds, `pbuilds:${projectId}`);
+  const body = rows.map((build) => [
+    td(`<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.id)}</div>`),
+    td(esc(build.ref || "—"), "mono"),
+    td(badge(build.status)),
+    td(esc(fmtDuration(build.started_at || build.created_at, build.finished_at)), "col-optional"),
+    td(esc(fmtTime(build.created_at)), "col-optional"),
+    td(`<div class="actions"><a class="btn sm" href="#/builds/${build.id}">日志</a></div>`, "right"),
+  ]);
+  return `<div class="card">
+      <div class="card-head"><div><div class="card-title">触发构建</div><div class="card-sub">rootless BuildKit；构建参数逗号分隔 KEY=VALUE</div></div></div>
+      <div class="card-body">
+        <form class="inline-form" data-form="build" data-project="${projectId}">
+          <label class="field grow">分支<input name="ref" class="input" placeholder="留空使用默认分支"></label>
+          <label class="field grow">构建参数<input name="args" class="input" placeholder="VERSION=1.0.0,DEBUG=false"></label>
+          <button class="btn primary" type="submit">开始构建</button>
+        </form>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div><div class="card-title">构建历史</div><div class="card-sub">点击查看 SSE 日志与镜像产物</div></div><div class="right"><button class="btn sm" type="button" data-action="refresh">刷新</button></div></div>
+      <div class="card-body tight">
+        ${table([th("构建"), th("分支"), th("状态"), th("耗时", "col-optional"), th("时间", "col-optional"), th("", "right")], body, "暂无构建记录。", current.dense)}
+        ${pager(`pbuilds:${projectId}`, total, current.page, current.size)}
+      </div>
+    </div>`;
+}
+
+function projectDepsTab(projectId, deps) {
+  const body = deps.map((dep) => [
+    td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a><div class="cell-sub">${esc(dep.id.slice(0, 8))}</div>`),
+    td(badge(dep.status)),
+    td(`<span class="mono">${esc(shortDigest(dep.image_digest))}</span>`, "col-optional"),
+    td(esc(dep.error_code || "—"), "col-optional"),
+    td(esc(fmtTime(dep.created_at)), "col-optional"),
+    td(`<div class="actions"><a class="btn sm" href="#/deployments/${dep.id}">详情</a></div>`, "right"),
+  ]);
+  return `<div class="card">
+      <div class="card-head"><div><div class="card-title">部署记录</div><div class="card-sub">回滚会生成新的 revision，不重新构建</div></div><div class="right"><a class="btn primary sm" href="#/deploy?project=${projectId}">新建部署</a></div></div>
+      <div class="card-body tight">${table([th("Revision"), th("状态"), th("镜像 digest", "col-optional"), th("错误码", "col-optional"), th("时间", "col-optional"), th("", "right")], body, "暂无部署记录。")}</div>
+    </div>`;
+}
+
+function projectSettingsTab(project) {
+  return `<div class="card">
+      <div class="card-head"><div><div class="card-title">项目设置</div><div class="card-sub">当前版本仅支持只读查看</div></div><div class="right"><span class="badge warn">编辑未开放</span></div></div>
+      <div class="card-body">
+        <div class="summary-list">
+          <div class="summary-row"><b>项目名称</b><span>${esc(project.name)}</span></div>
+          <div class="summary-row"><b>来源类型</b><span>${esc(sourceLabel(project.source_kind))}</span></div>
+          <div class="summary-row"><b>仓库 / 路径</b><span>${esc(project.repo_ref || "—")}</span></div>
+          <div class="summary-row"><b>Dockerfile</b><span>${esc(project.dockerfile_path)}</span></div>
+          <div class="summary-row"><b>镜像仓库</b><span>${esc(project.image_repository || "—")}</span></div>
+          <div class="summary-row"><b>绑定目标</b><span>${esc(project.target_id || "未绑定")}</span></div>
+        </div>
+        <div class="form-actions">
+          <button class="btn" type="button" disabled>编辑项目（未开放）</button>
+          <button class="btn danger" type="button" disabled>删除项目（未开放）</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+// ---------- 构建列表 ----------
+function renderBuilds() {
+  const ls = listState("builds");
+  const builds = allBuilds();
+  const query = ls.q.trim().toLowerCase();
+  const filtered = builds.filter((build) => {
+    if (ls.project && build._project.id !== ls.project) return false;
+    if (ls.status && build.status !== ls.status) return false;
+    if (query && ![build.id, build.commit_sha, build.ref, build._project.name].join(" ").toLowerCase().includes(query)) return false;
+    return true;
+  });
+  const { rows, total, ls: current } = paginate(filtered, "builds");
+  const statuses = [...new Set(builds.map((build) => build.status))];
+  const body = rows.map((build) => [
+    td(`<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub mono">${esc(build.id.slice(0, 8))}</div>`),
+    td(`<a href="#/projects/${build._project.id}">${esc(build._project.name)}</a>`, "col-optional"),
+    td(esc(build.ref || "—"), "mono col-optional"),
+    td(badge(build.status)),
+    td(esc(fmtDuration(build.started_at || build.created_at, build.finished_at)), "col-optional"),
+    td(esc(fmtTime(build.created_at)), "col-optional"),
+    td(`<div class="actions"><a class="btn sm" href="#/builds/${build.id}">详情</a></div>`, "right"),
+  ]);
+  return `${pageHead("构建", "跨项目的构建记录；点击查看 SSE 日志与镜像产物", `
+      <button class="btn" type="button" data-action="refresh">刷新</button>
+      <a class="btn primary" href="#/projects">选择项目构建</a>
+    `)}
+    <div class="card">
+      <div class="card-head">
+        <div><div class="card-title">全部构建</div><div class="card-sub">共 ${builds.length} 条，展示最近 20 条/项目</div></div>
+        <div class="right">
+          <input class="search" type="search" placeholder="搜索 commit / 项目" value="${esc(current.q)}" data-filter="builds.q">
+          <select class="filter-select" data-filter="builds.project">
+            <option value="">全部项目</option>
+            ${state.projects.map((project) => `<option value="${project.id}" ${current.project === project.id ? "selected" : ""}>${esc(project.name)}</option>`).join("")}
+          </select>
+          <select class="filter-select" data-filter="builds.status">
+            <option value="">全部状态</option>
+            ${statuses.map((status) => `<option value="${esc(status)}" ${current.status === status ? "selected" : ""}>${esc(status)}</option>`).join("")}
+          </select>
+          <button class="btn sm" type="button" data-action="dense" data-key="builds">${current.dense ? "标准" : "紧凑"}</button>
+        </div>
+      </div>
+      <div class="card-body tight">
+        ${table([th("构建"), th("项目", "col-optional"), th("分支", "col-optional"), th("状态"), th("耗时", "col-optional"), th("时间", "col-optional"), th("", "right")], body, "暂无构建记录。", current.dense)}
+        ${pager("builds", total, current.page, current.size)}
+      </div>
+    </div>`;
+}
+
+// ---------- 构建详情 ----------
+function renderBuild(route) {
+  const data = state.buildData && state.buildData.id === route.id ? state.buildData.data : null;
+  if (!data) return `${pageHead("构建", route.id)}${notice("err", "构建不存在或无权访问。")}<a class="btn" href="#/builds">返回构建列表</a>`;
+  const build = data.build;
+  const project = data.project;
+  const artifacts = data.artifacts || [];
+  const timeline = data.timeline || [];
+  const active = ["QUEUED", "BUILDING", "PUSHING"].includes(build.status);
+  const artifactRows = artifacts.map((artifact) => [
+    td(`<span class="mono">${esc(shortDigest(artifact.digest, 28))}</span>`),
+    td(esc(artifact.registry || "—"), "col-optional"),
+    td(`<span class="mono">${esc(artifact.repository || "—")}</span>`, "col-optional"),
+    td(esc((artifact.tags || []).join(", ") || artifact.tag || "—"), "col-optional"),
+    td(esc(fmtBytes(artifact.size)), "col-optional"),
+  ]);
+  const timelineRows = timeline.map((item) => [
+    td(esc(item.from_state || "—")),
+    td(esc(item.to_state || "—")),
+    td(esc(fmtTime(item.created_at)), "col-optional"),
+  ]);
+  return `${pageHead(`构建 ${esc(build.id.slice(0, 8))}`, `${esc(project ? project.name : "—")} · <span class="mono">${esc(build.commit_sha || "—")}</span>`, `
+      <span id="build-live" class="badge ${statusTone(build.status)}">${esc(build.status)}${build.error_code ? ` · ${esc(build.error_code)}` : ""}</span>
+      <button class="btn" type="button" data-action="refresh">刷新</button>
+      ${active ? `<button class="btn danger" type="button" data-action="cancel-build" data-id="${build.id}">取消构建</button>` : ""}
+      ${project ? `<button class="btn" type="button" data-action="rebuild" data-project="${project.id}" data-ref="${esc(build.ref || "")}">重新构建</button>` : ""}
+      ${build.status === "SUCCEEDED" && project ? `<a class="btn primary" href="#/deploy?project=${project.id}&build=${build.id}">基于此构建部署</a>` : ""}
+    `)}
+    ${build.error_code ? notice("err", `<b>${esc(build.error_code)}</b>：${esc(build.error_detail || "构建失败")}`) : ""}
+    <div class="stack">
+      <div class="card">
+        <div class="card-head"><div class="card-title">构建信息</div></div>
+        <div class="card-body">
+          <div class="meta-grid">
+            <div class="meta-item"><div class="m-label">项目</div><div class="m-value">${esc(project ? project.name : "—")}</div></div>
+            <div class="meta-item"><div class="m-label">分支 / Ref</div><div class="m-value">${esc(build.ref || "—")}</div></div>
+            <div class="meta-item"><div class="m-label">提交</div><div class="m-value">${esc(build.commit_sha || "—")}</div></div>
+            <div class="meta-item"><div class="m-label">Runner</div><div class="m-value">${esc(build.runner_id || "—")}</div></div>
+            <div class="meta-item"><div class="m-label">快照大小</div><div class="m-value">${esc(fmtBytes(build.snapshot_bytes))}</div></div>
+            <div class="meta-item"><div class="m-label">开始 / 结束</div><div class="m-value">${esc(fmtTime(build.started_at))} → ${esc(fmtTime(build.finished_at))}</div></div>
+            <div class="meta-item"><div class="m-label">耗时</div><div class="m-value">${esc(fmtDuration(build.started_at || build.created_at, build.finished_at))}</div></div>
+            <div class="meta-item"><div class="m-label">创建时间</div><div class="m-value">${esc(fmtTime(build.created_at))}</div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><div><div class="card-title">构建日志</div><div class="card-sub">容器内滚动；SSE 实时回放</div></div><div class="right"><span class="badge outline">sse</span></div></div>
+        <div class="card-body">
+          <pre id="build-log" class="log tall" aria-live="polite"></pre>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><div class="card-title">镜像产物</div><div class="right"><span class="badge outline">digest 为准</span></div></div>
+        <div class="card-body tight">${table([th("Digest"), th("Registry", "col-optional"), th("Repository", "col-optional"), th("Tags", "col-optional"), th("大小", "col-optional")], artifactRows, "暂无镜像产物。")}</div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><div class="card-title">状态时间线</div></div>
+        <div class="card-body tight">${table([th("从"), th("到"), th("时间", "col-optional")], timelineRows, "暂无状态记录。")}</div>
+      </div>
+    </div>`;
+}
+
+// ---------- 部署列表 ----------
+function renderDeployments() {
+  const ls = listState("deployments");
+  const deps = allDeps();
+  const query = ls.q.trim().toLowerCase();
+  const filtered = deps.filter((dep) => {
+    if (ls.project && dep._project.id !== ls.project) return false;
+    if (ls.status && dep.status !== ls.status) return false;
+    if (query && ![dep.id, dep.image_digest, dep._project.name, dep.namespace].join(" ").toLowerCase().includes(query)) return false;
+    return true;
+  });
+  const { rows, total, ls: current } = paginate(filtered, "deployments");
+  const statuses = [...new Set(deps.map((dep) => dep.status))];
+  const body = rows.map((dep) => [
+    td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a><div class="cell-sub">${esc(dep._project.name)}</div>`),
+    td(badge(dep.status)),
+    td(`<span class="mono">${esc(shortDigest(dep.image_digest))}</span>`, "col-optional"),
+    td(esc(dep.namespace || "—"), "col-optional"),
+    td(esc(dep.error_code || "—"), "col-optional"),
+    td(esc(fmtTime(dep.created_at)), "col-optional"),
+    td(`<div class="actions"><a class="btn sm" href="#/deployments/${dep.id}">详情</a></div>`, "right"),
+  ]);
+  return `${pageHead("部署", "revision、Pod 状态与回滚；回滚复用历史 digest", `
+      <button class="btn" type="button" data-action="refresh">刷新</button>
+      <button class="btn primary" type="button" data-action="deploy-new">新建部署</button>
+    `)}
+    <div class="card">
+      <div class="card-head">
+        <div><div class="card-title">全部部署</div><div class="card-sub">共 ${deps.length} 条</div></div>
+        <div class="right">
+          <input class="search" type="search" placeholder="搜索项目 / digest" value="${esc(current.q)}" data-filter="deployments.q">
+          <select class="filter-select" data-filter="deployments.project">
+            <option value="">全部项目</option>
+            ${state.projects.map((project) => `<option value="${project.id}" ${current.project === project.id ? "selected" : ""}>${esc(project.name)}</option>`).join("")}
+          </select>
+          <select class="filter-select" data-filter="deployments.status">
+            <option value="">全部状态</option>
+            ${statuses.map((status) => `<option value="${esc(status)}" ${current.status === status ? "selected" : ""}>${esc(status)}</option>`).join("")}
+          </select>
+          <button class="btn sm" type="button" data-action="dense" data-key="deployments">${current.dense ? "标准" : "紧凑"}</button>
+        </div>
+      </div>
+      <div class="card-body tight">
+        ${table([th("Revision"), th("状态"), th("镜像 digest", "col-optional"), th("Namespace", "col-optional"), th("错误码", "col-optional"), th("时间", "col-optional"), th("", "right")], body, "暂无部署记录。", current.dense)}
+        ${pager("deployments", total, current.page, current.size)}
+      </div>
+    </div>`;
+}
+
+// ---------- 部署详情 ----------
+function renderDeployment(route) {
+  const data = state.deployment && state.deployment.id === route.id ? state.deployment.data : null;
+  if (!data) return `${pageHead("部署", route.id)}${notice("err", "部署不存在或无权访问。")}<a class="btn" href="#/deployments">返回部署列表</a>`;
+  const dep = data.deployment;
+  const project = data.project;
+  const events = data.events || [];
+  const pods = dep.pods || [];
+  let health = {};
+  try {
+    health = typeof dep.health_result === "string" ? JSON.parse(dep.health_result) : (dep.health_result || {});
+  } catch { health = {}; }
+  const access = health.access_url || health.AccessURL;
+  const podRows = pods.map((pod) => [
+    td(esc(pod.name), "mono"),
+    td(esc(pod.phase || "—")),
+    td(pod.ready ? `<span class="badge ok">Ready</span>` : `<span class="badge muted">NotReady</span>`),
+    td(esc(String(pod.restarts || 0)), "col-optional"),
+    td(esc((pod.containers || []).map((c) => `${c.name}:${c.ready ? "ready" : c.state || "waiting"}`).join(" · ") || "—"), "col-optional"),
+  ]);
+  const eventText = events.map((event) => `[${event.phase}] ${event.message}`).join("\n");
+  const terminal = ["SUCCEEDED", "FAILED", "ROLLED_BACK"].includes(dep.status);
+  const rollbackable = dep.revision >= 2;
+  return `${pageHead(`部署 revision ${dep.revision}`, `${esc(project ? project.name : "—")} · <span class="mono">${esc(dep.app_name || "—")}</span>`, `
+      <span id="dep-live" class="badge ${statusTone(dep.status)}">${esc(dep.status)}</span>
+      <button class="btn" type="button" data-action="refresh">刷新</button>
+      <a class="btn" href="#/projects/${dep.project_id}/deployments">项目部署</a>
+      <button class="btn danger" type="button" data-action="rollback" data-id="${dep.id}" ${rollbackable ? "" : "disabled"}>回滚到上一 revision</button>
+    `)}
+    ${dep.error_code ? notice("err", `<b>${esc(dep.error_code)}</b>：${esc(dep.error_detail || "部署失败")}`) : ""}
+    ${!terminal ? notice("info", "部署正在执行，页面每 2 秒自动刷新；离开页面会停止轮询。") : ""}
+    ${access ? notice("ok", `访问地址：<a class="mono" href="${esc(access)}" target="_blank" rel="noreferrer">${esc(access)}</a>`) : ""}
+    <div class="stack">
+      <div class="card">
+        <div class="card-head"><div class="card-title">部署信息</div><div class="right"><span class="badge outline">${esc(dep.namespace || "—")}</span></div></div>
+        <div class="card-body">
+          <div class="meta-grid">
+            <div class="meta-item"><div class="m-label">镜像 digest</div><div class="m-value">${esc(dep.image_digest || "—")}</div></div>
+            <div class="meta-item"><div class="m-label">应用名</div><div class="m-value">${esc(dep.app_name || "—")}</div></div>
+            <div class="meta-item"><div class="m-label">目标</div><div class="m-value">${esc(dep.target_id || "—")}</div></div>
+            <div class="meta-item"><div class="m-label">Plan</div><div class="m-value">${esc(data.plan && data.plan.plan_hash ? data.plan.plan_hash.slice(0, 18) : "—")}</div></div>
+            <div class="meta-item"><div class="m-label">开始</div><div class="m-value">${esc(fmtTime(dep.started_at))}</div></div>
+            <div class="meta-item"><div class="m-label">结束</div><div class="m-value">${esc(fmtTime(dep.finished_at))}</div></div>
+            <div class="meta-item"><div class="m-label">耗时</div><div class="m-value">${esc(fmtDuration(dep.started_at, dep.finished_at))}</div></div>
+            <div class="meta-item"><div class="m-label">回滚自</div><div class="m-value">${esc(dep.rollback_of || "—")}</div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><div><div class="card-title">Pod 状态</div><div class="card-sub">readiness 未通过时会阻塞 rollout</div></div></div>
+        <div class="card-body tight">${table([th("Pod"), th("Phase"), th("Ready"), th("重启", "col-optional"), th("容器状态", "col-optional")], podRows, "暂无 Pod 信息。")}</div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><div><div class="card-title">事件与 Pod 日志</div><div class="card-sub">部署结束时采集一次快照</div></div><div class="right"><a class="btn sm" href="/api/v1/deployments/${dep.id}/manifest" target="_blank" rel="noreferrer">查看清单</a></div></div>
+        <div class="card-body"><pre id="dep-events" class="log tall">${esc(eventText)}</pre></div>
+      </div>
+    </div>`;
+}
+
+// ---------- 部署向导 ----------
+async function initWizard(query) {
+  const requested = query.get("project") || "";
+  const buildId = query.get("build") || "";
+  const previous = state.wizard;
+  const projectId = requested || (previous && previous.projectId) || (state.projects[0] && state.projects[0].id) || "";
+  if (!previous || previous.projectId !== projectId) {
+    state.wizard = {
+      projectId,
+      buildId,
+      step: 1,
+      raw: null,
+      specId: null,
+      evidence: null,
+      validation: null,
+      plan: null,
+      planState: null,
+      artifact: null,
+      dirty: false,
+      error: "",
+    };
+  } else if (buildId) {
+    state.wizard.buildId = buildId;
+  }
+  if (projectId) {
+    await loadProjectDetail(projectId);
+    const detail = detailOf(projectId);
+    const builds = ((detail && detail.builds) || []).filter((build) => build.status === "SUCCEEDED");
+    if (!state.wizard.buildId && builds.length) state.wizard.buildId = builds[0].id;
+  }
+}
+
+function renderWizard() {
+  const wizard = state.wizard;
+  if (!state.projects.length) {
+    return `${pageHead("新建部署", "部署需要已有项目与成功构建")}
+      ${emptyState("还没有项目", "先接入一个包含 Dockerfile 的项目并完成构建。", `<a class="btn primary" href="#/projects">去创建项目</a>`)}`;
+  }
+  const project = projectOf(wizard.projectId);
+  const detail = wizard.projectId ? detailOf(wizard.projectId) : null;
+  const builds = ((detail && detail.builds) || []).filter((build) => build.status === "SUCCEEDED");
+  const stepLabels = ["基础", "网络与存储", "健康检查", "确认"];
+  const steps = `<div class="steps">
+    ${stepLabels.map((label, index) => {
+      const n = index + 1;
+      const cls = wizard.step === n ? "active" : wizard.step > n ? "done" : "";
+      return `${index ? '<span class="step-line"></span>' : ""}<button type="button" class="step ${cls}" data-action="wizard-step" data-step="${n}"><span class="num">${wizard.step > n ? "✓" : n}</span><span class="lbl">${label}</span></button>`;
+    }).join("")}
+  </div>`;
+
+  const body = wizard.step === 1
+    ? wizardStepBasic(wizard, project, builds)
+    : wizard.step === 2
+      ? wizardStepNetwork(wizard)
+      : wizard.step === 3
+        ? wizardStepHealth(wizard)
+        : wizardStepConfirm(wizard);
+
+  const footer = `<div class="wizard-footer">
+      <span class="hint">步骤 ${wizard.step}/4 · ${esc(stepLabels[wizard.step - 1])}</span>
+      <div class="right">
+        ${wizard.step > 1 ? `<button class="btn" type="button" data-action="wizard-prev">上一步</button>` : ""}
+        ${wizard.step < 4 ? `<button class="btn primary" type="button" data-action="wizard-next">下一步</button>` : ""}
+        ${wizard.step === 4 && wizard.raw ? `<button class="btn" type="button" data-action="wizard-save">保存并重新校验</button><button class="btn primary" type="button" data-action="wizard-confirm">确认并生成 DeployPlan</button>` : ""}
+        ${wizard.plan ? `<button id="deploy-plan-btn" class="btn primary" type="button" data-action="wizard-deploy" ${wizard.planState && wizard.planState.usable === false ? "disabled" : ""}>部署到 K3s</button>` : ""}
+      </div>
+    </div>`;
+
+  return `${pageHead("新建部署", `${esc(project ? project.name : "选择项目与成功构建")} · AppSpec → 4 步确认 → DeployPlan`, `
+      <a class="btn" href="#/deployments">部署列表</a>
+    `)}
+    ${wizard.error ? notice("err", esc(wizard.error)) : ""}
+    <div class="card">
+      <div class="card-body">${steps}</div>
+      <div class="card-body step-panel">${body}</div>
+    </div>
+    ${footer}`;
+}
+
+function wizardStepBasic(wizard, project, builds) {
+  const spec = wizard.raw;
+  const projectOptions = state.projects.map((item) => `<option value="${item.id}" ${item.id === wizard.projectId ? "selected" : ""}>${esc(item.name)} · ${esc(item.status)}</option>`).join("");
+  const buildOptions = builds.length
+    ? builds.map((build) => `<option value="${build.id}" ${build.id === wizard.buildId ? "selected" : ""}>${esc((build.commit_sha || build.id).slice(0, 8))} · ${esc(build.ref || "—")} · ${esc(fmtTime(build.created_at))}</option>`).join("")
+    : `<option value="">暂无成功构建</option>`;
+  const base = `<div class="form-section"><div class="form-section-title">来源</div>
+      <div class="form-grid">
+        <label class="field">项目<select name="project_id" data-wizard-project>${projectOptions}</select></label>
+        <label class="field">成功构建<select name="build_id" data-wizard-build>${buildOptions}</select></label>
+      </div>
+      <div class="form-actions">
+        <button class="btn primary" type="button" data-action="wizard-generate" ${project && wizard.buildId ? "" : "disabled"}>生成 AppSpec</button>
+        ${wizard.artifact && wizard.artifact.digest ? `<span class="hint mono">digest ${esc(shortDigest(wizard.artifact.digest, 24))}</span>` : `<span class="hint">会重新读取只读快照并抽取证据</span>`}
+      </div>
+    </div>`;
+  if (!spec) {
+    return `${base}<div class="empty-inline">尚未生成 AppSpec。选择项目与成功构建后点击「生成 AppSpec」。</div>`;
+  }
+  const ports = (spec.ports && spec.ports[0]) || {};
+  const resources = spec.resources || { requests: {}, limits: {} };
+  const app = spec.app || {};
+  return `${base}
+    <form id="wizard-form" data-form="wizard">
+      <div class="form-section">
+        <div class="form-section-title">应用</div>
+        <div class="form-grid">
+          <label class="field">应用名<input name="app_name" value="${esc(app.name || "")}" required></label>
+          <label class="field">镜像 digest（只读）<input class="locked" value="${esc((spec.image && spec.image.digest) || "")}" readonly></label>
+          <label class="field">副本数<input name="replicas" type="number" min="1" max="50" value="${esc(spec.replicas || 1)}"></label>
+          <label class="field">更新策略<select name="strategy">
+            <option value="RollingUpdate" ${(!spec.strategy || spec.strategy.type === "RollingUpdate") ? "selected" : ""}>RollingUpdate</option>
+            <option value="Recreate" ${spec.strategy && spec.strategy.type === "Recreate" ? "selected" : ""}>Recreate</option>
+          </select></label>
+          <label class="field">容器端口<input name="container_port" type="number" min="1" max="65535" value="${esc(ports.container_port || "")}" required></label>
+          <label class="field">Service 端口<input name="service_port" type="number" min="1" max="65535" value="${esc(ports.service_port || ports.container_port || "")}"></label>
+        </div>
+      </div>
+      <div class="form-section">
+        <div class="form-section-title">资源</div>
+        <div class="form-grid">
+          <label class="field">CPU requests<input name="cpu_req" value="${esc(resources.requests.cpu || "")}" placeholder="100m"></label>
+          <label class="field">内存 requests<input name="mem_req" value="${esc(resources.requests.memory || "")}" placeholder="128Mi"></label>
+          <label class="field">CPU limits<input name="cpu_lim" value="${esc(resources.limits.cpu || "")}" placeholder="500m"></label>
+          <label class="field">内存 limits<input name="mem_lim" value="${esc(resources.limits.memory || "")}" placeholder="512Mi"></label>
+        </div>
+      </div>
+    </form>`;
+}
+
+function wizardStepNetwork(wizard) {
+  const spec = wizard.raw;
+  if (!spec) return `<div class="empty-inline">请先在步骤 1 生成 AppSpec。</div>`;
+  const ingress = spec.ingress || {};
+  return `<form id="wizard-form" data-form="wizard">
+    <div class="form-section">
+      <div class="form-section-title">Ingress</div>
+      <div class="form-grid">
+        <label class="check-field"><input type="checkbox" name="ingress_enabled" ${ingress.enabled ? "checked" : ""}><span>启用 Ingress</span></label>
+        <label class="check-field"><input type="checkbox" name="ingress_tls" ${ingress.tls ? "checked" : ""}><span>启用 TLS</span></label>
+        <label class="field">Host<input name="ingress_host" value="${esc(ingress.host || "")}" placeholder="app.example.com"></label>
+        <label class="field">Path<input name="ingress_path" value="${esc(ingress.path || "/")}" placeholder="/"></label>
+        <label class="field">PathType<select name="ingress_path_type">
+          <option value="Prefix" ${(!ingress.path_type || ingress.path_type === "Prefix") ? "selected" : ""}>Prefix</option>
+          <option value="ImplementationSpecific" ${ingress.path_type === "ImplementationSpecific" ? "selected" : ""}>ImplementationSpecific</option>
+          <option value="Exact" ${ingress.path_type === "Exact" ? "selected" : ""}>Exact</option>
+        </select></label>
+        <label class="field">TLS Secret<input name="ingress_tls_secret" value="${esc(ingress.tls_secret || "")}" placeholder="可选，目标 namespace 中已存在"></label>
+      </div>
+      <div class="notice info">存储：当前 AppSpec 仅生成无状态工作负载，持久卷与 PVC 未开放。</div>
+    </div>
+    <div class="form-section">
+      <div class="form-section-title">环境变量</div>
+      <details class="advanced">
+        <summary>高级：编辑环境变量 JSON</summary>
+        <div class="advanced-body">
+          <label class="field">env（JSON 数组，敏感值请使用 secret_ref）<textarea name="env" rows="7">${esc(JSON.stringify(spec.env || [], null, 2))}</textarea><span class="field-error" id="wizard-env-error"></span></label>
+        </div>
+      </details>
+    </div>
+  </form>`;
+}
+
+function wizardStepHealth(wizard) {
+  const spec = wizard.raw;
+  if (!spec) return `<div class="empty-inline">请先在步骤 1 生成 AppSpec。</div>`;
+  const readiness = (spec.probes && spec.probes.readiness) || {};
+  const liveness = (spec.probes && spec.probes.liveness) || {};
+  return `<form id="wizard-form" data-form="wizard">
+    <div class="form-section">
+      <div class="form-section-title">Readiness</div>
+      <div class="form-grid">
+        <label class="field">HTTP 路径<input name="probe_path" value="${esc(readiness.path || "/healthz")}" placeholder="/healthz" required></label>
+        <label class="field">端口<input name="probe_port" type="number" min="1" max="65535" value="${esc(readiness.port || "")}" required></label>
+      </div>
+      <details class="advanced">
+        <summary>高级：探测时序与阈值</summary>
+        <div class="advanced-body">
+          <div class="form-grid">
+            <label class="field">initialDelaySeconds<input name="probe_initial" type="number" min="0" value="${esc(readiness.initial_delay_seconds || 0)}"></label>
+            <label class="field">periodSeconds<input name="probe_period" type="number" min="1" value="${esc(readiness.period_seconds || 10)}"></label>
+            <label class="field">timeoutSeconds<input name="probe_timeout" type="number" min="1" value="${esc(readiness.timeout_seconds || 1)}"></label>
+            <label class="field">failureThreshold<input name="probe_failure" type="number" min="1" value="${esc(readiness.failure_threshold || 3)}"></label>
+          </div>
+        </div>
+      </details>
+    </div>
+    <div class="form-section">
+      <div class="form-section-title">Liveness</div>
+      <div class="form-grid">
+        <label class="field">HTTP 路径（留空则不启用）<input name="live_path" value="${esc(liveness.path || "")}" placeholder="/livez"></label>
+        <label class="field">端口<input name="live_port" type="number" min="1" max="65535" value="${esc(liveness.port || "")}"></label>
+      </div>
+      <p class="hint">探针由平台固定渲染为 HTTP GET；不会执行自定义命令。</p>
+    </div>
+  </form>`;
+}
+
+function wizardStepConfirm(wizard) {
+  const spec = wizard.raw;
+  if (!spec) return `<div class="empty-inline">请先在步骤 1 生成 AppSpec。</div>`;
+  const ports = (spec.ports && spec.ports[0]) || {};
+  const ingress = spec.ingress || {};
+  const readiness = (spec.probes && spec.probes.readiness) || {};
+  const resources = spec.resources || { requests: {}, limits: {} };
+  const evidence = wizard.evidence || {};
+  const fields = evidence.fields || {};
+  const evidenceItems = Object.keys(fields).sort().map((path) => {
+    const meta = fields[path];
+    const classes = [];
+    if (meta.origin === "ai") classes.push("ai");
+    if ((meta.confidence || 0) < 0.6) classes.push("low");
+    const bits = [path, meta.source || "unknown", `${Math.round((meta.confidence || 0) * 100)}%`, meta.origin || ""];
+    if (meta.required) bits.push("必填");
+    return `<li class="${classes.join(" ")}">${esc(bits.filter(Boolean).join(" · "))}</li>`;
+  }).join("") || `<li class="muted">暂无字段证据</li>`;
+  const issues = (wizard.validation && wizard.validation.issues) || [];
+  const issueItems = issues.map((issue) => `<li class="${issue.severity === "warning" ? "warning" : "error"}">${esc(issue.field)} · ${esc(issue.code)} · ${esc(issue.message)}</li>`).join("") || `<li class="muted">无校验问题</li>`;
+  const status = (wizard.validation && wizard.validation.status) || "";
+  const ready = status === "PENDING_CONFIRM" || status === "CONFIRMED";
+  return `<div class="stack">
+    <div class="card">
+      <div class="card-head"><div><div class="card-title">部署摘要</div><div class="card-sub">确认前请检查镜像 digest、端口与资源</div></div><div class="right">${ready ? `<span class="badge ok">${status === "CONFIRMED" ? "已确认" : "可确认"}</span>` : `<span class="badge warn">${esc(status || "待校验")}</span>`}</div></div>
+      <div class="card-body">
+        <div class="summary-list">
+          <div class="summary-row"><b>应用名</b><span>${esc((spec.app && spec.app.name) || "—")}</span></div>
+          <div class="summary-row"><b>镜像 digest</b><span class="mono">${esc((spec.image && spec.image.digest) || "—")}</span></div>
+          <div class="summary-row"><b>副本 / 端口</b><span>${esc(spec.replicas || 1)} 副本 · 容器 ${esc(ports.container_port || "—")} → Service ${esc(ports.service_port || "—")}</span></div>
+          <div class="summary-row"><b>资源</b><span>requests ${esc(resources.requests.cpu || "—")} / ${esc(resources.requests.memory || "—")} · limits ${esc(resources.limits.cpu || "—")} / ${esc(resources.limits.memory || "—")}</span></div>
+          <div class="summary-row"><b>Ingress</b><span>${ingress.enabled ? `${esc(ingress.host || "未填 host")}${esc(ingress.path || "/")} · ${ingress.tls ? "TLS" : "HTTP"}` : "未启用"}</span></div>
+          <div class="summary-row"><b>Readiness</b><span>${esc(readiness.path || "—")}:${esc(readiness.port || "—")}</span></div>
+        </div>
+        ${ready ? "" : notice("warn", "存在阻塞确认的问题，请返回修改字段或查看后端校验信息。")}
+      </div>
+    </div>
+
+    <div class="grid g2">
+      <div class="card">
+        <div class="card-head"><div><div class="card-title">字段来源与置信度</div><div class="card-sub">灰色规则 / 紫色 AI / 橙色低置信度</div></div></div>
+        <div class="card-body"><ul class="evidence-list scroll-panel">${evidenceItems}</ul></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><div class="card-title">语义校验</div><div class="card-sub">危险字段与配额问题会阻止确认</div></div></div>
+        <div class="card-body"><ul class="issue-list scroll-panel">${issueItems}</ul></div>
+      </div>
+    </div>
+
+    <div id="plan-box">${renderPlanBox(wizard)}</div>
+  </div>`;
+}
+
+function renderPlanBox(wizard) {
+  if (!wizard.plan) {
+    return `<div class="card"><div class="card-head"><div><div class="card-title">DeployPlan</div><div class="card-sub">确认后生成不可变计划，默认 30 分钟有效</div></div><div class="right"><span class="badge muted">未生成</span></div></div>
+      <div class="card-body">${emptyState("尚未生成 DeployPlan", "点击下方「确认并生成 DeployPlan」；字段修改会使 plan 失效。")}</div></div>`;
+  }
+  const plan = wizard.plan;
+  const planState = wizard.planState || {};
+  const stateText = planState.usable === false ? (planState.expired ? "已过期" : planState.invalidated ? "已失效" : "不可用") : "可用";
+  const tone = planState.usable === false ? "warn" : "ok";
+  return `<div class="card">
+    <div class="card-head"><div><div class="card-title">DeployPlan 已生成</div><div class="card-sub">修改字段会立即失效；部署前请确认倒计时</div></div><div class="right"><span class="badge ${tone}">${esc(stateText)}</span></div></div>
+    <div class="card-body">
+      <div class="summary-list">
+        <div class="summary-row"><b>plan_hash</b><span class="plan-hash">${esc(plan.plan_hash)}</span></div>
+        <div class="summary-row"><b>namespace</b><span>${esc(plan.namespace || "—")}</span></div>
+        <div class="summary-row"><b>Ingress host</b><span>${esc(plan.ingress_host || "—")}</span></div>
+        <div class="summary-row"><b>过期时间</b><span>${esc(fmtTime(plan.expires_at))} · 剩余 <span id="plan-countdown" class="countdown">—</span></span></div>
+      </div>
+      <div class="grid g2">
+        <details class="advanced"><summary>清单 diff</summary><div class="advanced-body"><pre class="code">${esc(plan.diff || "（无差异）")}</pre></div></details>
+        <details class="advanced"><summary>渲染清单</summary><div class="advanced-body"><pre class="log">${esc(plan.manifest || "")}</pre></div></details>
+      </div>
+    </div>
+  </div>`;
+}
+
+// ---------- 渲染后：SSE / 轮询 / 倒计时 ----------
+function afterRender(route) {
+  if (route.name === "build") openBuildStream(route.id);
+  if (route.name === "deployment") {
+    const data = state.deployment && state.deployment.id === route.id ? state.deployment.data : null;
+    if (data && !["SUCCEEDED", "FAILED", "ROLLED_BACK"].includes(data.deployment.status)) {
+      scheduleDeploymentPoll(route.id);
+    }
+  }
+  if (route.name === "deploy" && state.wizard && state.wizard.plan) startPlanTimer();
+}
+
+function openBuildStream(id) {
+  if (state.events) { state.events.close(); state.events = null; }
+  const log = $("#build-log");
+  if (!log) return;
+  log.textContent = "";
+  const source = new EventSource(`/api/v1/builds/${id}/logs`);
+  state.events = source;
+  source.onmessage = (event) => {
+    log.textContent += `${event.data}\n`;
+    log.scrollTop = log.scrollHeight;
+  };
+  source.addEventListener("status", (event) => {
+    try {
+      const info = JSON.parse(event.data);
+      const live = $("#build-live");
+      if (live) {
+        live.textContent = `${info.status}${info.error_code ? ` · ${info.error_code}` : ""}`;
+        live.className = `badge ${statusTone(info.status)}`;
+      }
+    } catch { /* ignore */ }
+  });
+  source.addEventListener("done", () => {
+    closeBuildStream();
+    if (state.route.name !== "build" || state.route.id !== id) return;
+    const known = state.buildData && state.buildData.id === id ? state.buildData.data.build.status : "";
+    if (!["QUEUED", "BUILDING", "PUSHING"].includes(known)) return;
+    toast("构建已结束", "ok");
+    loadBuild(id, true).then(() => renderCurrent()).catch(() => {});
+  });
+  source.onerror = () => {
+    if (state.events) log.textContent += "[连接中断，自动重连中…]\n";
+  };
+}
+
+function closeBuildStream() {
+  if (state.events) { state.events.close(); state.events = null; }
+}
+
+function scheduleDeploymentPoll(id) {
+  if (state.depTimer) clearTimeout(state.depTimer);
+  state.depTimer = setTimeout(async () => {
+    state.depTimer = null;
+    if (state.route.name !== "deployment" || state.route.id !== id) return;
+    try {
+      await loadDeployment(id, true);
+      renderCurrent();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }, 2000);
+}
+
+function startPlanTimer() {
+  if (state.planTimer) clearInterval(state.planTimer);
+  const plan = state.wizard && state.wizard.plan;
+  const node = $("#plan-countdown");
+  if (!plan || !node) return;
+  const tick = () => {
+    const left = Math.floor((new Date(plan.expires_at).getTime() - Date.now()) / 1000);
+    if (left <= 0) {
+      node.textContent = "已过期";
+      node.classList.add("expired");
+      const deploy = $("#deploy-plan-btn");
+      if (deploy) deploy.disabled = true;
+      clearInterval(state.planTimer);
+      state.planTimer = null;
+      return;
+    }
+    node.classList.remove("expired");
+    const min = Math.floor(left / 60);
+    const sec = left % 60;
+    node.textContent = `${min}m ${String(sec).padStart(2, "0")}s`;
+  };
+  tick();
+  state.planTimer = setInterval(tick, 1000);
+}
+
+// ---------- 资源 ----------
+function renderResources(route) {
+  const tab = route.tab === "targets" ? "targets" : "credentials";
+  const tabs = `<div class="tabs">
+    <a class="tab ${tab === "credentials" ? "active" : ""}" href="#/resources/credentials">凭证与仓库</a>
+    <a class="tab ${tab === "targets" ? "active" : ""}" href="#/resources/targets">K8s 目标</a>
+  </div>`;
+  const head = pageHead("资源", "凭证加密存储；K8s 目标使用 namespace 级最小权限", `
+    <button class="btn" type="button" data-action="refresh">刷新</button>
+    <button class="btn primary" type="button" data-action="${tab === "targets" ? "target-drawer" : "credential-drawer"}">${tab === "targets" ? "接入 K3s" : "新建凭证"}</button>
+  `);
+  return `${head}${tabs}<div class="stack" data-tab-panel>${tab === "targets" ? renderTargets() : renderCredentials()}</div>`;
+}
+
+function renderCredentials() {
+  const ls = listState("credentials");
+  const query = ls.q.trim().toLowerCase();
+  const filtered = state.creds.filter((cred) => {
+    if (ls.status && cred.type !== ls.status) return false;
+    if (query && ![cred.type, cred.visibility, (cred.allowed_uses || []).join(" "), cred.fingerprint].join(" ").toLowerCase().includes(query)) return false;
+    return true;
+  });
+  const { rows, total, ls: current } = paginate(filtered, "credentials", 12);
+  const types = [...new Set(state.creds.map((cred) => cred.type))];
+  const body = rows.map((cred) => [
+    td(`<span class="cell-title">${esc(cred.type)}</span><div class="cell-sub mono">${esc(cred.id.slice(0, 8))}</div>`),
+    td(esc(cred.visibility || "space"), "col-optional"),
+    td(esc((cred.allowed_uses || []).join(", ") || "—"), "col-optional"),
+    td(`<span class="mono">${esc(shortDigest(cred.fingerprint, 22))}</span>`, "col-optional"),
+    td(esc(fmtTime(cred.created_at)), "col-optional"),
+    td(`<div class="actions"><button class="btn sm danger" type="button" data-action="revoke-credential" data-id="${cred.id}">撤销</button></div>`, "right"),
+  ]);
+  return `${state.errors.credentials ? notice("err", esc(state.errors.credentials)) : ""}
+    <div class="card">
+      <div class="card-head">
+        <div><div class="card-title">凭证</div><div class="card-sub">共 ${state.creds.length} 个；明文永不返回</div></div>
+        <div class="right">
+          <input class="search" type="search" placeholder="搜索类型 / 指纹" value="${esc(current.q)}" data-filter="credentials.q">
+          <select class="filter-select" data-filter="credentials.status">
+            <option value="">全部类型</option>
+            ${types.map((type) => `<option value="${esc(type)}" ${current.status === type ? "selected" : ""}>${esc(type)}</option>`).join("")}
+          </select>
+          <button class="btn sm" type="button" data-action="dense" data-key="credentials">${current.dense ? "标准" : "紧凑"}</button>
+        </div>
+      </div>
+      <div class="card-body tight">
+        ${table([th("类型"), th("可见性", "col-optional"), th("用途", "col-optional"), th("指纹", "col-optional"), th("创建时间", "col-optional"), th("", "right")], body, "暂无凭证。", current.dense)}
+        ${pager("credentials", total, current.page, current.size)}
+      </div>
+    </div>`;
+}
+
+function renderTargets() {
+  const body = state.targets.map((target) => [
+    td(`<span class="cell-title">${esc(target.name)}</span><div class="cell-sub mono">${esc(target.id.slice(0, 8))}</div>`),
+    td(esc(target.namespace || "—")),
+    td(`<span class="mono">${esc(target.api_server || "—")}</span>`, "col-optional"),
+    td(badge(target.status)),
+    td(esc(fmtTime(target.last_probed_at)), "col-optional"),
+    td(`<div class="actions"><button class="btn sm" type="button" data-action="probe-target" data-id="${target.id}">权限自检</button></div>`, "right"),
+  ]);
+  return `${state.errors.targets ? notice("err", esc(state.errors.targets)) : ""}
+    <div class="card">
+      <div class="card-head">
+        <div><div class="card-title">K8s 目标</div><div class="card-sub">只接受 namespace 级 SA token 或 kubeconfig；拒绝 cluster-admin</div></div>
+        <div class="right"><span class="badge outline">${state.targets.length} 个</span></div>
+      </div>
+      <div class="card-body tight">${table([th("名称"), th("Namespace"), th("API Server", "col-optional"), th("状态"), th("最近自检", "col-optional"), th("", "right")], body, "尚未接入 K8s 目标。")}</div>
+    </div>`;
+}
+
+// ---------- 设置与审计 ----------
+function renderSettings(route) {
+  const tab = ["members", "runners", "audit", "space"].includes(route.tab) ? route.tab : "members";
+  const labels = { members: "成员", runners: "执行器", audit: "审计", space: "空间设置" };
+  const tabs = `<div class="tabs">${Object.entries(labels).map(([key, label]) => `<a class="tab ${tab === key ? "active" : ""}" href="#/settings/${key}">${label}</a>`).join("")}</div>`;
+  const head = pageHead("设置与审计", "团队、执行器与空间级配置", `<button class="btn" type="button" data-action="refresh">刷新</button>`);
+  let body = "";
+  if (tab === "members") body = renderMembers();
+  else if (tab === "runners") body = renderRunners();
+  else if (tab === "audit") body = renderAudit();
+  else body = renderSpaceSettings();
+  return `${head}${tabs}<div class="stack" data-tab-panel>${body}</div>`;
+}
+
+function renderMembers() {
+  const owner = state.space && state.space.role === "owner";
+  const rows = state.members.map((member) => [
+    td(`<span class="cell-title">${esc(member.display_name || member.email)}</span><div class="cell-sub">${esc(member.email)}</div>`),
+    td(`<span class="badge ${member.role === "owner" ? "ai" : "outline"}">${esc(member.role)}</span>`),
+    td(esc(fmtTime(member.created_at)), "col-optional"),
+  ]);
+  const form = owner ? `<form class="inline-form" data-form="member">
+      <label class="field grow">邮箱<input name="email" type="email" placeholder="member@example.com" required></label>
+      <label class="field">角色<select name="role"><option value="member">member</option><option value="viewer">viewer</option><option value="owner">owner</option></select></label>
+      <button class="btn primary" type="submit">添加成员</button>
+    </form>
+    <p class="hint">只支持添加已注册用户；邀请未注册用户（未开放）。</p>`
+    : notice("warn", "只有 owner 可以添加成员。");
+  return `<div class="card">
+      <div class="card-head"><div><div class="card-title">成员</div><div class="card-sub">共 ${state.members.length} 人</div></div><div class="right"><span class="badge outline">${esc(state.space ? state.space.role : "")}</span></div></div>
+      <div class="card-body tight">${table([th("成员"), th("角色"), th("加入时间", "col-optional")], rows, "暂无成员信息。")}</div>
+      <div class="card-body">${form}</div>
+    </div>`;
+}
+
+function renderRunners() {
+  const runners = new Map();
+  for (const build of allBuilds()) {
+    if (!build.runner_id) continue;
+    const current = runners.get(build.runner_id);
+    if (!current || new Date(build.created_at) > new Date(current.created_at)) runners.set(build.runner_id, build);
+  }
+  const rows = [...runners.entries()].map(([id, build]) => [
+    td(`<span class="mono">${esc(id)}</span>`),
+    td(`<a href="#/builds/${build.id}">${esc(build.id.slice(0, 8))}</a>`),
+    td(esc(fmtTime(build.created_at)), "col-optional"),
+  ]);
+  return `<div class="card">
+      <div class="card-head"><div><div class="card-title">执行器</div><div class="card-sub">数据来自构建记录，不含实时心跳</div></div><div class="right"><span class="badge warn">实时状态未开放</span></div></div>
+      <div class="card-body">
+        ${notice("warn", "当前后端未提供 Runner 注册、心跳与容量查询 API；本页不展示模拟数据。")}
+        <div class="form-actions">
+          <button class="btn" type="button" disabled>注册执行器（未开放）</button>
+          <button class="btn" type="button" disabled>轮换 Runner Token（未开放）</button>
+        </div>
+      </div>
+      <div class="card-body tight">${table([th("Runner ID"), th("最近构建"), th("时间", "col-optional")], rows, "构建记录中尚未出现 Runner。")}</div>
+    </div>`;
+}
+
+function renderAudit() {
+  const ls = listState("audit");
+  const query = ls.q.trim().toLowerCase();
+  const filtered = state.audit.filter((event) => {
+    if (ls.status && event.result !== ls.status) return false;
+    if (query && ![event.action, event.resource_type, event.resource_id, event.request_id].join(" ").toLowerCase().includes(query)) return false;
+    return true;
+  });
+  const { rows, total, ls: current } = paginate(filtered, "audit", 15);
+  const results = [...new Set(state.audit.map((event) => event.result))];
+  const body = rows.map((event) => [
+    td(esc(fmtTime(event.created_at))),
+    td(`<span class="mono">${esc(event.action)}</span>`),
+    td(esc(`${event.resource_type}:${event.resource_id}`), "col-optional"),
+    td(event.result === "SUCCESS" ? `<span class="badge ok">SUCCESS</span>` : `<span class="badge err">${esc(event.result)}</span>`),
+    td(esc(event.request_id || "—"), "col-optional"),
+  ]);
+  return `<div class="card">
+      <div class="card-head">
+        <div><div class="card-title">审计事件</div><div class="card-sub">append-only；最近 20 条</div></div>
+        <div class="right">
+          <input class="search" type="search" placeholder="搜索 action / 资源" value="${esc(current.q)}" data-filter="audit.q">
+          <select class="filter-select" data-filter="audit.status">
+            <option value="">全部结果</option>
+            ${results.map((result) => `<option value="${esc(result)}" ${current.status === result ? "selected" : ""}>${esc(result)}</option>`).join("")}
+          </select>
+          <button class="btn sm" type="button" data-action="dense" data-key="audit">${current.dense ? "标准" : "紧凑"}</button>
+        </div>
+      </div>
+      <div class="card-body tight">
+        ${state.errors.audit ? notice("warn", "无权查看审计或加载失败：" + esc(state.errors.audit)) : ""}
+        ${table([th("时间"), th("动作"), th("资源", "col-optional"), th("结果"), th("Request ID", "col-optional")], body, "暂无审计事件。", current.dense)}
+        ${pager("audit", total, current.page, current.size)}
+      </div>
+    </div>`;
+}
+
+function renderSpaceSettings() {
+  const space = state.space;
+  return `<div class="grid g2">
+    <div class="card">
+      <div class="card-head"><div><div class="card-title">当前空间</div><div class="card-sub">空间级配置</div></div><div class="right"><span class="badge warn">编辑未开放</span></div></div>
+      <div class="card-body">
+        <div class="summary-list">
+          <div class="summary-row"><b>名称</b><span>${esc(space ? space.name : "—")}</span></div>
+          <div class="summary-row"><b>Slug</b><span class="mono">${esc(space ? space.slug : "—")}</span></div>
+          <div class="summary-row"><b>类型</b><span>${esc(space ? space.type : "—")}</span></div>
+          <div class="summary-row"><b>我的角色</b><span>${esc(space ? space.role : "—")}</span></div>
+          <div class="summary-row"><b>创建时间</b><span>${esc(fmtTime(space ? space.created_at : ""))}</span></div>
+        </div>
+        <div class="form-actions">
+          <button class="btn" type="button" disabled>重命名（未开放）</button>
+          <button class="btn danger" type="button" disabled>删除空间（未开放）</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div><div class="card-title">新建空间</div><div class="card-sub">创建后自动成为 owner</div></div></div>
+      <div class="card-body">
+        <form class="stack-form" data-form="space">
+          <label class="field">空间名称<input name="name" placeholder="Platform Team" required></label>
+          <button class="btn primary" type="submit">创建空间</button>
+        </form>
+        <p class="hint">空间管理 API 目前仅支持创建；重命名与删除未开放。</p>
+      </div>
+    </div>
+  </div>`;
+}
+
+// ---------- 抽屉与弹窗 ----------
+function openDrawer(title, sub, body, footer) {
+  $("#drawer-root").innerHTML = `<div class="drawer">
+    <div class="drawer-scrim" data-action="close-drawer"></div>
+    <div class="drawer-panel" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+      <div class="drawer-head">
+        <div><h3>${esc(title)}</h3><p>${esc(sub)}</p></div>
+        <button class="icon-btn" type="button" data-action="close-drawer" aria-label="关闭">×</button>
+      </div>
+      <div class="drawer-body">${body}</div>
+      <div class="drawer-foot">${footer}</div>
+    </div>
+  </div>`;
+}
+
+function closeDrawer() { $("#drawer-root").replaceChildren(); }
+
+function openModal(title, body, footer) {
+  $("#modal-root").innerHTML = `<div class="modal">
+    <div class="modal-scrim" data-action="close-modal"></div>
+    <div class="modal-panel" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+      <div class="modal-head"><h3>${esc(title)}</h3><button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">×</button></div>
+      <div class="modal-body">${body}</div>
+      <div class="modal-foot">${footer}</div>
+    </div>
+  </div>`;
+}
+
+function closeModal() { $("#modal-root").replaceChildren(); }
+
+function toggleBlocks(selector, attribute, value) {
+  for (const node of $$(selector)) node.hidden = node.dataset[attribute] !== value;
+}
+
+// ---------- 创建表单 ----------
+function openProjectDrawer() {
+  const sourceCreds = state.creds.filter((cred) => ["git", "gitlab", "ssh"].includes(cred.type));
+  const regCreds = state.creds.filter((cred) => cred.type === "registry");
+  const targets = state.targets;
+  openDrawer("新建项目", "分支与 Dockerfile 会在线校验，失败不会落库", `
+    <form id="drawer-form" data-form="project" class="stack-form">
+      <div class="form-grid">
+        <label class="field">项目名称<input name="name" placeholder="demo-app" required></label>
+        <label class="field">来源<select name="source_kind" data-project-source>
+          <option value="github">GitHub</option>
+          <option value="gitlab">自建 GitLab</option>
+          <option value="ssh_path">SSH 路径</option>
+        </select></label>
+      </div>
+      <div data-source="github">
+        <label class="field">GitHub 仓库（owner/repo）<input name="github_repo" placeholder="acme/demo"></label>
+      </div>
+      <div data-source="gitlab" hidden>
+        <div class="form-grid">
+          <label class="field">GitLab 地址<input name="gitlab_endpoint" placeholder="https://gitlab.example.com"></label>
+          <label class="field">项目路径<input name="gitlab_repo" placeholder="group/demo"></label>
+        </div>
+      </div>
+      <div data-source="ssh_path" hidden>
+        <div class="form-grid">
+          <label class="field">SSH 主机[:端口]<input name="ssh_host" placeholder="git.example.com:22"></label>
+          <label class="field">服务器目录<input name="ssh_path" placeholder="/srv/repos/demo"></label>
+          <label class="field">Git 分支<input name="ssh_ref" placeholder="main"></label>
+        </div>
+      </div>
+      <div class="form-grid">
+        <label class="field">默认分支<input name="default_branch" placeholder="main"></label>
+        <label class="field">Dockerfile 路径<input name="dockerfile_path" value="Dockerfile"></label>
+        <label class="field">源码凭证<select name="credential_id" required>
+          <option value="">选择凭证</option>
+          ${sourceCreds.map((cred) => `<option value="${cred.id}">${esc(cred.type)} · ${esc(cred.fingerprint.slice(0, 10))}</option>`).join("")}
+        </select></label>
+        <label class="field">Harbor 凭证<select name="registry_credential_id">
+          <option value="">不设置</option>
+          ${regCreds.map((cred) => `<option value="${cred.id}">${esc(cred.fingerprint.slice(0, 10))}</option>`).join("")}
+        </select></label>
+        <label class="field">K8s 目标<select name="target_id">
+          <option value="">不绑定</option>
+          ${targets.map((target) => `<option value="${target.id}">${esc(target.name)} · ${esc(target.namespace)}</option>`).join("")}
+        </select></label>
+        <label class="field">镜像仓库<input name="image_repository" placeholder="team/demo-app"></label>
+      </div>
+    </form>`, `
+    <button class="btn" type="button" data-action="close-drawer">取消</button>
+    <button class="btn primary" type="submit" form="drawer-form">校验并创建</button>`);
+}
+
+function openCredentialDrawer() {
+  openDrawer("新建凭证", "凭证加密存储，API 与日志永不返回明文", `
+    <form id="drawer-form" data-form="credential" class="stack-form">
+      <div class="form-grid">
+        <label class="field">类型<select name="type" data-cred-type>
+          <option value="registry">registry（镜像仓库）</option>
+          <option value="git">git（GitHub PAT / App）</option>
+          <option value="gitlab">gitlab（PAT）</option>
+          <option value="ssh">ssh（私钥）</option>
+          <option value="kubeconfig">kubeconfig</option>
+          <option value="sa_token">ServiceAccount token</option>
+          <option value="build_secret">build_secret</option>
+        </select></label>
+        <label class="field">可见性<select name="visibility"><option value="space">space</option><option value="private">private</option></select></label>
+      </div>
+
+      <div data-cred="registry">
+        <div class="form-grid">
+          <label class="field">Registry 主机<input name="registry" placeholder="harbor.example.com"></label>
+          <label class="field">用户名<input name="registry_username" autocomplete="off"></label>
+          <label class="field wide">密码<input name="registry_password" type="password" autocomplete="new-password"></label>
+        </div>
+      </div>
+      <div data-cred="git" hidden>
+        <label class="field">GitHub Token<input name="git_token" type="password" autocomplete="off"></label>
+        <p class="hint">也支持在 API 中直接写入 App 私钥字段；控制台只提供 PAT。</p>
+      </div>
+      <div data-cred="gitlab" hidden>
+        <label class="field">GitLab Token<input name="gitlab_token" type="password" autocomplete="off"></label>
+      </div>
+      <div data-cred="ssh" hidden>
+        <div class="form-grid">
+          <label class="field">用户名<input name="ssh_username" placeholder="git"></label>
+          <label class="field">Known Hosts<input name="ssh_known_hosts" placeholder="可选"></label>
+          <label class="field wide">私钥<textarea name="ssh_private_key" rows="6"></textarea></label>
+        </div>
+      </div>
+      <div data-cred="kubeconfig" hidden>
+        <label class="field">kubeconfig<textarea name="kubeconfig" rows="8"></textarea></label>
+      </div>
+      <div data-cred="sa_token" hidden>
+        <div class="form-grid">
+          <label class="field">API Server<input name="api_server" placeholder="https://198.51.100.10:6443"></label>
+          <label class="field">Token<textarea name="sa_token" rows="4"></textarea></label>
+          <label class="field wide">CA PEM<textarea name="ca_pem" rows="4"></textarea></label>
+        </div>
+      </div>
+      <div data-cred="build_secret" hidden>
+        <label class="field">Secret 值<input name="secret_value" type="password" autocomplete="off"></label>
+      </div>
+    </form>`, `
+    <button class="btn" type="button" data-action="close-drawer">取消</button>
+    <button class="btn primary" type="submit" form="drawer-form">创建凭证</button>`);
+}
+
+function openTargetDrawer() {
+  openDrawer("接入 K3s", "只接受 namespace 级 SA token 或 kubeconfig", `
+    <form id="drawer-form" data-form="target" class="stack-form">
+      <div class="form-grid">
+        <label class="field">名称<input name="name" placeholder="dev" required></label>
+        <label class="field">Namespace<input name="namespace" placeholder="app-a" required></label>
+        <label class="field">IngressClass<input name="ingress_class" value="traefik"></label>
+        <label class="field">Base Domain<input name="base_domain" placeholder="apps.example.com"></label>
+        <label class="field wide">认证方式<select name="auth_type" data-auth-type>
+          <option value="sa_token">ServiceAccount token</option>
+          <option value="kubeconfig">kubeconfig</option>
+        </select></label>
+      </div>
+      <div data-auth="sa_token">
+        <div class="form-grid">
+          <label class="field wide">API Server<input name="api_server" placeholder="https://198.51.100.10:6443"></label>
+          <label class="field wide">SA Token<textarea name="token" rows="3"></textarea></label>
+          <label class="field wide">集群 CA PEM<textarea name="ca" rows="3"></textarea></label>
+        </div>
+      </div>
+      <div data-auth="kubeconfig" hidden>
+        <label class="field">kubeconfig<textarea name="kubeconfig" rows="8"></textarea></label>
+      </div>
+    </form>`, `
+    <button class="btn" type="button" data-action="close-drawer">取消</button>
+    <button class="btn primary" type="submit" form="drawer-form">创建并自检</button>`);
+}
+
+// ---------- 表单提交 ----------
+async function submitProject(form) {
+  const kind = form.source_kind.value;
+  const body = {
+    name: field(form, "name").value.trim(),
+    source_kind: kind,
+    repo_ref: "",
+    endpoint: "",
+    path: "",
+    default_branch: form.default_branch.value.trim(),
+    dockerfile_path: form.dockerfile_path.value.trim() || "Dockerfile",
+    credential_id: form.credential_id.value,
+    registry_credential_id: form.registry_credential_id.value,
+    target_id: form.target_id.value,
+    image_repository: form.image_repository.value.trim(),
+  };
+  if (kind === "github") body.repo_ref = form.github_repo.value.trim();
+  if (kind === "gitlab") {
+    body.repo_ref = form.gitlab_repo.value.trim();
+    body.endpoint = form.gitlab_endpoint.value.trim();
+  }
+  if (kind === "ssh_path") {
+    body.repo_ref = form.ssh_ref.value.trim() || "main";
+    body.endpoint = form.ssh_host.value.trim();
+    body.path = form.ssh_path.value.trim();
+  }
+  const data = await api(`/spaces/${state.space.id}/projects`, { method: "POST", body });
+  closeDrawer();
+  toast("项目已创建", "ok");
+  await loadBase();
+  const id = data.project && data.project.id;
+  if (id) navigate(`#/projects/${id}`);
+  else renderCurrent();
+}
+
+async function submitCredential(form) {
+  const type = form.type.value;
+  let payload = {};
+  if (type === "registry") {
+    payload = { registry: form.registry.value.trim(), username: form.registry_username.value.trim(), password: form.registry_password.value };
+    if (!payload.registry || !payload.password) throw new Error("registry 需要主机、用户名与密码");
+  } else if (type === "git") {
+    payload = { token: form.git_token.value.trim() };
+    if (!payload.token) throw new Error("GitHub token 不能为空");
+  } else if (type === "gitlab") {
+    payload = { token: form.gitlab_token.value.trim() };
+    if (!payload.token) throw new Error("GitLab token 不能为空");
+  } else if (type === "ssh") {
+    payload = { username: form.ssh_username.value.trim(), private_key: form.ssh_private_key.value, known_hosts: form.ssh_known_hosts.value.trim() };
+    if (!payload.username || !payload.private_key) throw new Error("SSH 需要用户名与私钥");
+  } else if (type === "kubeconfig") {
+    payload = { kubeconfig: form.kubeconfig.value };
+    if (!payload.kubeconfig.trim()) throw new Error("kubeconfig 不能为空");
+  } else if (type === "sa_token") {
+    payload = { api_server: form.api_server.value.trim(), token: form.sa_token.value.trim(), ca_cert_pem: form.ca_pem.value.trim() };
+    if (!payload.api_server || !payload.token) throw new Error("SA token 需要 API Server 与 token");
+  } else if (type === "build_secret") {
+    payload = { value: form.secret_value.value };
+    if (!payload.value) throw new Error("build_secret 值不能为空");
+  }
+  await api(`/spaces/${state.space.id}/credentials`, {
+    method: "POST",
+    body: { type, visibility: form.visibility.value, payload },
+  });
+  closeDrawer();
+  toast("凭证已创建", "ok");
+  await loadBase();
+  renderCurrent();
+}
+
+async function submitTarget(form) {
+  const type = form.auth_type.value;
+  const auth = type === "kubeconfig"
+    ? { auth_type: "kubeconfig", kubeconfig: form.kubeconfig.value }
+    : { auth_type: "sa_token", api_server: form.api_server.value.trim(), token: form.token.value.trim(), ca_cert_pem: form.ca.value.trim() };
+  await api(`/spaces/${state.space.id}/targets`, {
+    method: "POST",
+    body: {
+      name: form.name.value.trim(),
+      namespace: form.namespace.value.trim(),
+      ingress_class: form.ingress_class.value.trim(),
+      base_domain: form.base_domain.value.trim(),
+      auth,
+    },
+  });
+  closeDrawer();
+  toast("K8s 目标已创建", "ok");
+  await loadBase();
+  renderCurrent();
+}
+
+async function submitBuild(form) {
+  const projectId = form.dataset.project;
+  const body = { ref: form.ref.value.trim(), build_args: parseArgs(form.args.value) };
+  const data = await api(`/spaces/${state.space.id}/projects/${projectId}/builds`, { method: "POST", body });
+  toast(data.deduplicated ? "命中幂等键，复用已有构建" : "构建已触发", "ok");
+  state.loadedAt.details[projectId] = 0;
+  navigate(`#/builds/${data.build.id}`);
+}
+
+function parseArgs(raw) {
   const out = {};
   for (const pair of raw.split(",")) {
     const item = pair.trim();
     if (!item) continue;
-    const idx = item.indexOf("=");
-    if (idx <= 0) continue;
-    out[item.slice(0, idx).trim()] = item.slice(idx + 1).trim();
+    const index = item.indexOf("=");
+    if (index <= 0) continue;
+    out[item.slice(0, index).trim()] = item.slice(index + 1).trim();
   }
   return out;
 }
 
-function closeBuildStream() {
-  if (state.events) {
-    state.events.close();
-    state.events = null;
+async function submitMember(form) {
+  await api(`/spaces/${state.space.id}/members`, {
+    method: "POST",
+    body: { email: form.email.value.trim(), role: form.role.value },
+  });
+  toast("成员已添加", "ok");
+  await loadBase();
+  renderCurrent();
+}
+
+async function submitSpace(form) {
+  const space = await api("/spaces", { method: "POST", body: { name: field(form, "name").value.trim(), type: "team" } });
+  toast("空间已创建", "ok");
+  await loadMe();
+  const created = state.spaces.find((item) => item.id === space.id) || space;
+  await selectSpace(created);
+  navigate("#/overview");
+}
+
+// ---------- 向导交互 ----------
+function field(form, name) {
+  return form.elements.namedItem(name);
+}
+
+function setFieldError(input, message) {
+  if (!input) return;
+  const label = input.closest("label") || input.parentElement;
+  if (!label) return;
+  let node = label.querySelector(".field-error");
+  if (!node) {
+    node = document.createElement("span");
+    node.className = "field-error";
+    label.append(node);
+  }
+  node.textContent = message || "";
+}
+
+function clearFieldErrors(form) {
+  if (!form) return;
+  for (const node of form.querySelectorAll(".field-error")) node.textContent = "";
+}
+
+function showApiError(err) {
+  toast((err && err.message) || "操作失败", "err");
+  const details = (err && err.details) || [];
+  if (details.length) {
+    openModal("操作未完成", `<p>${esc(err.message)}</p>
+      <ul class="issue-list">${details.map((item) => `<li class="error">${esc(item)}</li>`).join("")}</ul>`,
+      `<button class="btn" type="button" data-action="close-modal">关闭</button>`);
   }
 }
 
-function setBuildStatus(text, error = false) {
-  const node = $("#build-status");
-  node.textContent = text;
-  node.className = error ? "badge err" : "badge muted";
-}
-
-function appendBuildLine(line) {
-  const node = $("#build-logs");
-  node.textContent += line + "\n";
-  node.scrollTop = node.scrollHeight;
-}
-
-function watchBuild(buildId) {
-  closeBuildStream();
-  $("#build-logs").textContent = "";
-  $("#build-cancel").disabled = false;
-  state.build = { id: buildId };
-  setBuildStatus(`构建 ${buildId} 进行中…`);
-  const source = new window.EventSource(`/api/v1/builds/${buildId}/logs`);
-  state.events = source;
-  source.onmessage = (event) => appendBuildLine(event.data);
-  source.addEventListener("status", (event) => {
-    try {
-      const info = JSON.parse(event.data);
-      setBuildStatus(`状态：${info.status}${info.error_code ? " · " + info.error_code : ""}`, info.status === "FAILED" || info.status === "TIMEOUT");
-    } catch {
-      /* ignore */
-    }
-  });
-  source.addEventListener("done", () => {
-    closeBuildStream();
-    $("#build-cancel").disabled = true;
-    loadProjects();
-  });
-  source.onerror = () => {
-    if (state.events) {
-      appendBuildLine("[连接中断，自动重连中…]");
-    }
-  };
-}
-
-async function triggerBuild(event) {
-  event.preventDefault();
-  if (!state.space) return;
-  const projectId = $("#build-project").value;
-  if (!projectId) {
-    output("请先创建项目");
+function setBusy(node, busy) {
+  if (!node) return;
+  if (busy) {
+    node.dataset.label = node.textContent;
+    node.disabled = true;
+    node.textContent = "处理中…";
     return;
   }
+  node.disabled = false;
+  if (node.dataset.label) {
+    node.textContent = node.dataset.label;
+    delete node.dataset.label;
+  }
+}
+
+// 读取当前步骤表单并合并进 wizard.raw；返回错误信息数组。
+function syncWizardForm() {
+  const wizard = state.wizard;
+  const form = $("#wizard-form");
+  if (!wizard || !wizard.raw || !form) return [];
+  clearFieldErrors(form);
+  const spec = JSON.parse(JSON.stringify(wizard.raw));
+  const errors = [];
+  const fail = (input, message) => {
+    setFieldError(input, message);
+    errors.push(message);
+  };
+  const toInt = (input, fallback, min, max) => {
+    const raw = input.value.trim();
+    if (!raw) return fallback;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < min || n > max) {
+      fail(input, `需为 ${min}–${max} 的整数`);
+      return fallback;
+    }
+    return n;
+  };
+
+  if (wizard.step === 1) {
+    const name = form.app_name.value.trim();
+    if (!name) fail(form.app_name, "应用名不能为空");
+    else if (!/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(name)) fail(form.app_name, "需符合 DNS-1123：小写字母、数字与连字符");
+    spec.app = { ...(spec.app || {}), name };
+    spec.replicas = toInt(form.replicas, 1, 1, 50);
+    spec.strategy = { type: form.strategy.value };
+    const existingPort = (spec.ports && spec.ports[0]) || {};
+    const cport = toInt(form.container_port, 0, 1, 65535);
+    if (!cport) fail(form.container_port, "容器端口不能为空");
+    const sport = toInt(form.service_port, cport || existingPort.service_port || 0, 1, 65535);
+    spec.ports = [{
+      name: existingPort.name || "http",
+      container_port: cport || existingPort.container_port || 0,
+      service_port: sport || cport || existingPort.service_port || 0,
+      protocol: existingPort.protocol || "TCP",
+    }];
+    spec.resources = {
+      requests: { cpu: form.cpu_req.value.trim(), memory: form.mem_req.value.trim() },
+      limits: { cpu: form.cpu_lim.value.trim(), memory: form.mem_lim.value.trim() },
+    };
+  } else if (wizard.step === 2) {
+    const ingress = {
+      enabled: form.ingress_enabled.checked,
+      tls: form.ingress_tls.checked,
+      host: form.ingress_host.value.trim(),
+      path: form.ingress_path.value.trim() || "/",
+      path_type: form.ingress_path_type.value,
+      tls_secret: form.ingress_tls_secret.value.trim(),
+    };
+    if (ingress.enabled && !ingress.host) fail(form.ingress_host, "启用 Ingress 时必须填写 host");
+    spec.ingress = ingress;
+    const rawEnv = form.env.value.trim();
+    if (!rawEnv) {
+      spec.env = [];
+    } else {
+      try {
+        const parsed = JSON.parse(rawEnv);
+        if (!Array.isArray(parsed)) throw new Error("env 必须是 JSON 数组");
+        spec.env = parsed;
+      } catch (err) {
+        fail(form.env, err.message || "env 不是合法 JSON");
+      }
+    }
+  } else if (wizard.step === 3) {
+    const path = form.probe_path.value.trim();
+    if (!path) fail(form.probe_path, "Readiness 路径不能为空");
+    const cport = (spec.ports && spec.ports[0] && spec.ports[0].container_port) || 0;
+    const pport = toInt(form.probe_port, 0, 1, 65535);
+    if (!pport) fail(form.probe_port, "Readiness 端口不能为空");
+    else if (cport && pport !== cport) fail(form.probe_port, `端口必须是容器端口 ${cport}`);
+    const probes = {
+      readiness: {
+        path,
+        port: pport,
+        initial_delay_seconds: toInt(form.probe_initial, 0, 0, 3600),
+        period_seconds: toInt(form.probe_period, 10, 1, 3600),
+        timeout_seconds: toInt(form.probe_timeout, 1, 1, 3600),
+        failure_threshold: toInt(form.probe_failure, 3, 1, 100),
+      },
+    };
+    const livePath = form.live_path.value.trim();
+    if (livePath) {
+      probes.liveness = { path: livePath, port: toInt(form.live_port, pport || cport, 1, 65535) };
+    }
+    spec.probes = probes;
+  }
+  wizard.raw = spec;
+  return errors;
+}
+
+function wizardGoto(step) {
+  const wizard = state.wizard;
+  if (!wizard) return;
+  if (step > 1 && !wizard.raw) {
+    toast("请先在步骤 1 生成 AppSpec", "warn");
+    return;
+  }
+  if (wizard.step <= 3) syncWizardForm();
+  if (wizard.plan && wizard.dirty) wizard.planState = { usable: false, invalidated: true };
+  wizard.step = Math.min(4, Math.max(1, step));
+  renderCurrent();
+}
+
+function wizardNext() {
+  const wizard = state.wizard;
+  if (!wizard) return;
+  if (!wizard.raw) {
+    toast("请先在步骤 1 生成 AppSpec", "warn");
+    return;
+  }
+  if (syncWizardForm().length) {
+    toast("请先修正表单错误", "err");
+    return;
+  }
+  if (wizard.plan && wizard.dirty) wizard.planState = { usable: false, invalidated: true };
+  wizard.step = Math.min(4, wizard.step + 1);
+  renderCurrent();
+}
+
+function wizardPrev() {
+  const wizard = state.wizard;
+  if (!wizard) return;
+  if (wizard.step <= 3) syncWizardForm();
+  if (wizard.plan && wizard.dirty) wizard.planState = { usable: false, invalidated: true };
+  wizard.step = Math.max(1, wizard.step - 1);
+  renderCurrent();
+}
+
+async function wizardGenerate(button) {
+  const wizard = state.wizard;
+  if (!wizard) return;
+  const projectSelect = $("[data-wizard-project]");
+  const buildSelect = $("[data-wizard-build]");
+  const projectId = projectSelect ? projectSelect.value : wizard.projectId;
+  const buildId = buildSelect ? buildSelect.value : wizard.buildId;
+  if (!projectId || !buildId) {
+    toast("请选择项目与成功构建", "warn");
+    return;
+  }
+  setBusy(button, true);
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/${projectId}/specs/generate`, {
+      method: "POST",
+      body: { build_id: buildId },
+    });
+    Object.assign(wizard, {
+      projectId,
+      buildId,
+      step: 1,
+      raw: data.spec.app_spec,
+      specId: data.spec.id,
+      evidence: data.evidence,
+      validation: data.validation,
+      artifact: data.artifact,
+      ai: data.ai,
+      plan: null,
+      planState: null,
+      dirty: false,
+      error: "",
+    });
+    toast(`AppSpec 已生成（填充率 ${Math.round((data.fill_rate || 0) * 100)}%）`, "ok");
+    state.loadedAt.details[projectId] = 0;
+    renderCurrent();
+  } catch (err) {
+    wizard.error = err.message;
+    showApiError(err);
+    renderCurrent();
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+async function saveWizardSpec(announce) {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.raw || !wizard.specId) return false;
+  if (syncWizardForm().length) return false;
+  const data = await api(`/specs/${wizard.specId}`, {
+    method: "PATCH",
+    body: { app_spec: wizard.raw },
+  });
+  wizard.raw = data.spec.app_spec;
+  wizard.specId = data.spec.id;
+  wizard.validation = data.validation;
+  wizard.evidence = data.evidence;
+  wizard.dirty = false;
+  if (wizard.plan) wizard.planState = { usable: false, invalidated: true };
+  if (announce) toast("已保存并重新校验", "ok");
+  return true;
+}
+
+async function wizardSave(button) {
+  setBusy(button, true);
+  try {
+    if (!state.wizard || !state.wizard.specId) {
+      toast("请先生成 AppSpec", "warn");
+      return;
+    }
+    if (!(await saveWizardSpec(true))) {
+      toast("请先修正表单错误", "err");
+      return;
+    }
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+async function wizardConfirm(button) {
+  const wizard = state.wizard;
+  if (!wizard) return;
+  if (!wizard.raw || !wizard.specId) {
+    toast("请先生成 AppSpec", "warn");
+    return;
+  }
+  setBusy(button, true);
+  try {
+    if (!(await saveWizardSpec(false))) {
+      toast("请先修正表单错误", "err");
+      return;
+    }
+    const data = await api(`/specs/${wizard.specId}/confirm`, { method: "POST", body: {} });
+    wizard.plan = { ...data.plan, manifest: data.manifest, diff: data.diff };
+    wizard.planState = data.state;
+    wizard.validation = { ...(wizard.validation || {}), status: "CONFIRMED" };
+    wizard.dirty = false;
+    wizard.step = 4;
+    toast("DeployPlan 已生成，请在有效期内确认部署", "ok");
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+    try {
+      const fresh = await api(`/specs/${wizard.specId}`);
+      wizard.raw = fresh.spec.app_spec || wizard.raw;
+      wizard.validation = fresh.spec.validation || wizard.validation;
+      wizard.evidence = fresh.spec.evidence || wizard.evidence;
+    } catch { /* 保留原状态 */ }
+    renderCurrent();
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+async function wizardDeploy(button) {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.plan) return;
+  if (wizard.planState && wizard.planState.usable === false) {
+    toast("DeployPlan 已失效或过期，请重新确认", "err");
+    return;
+  }
+  setBusy(button, true);
+  try {
+    const data = await api(`/plans/${wizard.plan.plan_hash}/deploy`, { method: "POST", body: {} });
+    toast("部署已提交，正在执行", "ok");
+    state.loadedAt.deps = {};
+    navigate(`#/deployments/${data.deployment.id}`);
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
+}
+
+async function wizardChangeProject(projectId) {
+  const wizard = state.wizard;
+  if (!wizard) return;
+  Object.assign(wizard, {
+    projectId,
+    buildId: "",
+    raw: null,
+    specId: null,
+    evidence: null,
+    validation: null,
+    artifact: null,
+    plan: null,
+    planState: null,
+    dirty: false,
+    error: "",
+  });
+  try {
+    await loadProjectDetail(projectId, true);
+  } catch (err) {
+    toast(err.message, "err");
+  }
+  const detail = detailOf(projectId);
+  const builds = ((detail && detail.builds) || []).filter((build) => build.status === "SUCCEEDED");
+  if (builds.length) wizard.buildId = builds[0].id;
+  renderCurrent();
+}
+
+// ---------- 构建 / 部署动作 ----------
+async function cancelBuild(id) {
+  try {
+    await api(`/builds/${id}/cancel`, { method: "POST", body: {} });
+    toast("已请求取消构建", "warn");
+    await loadBuild(id, true).catch(() => {});
+    if (state.route.name === "build" && state.route.id === id) renderCurrent();
+  } catch (err) {
+    showApiError(err);
+  }
+}
+
+async function rebuild(projectId, ref) {
   try {
     const data = await api(`/spaces/${state.space.id}/projects/${projectId}/builds`, {
       method: "POST",
-      body: { ref: $("#build-ref").value.trim(), build_args: parseBuildArgs($("#build-args").value) },
+      body: { ref: ref || "", build_args: {} },
     });
-    const build = data.build;
-    const suffix = data.deduplicated ? "（命中幂等键，复用已有构建）" : "";
-    output({ build, deduplicated: !!data.deduplicated });
-    watchBuild(build.id);
-    setBuildStatus(`构建 ${build.id} · ${build.status}${suffix}`);
-    await loadProjects();
+    toast(data.deduplicated ? "命中幂等键，复用已有构建" : "构建已触发", "ok");
+    state.loadedAt.details[projectId] = 0;
+    navigate(`#/builds/${data.build.id}`);
   } catch (err) {
-    setBuildStatus(err.message, true);
-    output(err.message);
+    showApiError(err);
   }
 }
 
-function setSpecStatus(text, error = false) {
-  const node = $("#spec-status");
-  node.textContent = text;
-  node.className = error ? "badge err" : "badge muted";
-}
-
-function renderSpecEvidence(evidence) {
-  const list = $("#spec-evidence");
-  list.replaceChildren();
-  const fields = (evidence && evidence.fields) || {};
-  const paths = Object.keys(fields).sort();
-  if (!paths.length) {
-    list.append(el("li", { class: "muted" }, "暂无证据"));
-    return;
-  }
-  for (const path of paths) {
-    const meta = fields[path];
-    const classes = ["evidence"];
-    if (meta.origin === "ai") classes.push("ai-value");
-    if (meta.confidence < 0.6) classes.push("low-confidence");
-    const confidence = Math.round((meta.confidence || 0) * 100);
-    const bits = [`${path}`, `${meta.source || "unknown"}`, `${confidence}%`, meta.origin || ""];
-    if (meta.required) bits.push("必填");
-    list.append(el("li", { class: classes.join(" "), title: meta.note || "" }, bits.filter(Boolean).join(" · ")));
-  }
-}
-
-function renderSpecIssues(validation) {
-  const list = $("#spec-issues");
-  list.replaceChildren();
-  const issues = (validation && validation.issues) || [];
-  if (!issues.length) {
-    list.append(el("li", { class: "muted" }, "无阻塞问题"));
-    return;
-  }
-  for (const issue of issues) {
-    const classes = ["issue", issue.severity === "warning" ? "muted" : "error"];
-    list.append(el("li", { class: classes.join(" ") }, `${issue.field} · ${issue.code} · ${issue.message}`));
-  }
-}
-
-function renderSpec() {
-  const spec = state.specAppSpec;
-  if (!spec) return;
-  $("#spec-editor").hidden = false;
-  const evidence = state.specEvidence || {};
-  const validation = state.specValidation || {};
-  $("#spec-app-name").value = (spec.app && spec.app.name) || "";
-  $("#spec-image").value = (spec.image && spec.image.digest) || "";
-  $("#spec-replicas").value = spec.replicas || 1;
-  const port = (spec.ports && spec.ports[0]) || {};
-  $("#spec-container-port").value = port.container_port || "";
-  $("#spec-service-port").value = port.service_port || "";
-  const requests = (spec.resources && spec.resources.requests) || {};
-  const limits = (spec.resources && spec.resources.limits) || {};
-  $("#spec-cpu-req").value = requests.cpu || "";
-  $("#spec-mem-req").value = requests.memory || "";
-  $("#spec-cpu-lim").value = limits.cpu || "";
-  $("#spec-mem-lim").value = limits.memory || "";
-  const readiness = (spec.probes && spec.probes.readiness) || {};
-  $("#spec-probe-path").value = readiness.path || "";
-  $("#spec-probe-port").value = readiness.port || "";
-  $("#spec-strategy").value = (spec.strategy && spec.strategy.type) || "RollingUpdate";
-  const ingress = spec.ingress || {};
-  $("#spec-ingress-enabled").checked = !!ingress.enabled;
-  $("#spec-ingress-host").value = ingress.host || "";
-  $("#spec-ingress-path").value = ingress.path || "/";
-  $("#spec-ingress-tls").checked = !!ingress.tls;
-  $("#spec-env").value = JSON.stringify(spec.env || [], null, 2);
-  const fill = Math.round((validation.fill_rate || evidence.fill_rate || 0) * 100);
-  $("#spec-fill").textContent = `自动填充 ${fill}%`;
-  setSpecStatus(`${state.spec.status} · 修订 ${state.spec.revision} · AI ${state.spec.ai_provider || "rules"}`,
-    state.spec.status === "NEEDS_INPUT");
-  renderSpecEvidence(evidence);
-  renderSpecIssues(validation);
-}
-
-function collectSpecForm() {
-  const spec = JSON.parse(JSON.stringify(state.specAppSpec));
-  spec.schema_version = spec.schema_version || "v1";
-  spec.app = spec.app || { name: "" };
-  spec.app.name = $("#spec-app-name").value.trim();
-  spec.replicas = Number($("#spec-replicas").value) || 1;
-  if (!Array.isArray(spec.ports) || !spec.ports.length) spec.ports = [{ name: "http", protocol: "TCP" }];
-  spec.ports[0].container_port = Number($("#spec-container-port").value) || 0;
-  spec.ports[0].service_port = Number($("#spec-service-port").value) || spec.ports[0].container_port;
-  spec.resources = spec.resources || { requests: {}, limits: {} };
-  spec.resources.requests = {
-    cpu: $("#spec-cpu-req").value.trim(),
-    memory: $("#spec-mem-req").value.trim(),
-  };
-  spec.resources.limits = {
-    cpu: $("#spec-cpu-lim").value.trim(),
-    memory: $("#spec-mem-lim").value.trim(),
-  };
-  spec.probes = spec.probes || {};
-  spec.probes.readiness = {
-    ...(spec.probes.readiness || {}),
-    path: $("#spec-probe-path").value.trim(),
-    port: Number($("#spec-probe-port").value) || 0,
-  };
-  spec.strategy = spec.strategy || {};
-  spec.strategy.type = $("#spec-strategy").value;
-  spec.ingress = spec.ingress || {};
-  spec.ingress.enabled = $("#spec-ingress-enabled").checked;
-  spec.ingress.host = $("#spec-ingress-host").value.trim();
-  spec.ingress.path = $("#spec-ingress-path").value.trim() || "/";
-  spec.ingress.tls = $("#spec-ingress-tls").checked;
-  if (spec.ingress.enabled && !spec.ingress.path_type) spec.ingress.path_type = "Prefix";
-  const envText = $("#spec-env").value.trim();
-  spec.env = envText ? JSON.parse(envText) : [];
-  return spec;
-}
-
-async function generateSpec() {
-  if (!state.space) return;
-  const projectId = $("#spec-project").value;
-  if (!projectId) {
-    setSpecStatus("请先创建项目", true);
-    return;
-  }
-  const buildId = $("#spec-build").value;
+async function previewRollback(id) {
   try {
-    setSpecStatus("正在收集证据并生成 AppSpec…");
-    const data = await api(`/spaces/${state.space.id}/projects/${projectId}/specs/generate`, {
-      method: "POST",
-      body: buildId ? { build_id: buildId } : {},
-    });
-    state.spec = data.spec;
-    state.specAppSpec = JSON.parse(data.spec.app_spec);
-    state.specEvidence = data.evidence;
-    state.specValidation = data.validation;
-    state.plan = null;
-    $("#plan-meta").textContent = "尚未生成";
-    $("#plan-diff").textContent = "";
-    $("#plan-manifest").textContent = "";
-    renderSpec();
-    output({ spec: data.spec, ai: data.ai, validation: data.validation });
+    const data = await api(`/deployments/${id}/rollback`, { method: "POST", body: { apply: false } });
+    openModal("确认回滚", `
+      <p>将回滚到上一成功 revision <b>${esc(data.previous_revision)}</b>，复用历史镜像 digest：</p>
+      <p class="mono">${esc(shortDigest(data.previous_digest, 34))}</p>
+      ${notice("warn", "回滚会创建新的 deployment revision，不重新构建；确认后立即执行。")}
+      <details class="advanced"><summary>回滚将应用的清单</summary><div class="advanced-body"><pre class="log">${esc(data.manifest || "")}</pre></div></details>
+    `, `<button class="btn" type="button" data-action="close-modal">取消</button>
+      <button class="btn danger" type="button" data-action="do-rollback" data-id="${esc(id)}">确认回滚</button>`);
   } catch (err) {
-    setSpecStatus(err.message, true);
-    output(err.message);
+    showApiError(err);
   }
 }
 
-async function saveSpec(event) {
+async function applyRollback(id) {
+  const button = $('[data-action="do-rollback"]');
+  setBusy(button, true);
+  try {
+    const data = await api(`/deployments/${id}/rollback`, { method: "POST", body: { apply: true } });
+    closeModal();
+    toast("回滚已提交", "ok");
+    state.loadedAt.deps = {};
+    navigate(`#/deployments/${data.deployment.id}`);
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
+}
+
+async function probeTarget(id) {
+  try {
+    await api(`/spaces/${state.space.id}/targets/${id}/probe`, { method: "POST", body: {} });
+    toast("目标权限自检通过", "ok");
+  } catch (err) {
+    showApiError(err);
+  }
+  await loadBase();
+  renderCurrent();
+}
+
+function confirmRevoke(id) {
+  openModal("撤销凭证", `
+    <p>撤销后使用该凭证的项目与目标将无法继续构建或部署，操作不可恢复。</p>
+    ${notice("warn", "凭证明文不会展示；请确认已有替代凭证。")}
+  `, `<button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn danger" type="button" data-action="do-revoke" data-id="${esc(id)}">确认撤销</button>`);
+}
+
+async function revokeCredential(id) {
+  const button = $('[data-action="do-revoke"]');
+  setBusy(button, true);
+  try {
+    await api(`/spaces/${state.space.id}/credentials/${id}`, { method: "DELETE", body: {} });
+    closeModal();
+    toast("凭证已撤销", "ok");
+    await loadBase();
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
+}
+
+// ---------- 侧栏 ----------
+function toggleNav() {
+  const app = $("#app-panel");
+  if (!app) return;
+  const open = !app.classList.contains("nav-open");
+  app.classList.toggle("nav-open", open);
+  const menu = $("#menu-btn");
+  if (menu) menu.setAttribute("aria-expanded", String(open));
+  const scrim = $("#scrim");
+  if (scrim) scrim.hidden = !open;
+}
+
+function closeNav() {
+  const app = $("#app-panel");
+  if (app) app.classList.remove("nav-open");
+  const menu = $("#menu-btn");
+  if (menu) menu.setAttribute("aria-expanded", "false");
+  const scrim = $("#scrim");
+  if (scrim) scrim.hidden = true;
+}
+
+// ---------- 刷新 ----------
+async function refreshCurrent() {
+  const current = state.route;
+  cleanupView();
+  try {
+    await loadBase();
+  } catch (err) {
+    toast(err.message, "err");
+  }
+  try {
+    if (current.name === "overview") {
+      const projects = state.projects.slice(0, 6);
+      await Promise.allSettled(projects.map((project) => loadProjectDetail(project.id, true)));
+      await Promise.allSettled(projects.map((project) => loadProjectDeps(project.id, true)));
+    } else if (current.name === "project") {
+      await loadProjectDetail(current.id, true);
+      await loadProjectDeps(current.id, true);
+    } else if (current.name === "builds") {
+      await loadAllBuilds(true);
+    } else if (current.name === "build") {
+      await loadBuild(current.id, true);
+    } else if (current.name === "deployments") {
+      await loadAllDeps(true);
+    } else if (current.name === "deployment") {
+      await loadDeployment(current.id, true);
+    } else if (current.name === "deploy" && state.wizard && state.wizard.projectId) {
+      await loadProjectDetail(state.wizard.projectId, true);
+    }
+    renderCurrent();
+    toast("已刷新", "ok");
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
+// ---------- 列表筛选 ----------
+let filterTimer = null;
+
+function setFilterValue(path, value) {
+  const index = path.indexOf(".");
+  const key = index > 0 ? path.slice(0, index) : path;
+  const name = index > 0 ? path.slice(index + 1) : "q";
+  const ls = listState(key);
+  ls[name] = value;
+  ls.page = 1;
+}
+
+function rerenderKeepingFocus(path) {
+  renderCurrent();
+  const input = document.querySelector(`[data-filter="${path}"]`);
+  if (!input) return;
+  input.focus();
+  if (typeof input.setSelectionRange === "function") {
+    const end = input.value.length;
+    input.setSelectionRange(end, end);
+  }
+}
+
+// ---------- 事件委托 ----------
+async function handleAction(action, element) {
+  switch (action) {
+    case "toggle-nav": toggleNav(); break;
+    case "close-nav": closeNav(); break;
+    case "refresh": await refreshCurrent(); break;
+    case "page": {
+      const key = element.dataset.key;
+      if (!key) break;
+      listState(key).page = Number(element.dataset.page) || 1;
+      renderCurrent();
+      break;
+    }
+    case "dense": {
+      const key = element.dataset.key;
+      if (!key) break;
+      const ls = listState(key);
+      ls.dense = !ls.dense;
+      renderCurrent();
+      break;
+    }
+    case "project-drawer": openProjectDrawer(); break;
+    case "credential-drawer": openCredentialDrawer(); break;
+    case "target-drawer": openTargetDrawer(); break;
+    case "close-drawer": closeDrawer(); break;
+    case "close-modal": closeModal(); break;
+    case "deploy-new": navigate("#/deploy"); break;
+    case "wizard-step": wizardGoto(Number(element.dataset.step)); break;
+    case "wizard-next": wizardNext(); break;
+    case "wizard-prev": wizardPrev(); break;
+    case "wizard-generate": await wizardGenerate(element); break;
+    case "wizard-save": await wizardSave(element); break;
+    case "wizard-confirm": await wizardConfirm(element); break;
+    case "wizard-deploy": await wizardDeploy(element); break;
+    case "cancel-build": await cancelBuild(element.dataset.id); break;
+    case "rebuild": await rebuild(element.dataset.project, element.dataset.ref); break;
+    case "rollback": await previewRollback(element.dataset.id); break;
+    case "do-rollback": await applyRollback(element.dataset.id); break;
+    case "revoke-credential": confirmRevoke(element.dataset.id); break;
+    case "do-revoke": await revokeCredential(element.dataset.id); break;
+    case "probe-target": await probeTarget(element.dataset.id); break;
+    default: break;
+  }
+}
+
+function onClick(event) {
+  const actionNode = event.target.closest("[data-action]");
+  if (actionNode) {
+    if (actionNode.tagName === "A" && actionNode.getAttribute("href")) return;
+    event.preventDefault();
+    handleAction(actionNode.dataset.action, actionNode).catch((err) => showApiError(err));
+    if (actionNode.classList.contains("nav-item")) closeNav();
+    return;
+  }
+  const navItem = event.target.closest(".nav-item");
+  if (navItem) closeNav();
+}
+
+async function onSubmit(event) {
+  const form = event.target;
+  const kind = form.dataset.form;
+  if (!kind) return;
   event.preventDefault();
-  if (!state.spec) return;
-  let spec;
-  try {
-    spec = collectSpecForm();
-  } catch (err) {
-    setSpecStatus("环境变量 JSON 非法：" + err.message, true);
+  if (kind === "wizard") {
+    wizardNext();
     return;
   }
+  const submit = form.querySelector('button[type="submit"]');
+  setBusy(submit, true);
   try {
-    const data = await api(`/specs/${state.spec.id}`, { method: "PATCH", body: { app_spec: spec } });
-    state.spec = data.spec;
-    state.specAppSpec = JSON.parse(data.spec.app_spec);
-    state.specEvidence = data.evidence;
-    state.specValidation = data.validation;
-    if (state.specValidation.status !== "PENDING_CONFIRM") {
-      $("#plan-meta").textContent = "字段已修改，旧 DeployPlan 已失效";
-    }
-    $("#deploy-plan").disabled = true;
-    stopDeploymentPoll();
-    renderSpec();
-    output({ spec: data.spec, validation: data.validation });
+    if (kind === "project") await submitProject(form);
+    else if (kind === "credential") await submitCredential(form);
+    else if (kind === "target") await submitTarget(form);
+    else if (kind === "build") await submitBuild(form);
+    else if (kind === "member") await submitMember(form);
+    else if (kind === "space") await submitSpace(form);
   } catch (err) {
-    setSpecStatus(err.message, true);
-    output(err.message);
+    showApiError(err);
+  } finally {
+    setBusy(submit, false);
   }
 }
 
-async function confirmSpec() {
-  if (!state.spec) return;
-  try {
-    const data = await api(`/specs/${state.spec.id}/confirm`, { method: "POST", body: {} });
-    state.plan = data.plan;
-    state.spec = data.spec;
-    const planState = data.state || {};
-    const stateText = planState.usable ? "可用" : planState.expired ? "已过期" : planState.invalidated ? "已失效" : "不可用";
-    $("#plan-meta").textContent = `plan ${data.plan.plan_hash} · ${stateText} · 过期 ${fmtTime(data.plan.expires_at)}`;
-    $("#plan-diff").textContent = data.diff || "（无差异）";
-    $("#plan-manifest").textContent = data.manifest || "";
-    $("#deploy-plan").disabled = false;
-    state.deployment = null;
-    stopDeploymentPoll();
-    $("#deployment-detail").hidden = true;
-    setDeploymentStatus("plan 已确认，可以部署", "info");
-    output({ plan: data.plan, state: data.state });
-  } catch (err) {
-    setSpecStatus(err.message, true);
-    output(err.message);
+function onInput(event) {
+  const element = event.target;
+  if (element.matches("[data-filter]")) {
+    const path = element.dataset.filter;
+    setFilterValue(path, element.value);
+    if (filterTimer) clearTimeout(filterTimer);
+    filterTimer = setTimeout(() => {
+      filterTimer = null;
+      rerenderKeepingFocus(path);
+    }, 220);
+    return;
   }
+  if (state.wizard && element.closest('[data-form="wizard"]')) state.wizard.dirty = true;
 }
 
-function stopDeploymentPoll() {
-  if (state.deploymentTimer) {
-    clearTimeout(state.deploymentTimer);
-    state.deploymentTimer = null;
+async function onChange(event) {
+  const element = event.target;
+  if (element.id === "space-select") {
+    const space = state.spaces.find((item) => item.id === element.value);
+    if (!space) return;
+    await selectSpace(space);
+    await route();
+    return;
   }
-}
-
-function deploymentTerminal(status) {
-  return status === "SUCCEEDED" || status === "FAILED" || status === "ROLLED_BACK";
-}
-
-function deploymentTone(status) {
-  switch (status) {
-    case "SUCCEEDED":
-      return "ok";
-    case "FAILED":
-      return "err";
-    case "ROLLED_BACK":
-      return "warn";
-    case "QUEUED":
-    case "DEPLOYING":
-      return "info";
-    default:
-      return "muted";
+  if (element.matches("[data-filter]")) {
+    setFilterValue(element.dataset.filter, element.value);
+    renderCurrent();
+    return;
   }
-}
-
-function setDeploymentStatus(text, tone = "muted") {
-  const node = $("#deployment-status");
-  node.textContent = text;
-  node.className = `badge ${tone}`;
-}
-
-function renderDeployment(data) {
-  const dep = data.deployment || data;
-  if (!dep || !dep.id) return;
-  state.deployment = dep;
-  $("#deployment-detail").hidden = false;
-  const health = dep.health_result || {};
-  const error = dep.error_code ? ` · ${dep.error_code}: ${dep.error_detail || ""}` : "";
-  const access = health.access_url ? ` · 访问地址 ${health.access_url}` : "";
-  const dry = health.dry_run ? " · dry-run" : "";
-  setDeploymentStatus(`${dep.status} · revision ${dep.revision}${dry}`, deploymentTone(dep.status));
-  $("#deployment-meta").textContent =
-    `deployment ${dep.id} · digest ${dep.image_digest} · namespace ${dep.namespace}${error}${access}`;
-  const tbody = $("#deployment-pods tbody");
-  tbody.replaceChildren();
-  const pods = health.pods || [];
-  if (!pods.length) {
-    tbody.append(el("tr", {}, el("td", { colspan: "5", class: "muted" }, "暂无 Pod 状态")));
+  if (element.matches("[data-wizard-project]")) {
+    await wizardChangeProject(element.value);
+    return;
   }
-  for (const pod of pods) {
-    const containers = (pod.containers || [])
-      .map((c) => `${c.name}:${c.ready ? "ready" : "not-ready"}${c.reason ? "/" + c.reason : ""}`)
-      .join(" ");
-    tbody.append(
-      el("tr", {},
-        el("td", {}, pod.name),
-        el("td", {}, pod.phase),
-        el("td", {}, pod.ready ? "是" : "否"),
-        el("td", {}, String(pod.restarts || 0)),
-        el("td", {}, containers || "-")
-      )
-    );
-  }
-  const events = data.events || [];
-  $("#deployment-events").textContent = events
-    .map((event) => `[${event.phase}] ${event.message}`)
-    .join("\n");
-  $("#deployment-rollback").disabled = !dep.revision || dep.revision < 2;
-}
-
-async function openDeployment(id) {
-  try {
-    const data = await api(`/deployments/${id}`);
-    renderDeployment(data);
-    stopDeploymentPoll();
-    if (!deploymentTerminal(data.deployment.status)) {
-      state.deploymentTimer = setTimeout(() => pollDeployment(id), 2000);
+  if (element.matches("[data-wizard-build]")) {
+    if (state.wizard) {
+      state.wizard.buildId = element.value;
+      state.wizard.dirty = true;
     }
-  } catch (err) {
-    setDeploymentStatus(err.message, "err");
+    return;
   }
+  if (element.matches("[data-project-source]")) {
+    toggleBlocks("[data-source]", "source", element.value);
+    return;
+  }
+  if (element.matches("[data-cred-type]")) {
+    toggleBlocks("[data-cred]", "cred", element.value);
+    return;
+  }
+  if (element.matches("[data-auth-type]")) {
+    toggleBlocks("[data-auth]", "auth", element.value);
+    return;
+  }
+  if (state.wizard && element.closest('[data-form="wizard"]')) state.wizard.dirty = true;
 }
 
-async function pollDeployment(id) {
-  try {
-    const data = await api(`/deployments/${id}`);
-    renderDeployment(data);
-    if (deploymentTerminal(data.deployment.status)) {
-      stopDeploymentPoll();
-      await loadDeploymentHistory();
-      return;
-    }
-    state.deploymentTimer = setTimeout(() => pollDeployment(id), 2000);
-  } catch (err) {
-    stopDeploymentPoll();
-    setDeploymentStatus(err.message, "err");
+function onKeydown(event) {
+  if (event.key !== "Escape") return;
+  if ($("#modal-root").children.length) {
+    closeModal();
+    return;
   }
+  if ($("#drawer-root").children.length) {
+    closeDrawer();
+    return;
+  }
+  closeNav();
 }
 
-async function loadDeploymentHistory() {
-  if (!state.space) return;
-  const projectId = $("#spec-project").value;
-  const list = $("#deployment-history");
-  list.replaceChildren();
-  if (!projectId) return;
+// ---------- 登录 / 会话 ----------
+async function submitLogin(event) {
+  event.preventDefault();
+  const form = event.target;
+  const button = form.querySelector('button[type="submit"]');
+  const error = $("#login-error");
+  if (error) error.textContent = "";
+  setBusy(button, true);
   try {
-    const data = await api(`/spaces/${state.space.id}/projects/${projectId}/deployments`);
-    const items = data.items || [];
-    if (!items.length) {
-      list.append(el("li", { class: "muted" }, "暂无部署记录"));
-      return;
-    }
-    for (const dep of items) {
-      list.append(el("li", {
-        class: "deployment-history-item",
-        onclick: () => openDeployment(dep.id),
-        title: "查看部署详情",
-      }, `revision ${dep.revision} · ${dep.status} · ${dep.image_digest.slice(0, 19)}… · ${fmtTime(dep.created_at)}`));
-    }
-  } catch (err) {
-    list.append(el("li", { class: "error" }, err.message));
-  }
-}
-
-async function deployCurrentPlan() {
-  if (!state.plan) return;
-  try {
-    $("#deploy-plan").disabled = true;
-    setDeploymentStatus("正在部署…", "info");
-    const data = await api(`/plans/${state.plan.plan_hash}/deploy`, { method: "POST", body: {} });
-    renderDeployment(data.deployment);
-    await loadDeploymentHistory();
-    if (!deploymentTerminal(data.deployment.status)) {
-      stopDeploymentPoll();
-      state.deploymentTimer = setTimeout(() => pollDeployment(data.deployment.id), 1500);
-    }
-    output({ deployment: data.deployment });
-  } catch (err) {
-    setDeploymentStatus(err.message, "err");
-    $("#deploy-plan").disabled = false;
-    output(err.message);
-  }
-}
-
-async function rollbackCurrentDeployment() {
-  if (!state.deployment) return;
-  if (!window.confirm(`确认回滚 deployment ${state.deployment.id} 到上一成功 revision？`)) return;
-  try {
-    const data = await api(`/deployments/${state.deployment.id}/rollback`, {
+    await api("/auth/login", {
       method: "POST",
-      body: { apply: true },
+      body: { email: $("#login-email").value.trim(), password: $("#login-password").value },
     });
-    renderDeployment(data.deployment);
-    await loadDeploymentHistory();
-    if (!deploymentTerminal(data.deployment.status)) {
-      stopDeploymentPoll();
-      state.deploymentTimer = setTimeout(() => pollDeployment(data.deployment.id), 1500);
-    }
-    output({ rollback: data.deployment, previous_revision: data.previous_revision });
+    showApp();
+    await loadMe();
+    if (!location.hash) history.replaceState(null, "", "#/overview");
+    await route();
+    toast("已登录", "ok");
   } catch (err) {
-    setDeploymentStatus(err.message, "err");
-    output(err.message);
+    if (error) error.textContent = err.message;
+  } finally {
+    setBusy(button, false);
   }
 }
 
-function toggleAuthFields() {
-  const type = $("#target-auth-type").value;
-  for (const node of document.querySelectorAll("[data-auth]")) {
-    node.hidden = node.dataset.auth !== type;
+async function logout() {
+  try {
+    await api("/auth/logout", { method: "POST", body: {} });
+  } catch { /* 忽略登出错误，前端仍回到登录页 */ }
+  state.user = null;
+  state.spaces = [];
+  state.space = null;
+  state.wizard = null;
+  state.projects = [];
+  state.creds = [];
+  state.targets = [];
+  state.members = [];
+  state.audit = [];
+  state.details = {};
+  state.deps = {};
+  state.buildData = null;
+  state.deployment = null;
+  showLogin();
+  if (location.hash !== "#/overview") history.replaceState(null, "", "#/overview");
+}
+
+async function checkHealth() {
+  const badgeNode = $("#health");
+  if (!badgeNode) return;
+  try {
+    const res = await fetch("/healthz", { credentials: "same-origin" });
+    if (!res.ok) throw new Error("unhealthy");
+    badgeNode.textContent = "服务正常";
+    badgeNode.className = "badge ok";
+  } catch {
+    badgeNode.textContent = "服务异常";
+    badgeNode.className = "badge err";
   }
 }
 
-function bind() {
-  $("#login-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    $("#login-error").textContent = "";
-    try {
-      await api("/auth/login", {
-        method: "POST",
-        body: { email: $("#login-email").value.trim(), password: $("#login-password").value },
-      });
-      $("#login-password").value = "";
-      await loadMe();
-    } catch (err) {
-      $("#login-error").textContent = err.message;
-    }
+// ---------- 启动 ----------
+async function boot() {
+  $("#login-form").addEventListener("submit", submitLogin);
+  $("#logout").addEventListener("click", logout);
+  document.addEventListener("click", onClick);
+  document.addEventListener("submit", onSubmit);
+  document.addEventListener("input", onInput);
+  document.addEventListener("change", onChange);
+  document.addEventListener("keydown", onKeydown);
+  window.addEventListener("hashchange", () => {
+    if (state.user) route();
   });
-
-  $("#logout").addEventListener("click", async () => {
-    try {
-      await api("/auth/logout", { method: "POST", body: {} });
-    } finally {
-      state.user = null;
-      state.spaces = [];
-      state.space = null;
-      $("#app-panel").hidden = true;
-      $("#login-panel").hidden = false;
-      $("#who").textContent = "";
-      $("#logout").hidden = true;
-      output("");
-    }
+  window.addEventListener("resize", () => {
+    if (window.innerWidth >= 900) closeNav();
   });
-
-  $("#space-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    try {
-      const space = await api("/spaces", {
-        method: "POST",
-        body: { name: $("#space-name").value.trim(), type: "team" },
-      });
-      $("#space-name").value = "";
-      await loadMe();
-      await selectSpace(space);
-    } catch (err) {
-      output(err.message);
-    }
-  });
-
-  $("#target-auth-type").addEventListener("change", toggleAuthFields);
-
-  $("#target-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if (!state.space) {
-      output("请先选择空间");
-      return;
-    }
-    const type = $("#target-auth-type").value;
-    const auth =
-      type === "kubeconfig"
-        ? { auth_type: "kubeconfig", kubeconfig: $("#target-kubeconfig").value }
-        : {
-            auth_type: "sa_token",
-            api_server: $("#target-api-server").value.trim(),
-            token: $("#target-token").value.trim(),
-            ca_cert_pem: $("#target-ca").value.trim(),
-          };
-    try {
-      const target = await api(`/spaces/${state.space.id}/targets`, {
-        method: "POST",
-        body: {
-          name: $("#target-name").value.trim(),
-          namespace: $("#target-namespace").value.trim(),
-          ingress_class: $("#target-ingress").value.trim(),
-          base_domain: $("#target-domain").value.trim(),
-          auth,
-        },
-      });
-      $("#target-token").value = "";
-      $("#target-kubeconfig").value = "";
-      $("#target-ca").value = "";
-      output({ created: target });
-      await loadTargets();
-      await loadCredentials();
-      await loadAudit();
-    } catch (err) {
-      output(err.message);
-    }
-  });
-
-  toggleAuthFields();
-  toggleProjectSource();
-
-  $("#project-source").addEventListener("change", toggleProjectSource);
-
-  $("#project-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if (!state.space) {
-      output("请先选择空间");
-      return;
-    }
-    const kind = $("#project-source").value;
-    const source = projectSourcePayload(kind);
-    try {
-      const data = await api(`/spaces/${state.space.id}/projects`, {
-        method: "POST",
-        body: {
-          name: $("#project-name").value.trim(),
-          source_kind: kind,
-          repo_ref: source.repo_ref,
-          endpoint: source.endpoint || "",
-          path: source.path || "",
-          default_branch: $("#project-branch").value.trim(),
-          dockerfile_path: $("#project-dockerfile").value.trim() || "Dockerfile",
-          credential_id: $("#project-source-credential").value,
-          registry_credential_id: $("#project-registry-credential").value,
-          image_repository: $("#project-image-repo").value.trim(),
-        },
-      });
-      output({ project: data.project, refs: data.refs, capabilities: data.capabilities });
-      await loadProjects();
-      await loadAudit();
-    } catch (err) {
-      output(err.message);
-    }
-  });
-
-  $("#project-refresh-refs").addEventListener("click", async () => {
-    const projectId = $("#build-project").value;
-    if (!projectId || !state.space) {
-      $("#project-refs").textContent = "请先创建并选择项目";
-      return;
-    }
-    try {
-      const data = await api(`/spaces/${state.space.id}/projects/${projectId}/refs`);
-      $("#project-refs").textContent = "分支：" + (data.items || []).join(", ");
-    } catch (err) {
-      $("#project-refs").textContent = err.message;
-    }
-  });
-
-  $("#build-form").addEventListener("submit", triggerBuild);
-
-  $("#spec-project").addEventListener("change", loadSpecBuilds);
-  $("#spec-generate").addEventListener("click", generateSpec);
-  $("#spec-form").addEventListener("submit", saveSpec);
-  $("#spec-confirm").addEventListener("click", confirmSpec);
-  $("#deploy-plan").addEventListener("click", deployCurrentPlan);
-  $("#deployment-rollback").addEventListener("click", rollbackCurrentDeployment);
-  $("#deployment-refresh").addEventListener("click", () => {
-    if (state.deployment) openDeployment(state.deployment.id);
-    else loadDeploymentHistory();
-  });
-
-  $("#build-cancel").addEventListener("click", async () => {
-    if (!state.build) return;
-    try {
-      const build = await api(`/builds/${state.build.id}/cancel`, { method: "POST", body: {} });
-      setBuildStatus(`构建 ${build.id} · ${build.status}${build.cancel_requested ? "（已请求取消）" : ""}`);
-    } catch (err) {
-      setBuildStatus(err.message, true);
-    }
-  });
-
-  // 分区导航：点击后同步高亮（不做路由，仅滚动定位）。
-  for (const link of document.querySelectorAll(".nav-item, .mobile-nav a")) {
-    link.addEventListener("click", () => {
-      const href = link.getAttribute("href");
-      for (const item of document.querySelectorAll(".nav-item, .mobile-nav a")) {
-        item.classList.toggle("active", item.getAttribute("href") === href);
-      }
-    });
-  }
-
-  // 滚动时同步高亮当前分区。
-  if ("IntersectionObserver" in window) {
-    const links = [...document.querySelectorAll(".nav-item, .mobile-nav a")];
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          const href = "#" + entry.target.id;
-          for (const item of links) item.classList.toggle("active", item.getAttribute("href") === href);
-        }
-      },
-      { rootMargin: "-90px 0px -65% 0px", threshold: 0 }
-    );
-    for (const section of document.querySelectorAll("main section[id]")) observer.observe(section);
+  checkHealth();
+  try {
+    await loadMe();
+    showApp();
+    if (!location.hash) history.replaceState(null, "", "#/overview");
+    await route();
+  } catch {
+    showLogin();
   }
 }
 
-bind();
 boot();

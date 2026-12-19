@@ -1,4 +1,4 @@
-# 在 K3s 上安装 fast-cicd（v0.1.1）
+# 在 K3s 上安装 fast-cicd（v0.1.2）
 
 ## 前置条件
 
@@ -21,10 +21,10 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 当前仓库未发布公共镜像。请先构建并推送控制面与 Runner（构建镜像可使用 Docker/BuildKit，安装本身不需要 Docker）：
 
 ```bash
-docker build -t registry.example.com/fast-cicd/fast-cicd:0.1.1 .
-docker push registry.example.com/fast-cicd/fast-cicd:0.1.1
-docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:0.1.1 .
-docker push registry.example.com/fast-cicd/fast-cicd-runner:0.1.1
+docker build -t registry.example.com/fast-cicd/fast-cicd:0.1.2 .
+docker push registry.example.com/fast-cicd/fast-cicd:0.1.2
+docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:0.1.2 .
+docker push registry.example.com/fast-cicd/fast-cicd-runner:0.1.2
 ```
 
 内网环境可提前在节点 `crictl pull`，或在 K3s 配置 registry mirror。
@@ -150,7 +150,7 @@ docker run --rm --security-opt seccomp=unconfined \
   -e FAST_CICD_CONTROL_PLANE_URL -e FAST_CICD_RUNNER_TOKEN -e FAST_CICD_RUNNER_ID \
   -e HTTPS_PROXY -e NO_PROXY \
   -v /var/lib/fast-cicd-runner:/tmp/fast-cicd-runner \
-  registry.example.com/fast-cicd/fast-cicd-runner:0.1.1
+  registry.example.com/fast-cicd/fast-cicd-runner:0.1.2
 ```
 
 Runner 只需要能访问控制面与 Harbor；源码由控制面流式推送，不需要访问 GitHub/GitLab（SSH 路径除外）。

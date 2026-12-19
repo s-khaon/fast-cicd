@@ -5,6 +5,29 @@
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-20
+
+控制台 v2：常驻侧栏、hash 分区路由、部署确认四步向导与独立滚动内容区。
+
+### Added
+
+- 固定顶栏 + 常驻侧栏三态：≥1280 完整侧栏、900–1279 图标栏、<900 抽屉并带明显菜单按钮。
+- 真 hash 路由：概览、项目（详情二级 Tab：概览/构建/部署/设置）、构建（独立详情页 + SSE 日志）、部署（四步确认 + 详情/回滚）、资源（凭证与仓库/K8s 目标）、设置与审计（成员/执行器/审计/空间设置）；未知路由回落概览，浏览器前进/后退可用。
+- 部署确认拆为 4 步（基础/网络与存储/健康检查/确认），保留 AI 字段来源与置信度、语义校验、危险字段拦截、plan_hash 倒计时/过期/改动失效、manifest 与 diff、确认后才可部署；底部操作条 sticky。
+- 列表分页、搜索、状态筛选与紧凑模式；构建日志与部署事件在容器内滚动。
+
+### Changed
+
+- 移除旧 `#output` 调试面板，错误改用字段错误、提示条与 toast。
+- 移动端表格只保留关键列，操作列保持可见；1440/1024/390 无页面级横向滚动。
+- 新增凭证、K8s 目标与项目创建抽屉，复用现有 API。
+
+### Notes
+
+- 未修改后端 API 契约与业务逻辑；成员邀请、Runner 管理、项目/空间编辑保留入口并标注“未开放”。
+- CSP 保持 `style-src 'self'`、`script-src 'self'`；无 CDN、外部字体、内联脚本/样式，图标为内联 SVG。
+- 版本升级为 `0.1.2`（`VERSION`、二进制、Chart、kustomize、Dockerfile 与文档示例）。
+
 ## [0.1.1] - 2026-12-19
 
 控制台视觉重做，对齐交互原型；API 契约、元素 ID 与业务逻辑保持不变。
@@ -24,7 +47,8 @@
 - 图标全部为内联 SVG；无新增图片资源。
 - 未修改任何 API、数据模型、迁移或部署/回滚逻辑。
 
-[Unreleased]: https://github.com/s-khaon/fast-cicd/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/s-khaon/fast-cicd/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.2
 [0.1.1]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.1
 
 ## [0.1.0] - 2026-12-18

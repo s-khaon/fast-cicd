@@ -13,7 +13,7 @@ body:
     attributes:
       label: fast-cicd 版本
       description: 输出 `fast-cicd version` 或 Helm chart 版本
-      placeholder: 0.1.1
+      placeholder: 0.1.2
     validations:
       required: true
   - type: input
