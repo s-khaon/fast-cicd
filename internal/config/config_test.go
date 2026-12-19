@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package config
+
+import (
+	"encoding/base64"
+	"strings"
+	"testing"
+	"time"
+)
+
+func validEnv() map[string]string {
+	return map[string]string{
+		"FAST_CICD_DATABASE_URL":       "postgres://user:pass@localhost:5432/fastcicd",
+		"FAST_CICD_MASTER_KEY":         base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")),
+		"FAST_CICD_SESSION_SECRET":     strings.Repeat("s", 32),
+		"FAST_CICD_SESSION_TTL":        "2h",
+		"FAST_CICD_BOOTSTRAP_EMAIL":    "Admin@Example.com",
+		"FAST_CICD_BOOTSTRAP_PASSWORD": "initial-password-123",
+	}
+}
+
+func load(env map[string]string) (Config, error) {
+	return Load(func(k string) string { return env[k] })
+}
+
+func TestLoadValid(t *testing.T) {
+	cfg, err := load(validEnv())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Addr != ":8080" {
+		t.Errorf("addr = %q, want :8080", cfg.Addr)
+	}
+	if cfg.SessionTTL != 2*time.Hour {
+		t.Errorf("ttl = %v", cfg.SessionTTL)
+	}
+	if cfg.BootstrapEmail != "admin@example.com" {
+		t.Errorf("email not normalized: %q", cfg.BootstrapEmail)
+	}
+	if !cfg.CookieSecure {
+		t.Error("cookie secure should default true")
+	}
+}
+
+func TestLoadRejectsBadMasterKey(t *testing.T) {
+	cases := []string{
+		"",
+		"not-base64!!",
+		base64.StdEncoding.EncodeToString([]byte("short")),
+	}
+	for _, key := range cases {
+		env := validEnv()
+		env["FAST_CICD_MASTER_KEY"] = key
+		if _, err := load(env); err == nil {
+			t.Errorf("expected error for key %q", key)
+		}
+	}
+}
+
+func TestLoadRequiresDatabaseURL(t *testing.T) {
+	env := validEnv()
+	delete(env, "FAST_CICD_DATABASE_URL")
+	if _, err := load(env); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestLoadRejectsPartialBootstrap(t *testing.T) {
+	env := validEnv()
+	delete(env, "FAST_CICD_BOOTSTRAP_PASSWORD")
+	if _, err := load(env); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestLoadM1Defaults(t *testing.T) {
+	cfg, err := load(validEnv())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.RunnerToken != "" {
+		t.Errorf("runner token should be empty by default")
+	}
+	if cfg.BuildTimeout != 20*time.Minute {
+		t.Errorf("build timeout = %v", cfg.BuildTimeout)
+	}
+	if cfg.MaxSnapshotSize != 200<<20 {
+		t.Errorf("max snapshot = %d", cfg.MaxSnapshotSize)
+	}
+	if cfg.RunnerLease != 10*time.Minute {
+		t.Errorf("runner lease = %v", cfg.RunnerLease)
+	}
+}
+
+func TestLoadRunnerSettings(t *testing.T) {
+	env := validEnv()
+	env["FAST_CICD_RUNNER_TOKEN"] = strings.Repeat("r", 32)
+	env["FAST_CICD_BUILD_TIMEOUT"] = "45m"
+	env["FAST_CICD_MAX_SNAPSHOT_BYTES"] = "1048576"
+	env["FAST_CICD_RUNNER_LEASE"] = "5m"
+	cfg, err := load(env)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.RunnerToken == "" || cfg.BuildTimeout != 45*time.Minute ||
+		cfg.MaxSnapshotSize != 1<<20 || cfg.RunnerLease != 5*time.Minute {
+		t.Fatalf("cfg = %+v", cfg)
+	}
+}
+
+func TestLoadRejectsInvalidRunnerSettings(t *testing.T) {
+	cases := []struct {
+		key   string
+		value string
+	}{
+		{"FAST_CICD_RUNNER_TOKEN", "too-short"},
+		{"FAST_CICD_BUILD_TIMEOUT", "10s"},
+		{"FAST_CICD_BUILD_TIMEOUT", "3h"},
+		{"FAST_CICD_MAX_SNAPSHOT_BYTES", "1024"},
+		{"FAST_CICD_MAX_SNAPSHOT_BYTES", "3GiB"},
+		{"FAST_CICD_RUNNER_LEASE", "10s"},
+		{"FAST_CICD_RUNNER_LEASE", "2h"},
+	}
+	for _, tc := range cases {
+		env := validEnv()
+		env[tc.key] = tc.value
+		if _, err := load(env); err == nil {
+			t.Errorf("%s=%q should be rejected", tc.key, tc.value)
+		}
+	}
+}
