@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-19
+
+### Fixed
+
+- Helm chart 的 `master-key` 生成补齐 `Secret.data` 所需的 base64：此前直接把 base64 文本写进 `data`，容器内 `FAST_CICD_MASTER_KEY` 变成二进制，控制面启动即报“不是合法 base64”。现改为对值再编码一次，已有 Secret 中的密钥仍经 `lookup` 原样复用。
+
 ## [0.1.0] - 2026-12-18
 
 首个开源版本（MVP），覆盖 M0–M3 的完整链路：接入 → 构建 → AI AppSpec → 人工确认 → K3s 部署 → 回滚。
@@ -46,5 +52,6 @@
 - 仓库不含真实密钥、内网地址或 kubeconfig；示例统一使用 `example.com`、`198.51.100.0/24` 与 `<CHANGE_ME_...>`。
 - 全历史 gitleaks 零命中；CI 持续校验。
 
-[Unreleased]: https://github.com/fast-cicd/fast-cicd/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/fast-cicd/fast-cicd/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/fast-cicd/fast-cicd/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/fast-cicd/fast-cicd/releases/tag/v0.1.0
