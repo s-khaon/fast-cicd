@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: Apache-2.0
+# fast-cicd v0.1.0 默认 values。所有密钥为空时由 Helm 首次安装生成并复用。
+
+image:
+  repository: ghcr.io/fast-cicd/fast-cicd
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+replicaCount: 1
+
+config:
+  addr: ":8080"
+  logLevel: info
+  cookieSecure: true
+  sessionTTL: 12h
+  bootstrapEmail: admin@example.com
+  # 单个构建的最长时长；Runner 超时后按 TIMEOUT 失败分类回传。
+  buildTimeout: 20m
+  # 只读快照 tar 的最大字节数（默认 200MiB）。
+  maxSnapshotBytes: "209715200"
+  # Runner 心跳租约；超时后可被重新领取。
+  runnerLease: 10m
+  # AI 网关：默认留空 = 内置规则 Provider（无外网也可运行）。
+  # 配置 endpoint 后使用 OpenAI 兼容接口，API Key 只从 Secret 注入。
+  aiEndpoint: ""
+  aiModel: ""
+  aiTimeout: 20s
+  # DeployPlan 有效期；过期后必须重新确认。
+  planTTL: 30m
+  # M3 部署：rollout/readiness 等待上限（30s–15m）。
+  deployTimeout: 5m
+  # M3 部署：rollout 轮询间隔（500ms–30s）。
+  deployPoll: 2s
+  # M3 部署：dry-run 不访问集群，直接标记成功，只用于演示或缺少集群的环境。
+  deployDryRun: false
+
+secrets:
+  # 使用已有 Secret 时，需包含 key：master-key、session-secret、bootstrap-password、runner-token、database-url；
+  # 如启用云端 AI，可选包含 ai-api-key。
+  existingSecret: ""
+  # 32 字节主密钥的 base64；留空自动生成
+  masterKey: ""
+  # 至少 32 字符；留空自动生成
+  sessionSecret: ""
+  # 初始管理员密码；留空自动生成（安装后从 Secret 读取）
+  bootstrapPassword: ""
+  # Runner 内部 API 令牌（至少 24 字符）；留空自动生成
+  runnerToken: ""
+  # 云端 AI 网关密钥；留空表示不注入，禁止写入 values 提交到仓库。
+  aiApiKey: ""
+
+postgres:
+  enabled: true
+  image: postgres:16-alpine
+  storage: 8Gi
+  storageClassName: ""
+  auth:
+    username: fastcicd
+    database: fastcicd
+    # 留空自动生成；仅允许 URL 安全字符，特殊字符请改用 externalDatabase.url
+    password: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+externalDatabase:
+  # 例：postgres://user:pass@pg.example.com:5432/fastcicd?sslmode=require
+  url: ""
+
+ingress:
+  enabled: true
+  className: traefik
+  host: fast-cicd.example.com
+  annotations: {}
+  tls:
+    enabled: false
+    secretName: ""
+
+service:
+  type: ClusterIP
+  port: 80
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# 构建 Runner：rootless BuildKit，不挂 docker.sock，源码只经内部流式快照传输。
+# mode=internal 时由本 chart 部署 Runner；external 表示使用集群外自建 Runner（相同镜像与令牌）；
+# disabled 表示不部署 Runner，构建任务会停留在 QUEUED。
+runner:
+  mode: internal
+  image:
+    repository: ghcr.io/fast-cicd/fast-cicd-runner
+    tag: ""
+    pullPolicy: IfNotPresent
+  replicas: 1
+  # 留空时自动使用 http://<fullname>.<namespace>.svc
+  controlPlaneURL: ""
+  # Harbor 使用自签证书时置 true（仅影响 digest 回读的 scheme）。
+  insecureRegistry: false
+  pollInterval: 3s
+  # 拉取基础镜像/依赖的代理；推送 Harbor 由 Runner 自动写入 NO_PROXY。
+  env:
+    httpProxy: ""
+    httpsProxy: ""
+    noProxy: "localhost,127.0.0.1,.svc,.cluster.local"
+  # 受限网络下的镜像源，例：docker.io: ["https://mirror.example.com"]
+  mirrors: {}
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  cache:
+    emptyDirSizeLimit: 10Gi
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}

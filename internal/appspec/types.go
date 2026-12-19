@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Package appspec 定义 M2 的 AppSpec 数据模型、证据抽取、语义校验、
+// 确定性 K8s 清单渲染与 DeployPlan 计算。
+//
+// 设计约束：
+//   - AI 只产出结构化 AppSpec，平台用固定模板渲染 YAML，模型不接触 YAML 生成与 apply；
+//   - 每个字段都带 source / confidence / required，低置信度字段必须由用户确认；
+//   - 同一 AppSpec 两次渲染必须字节一致（不包含时间戳、随机数、map 遍历顺序）。
+package appspec
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"sort"
+	"strings"
+)
+
+// SchemaVersion 是 AppSpec 的稳定版本号。
+const SchemaVersion = "v1"
+
+// MinConfidence 是自动填充字段可进入「待确认」的最低置信度。
+// 低于该值的必填字段会被标记为 NEEDS_INPUT。
+const MinConfidence = 0.6
+
+// 字段来源（用于控制台灰标与审计）。
+const (
+	OriginDockerfile  = "dockerfile"
+	OriginManifest    = "manifest"
+	OriginEnvExample  = "env_example"
+	OriginRule        = "rule"
+	OriginDefault     = "default"
+	OriginAI          = "ai"
+	OriginUser        = "user"
+	OriginImageRecord = "image_artifact"
+)
+
+// 语义校验问题级别。
+const (
+	SeverityError      = "error"       // 必须修复，确认按钮不可用
+	SeverityNeedsInput = "needs_input" // 用户必须确认/补全
+	SeverityWarning    = "warning"     // 不阻塞确认
+)
+
+// AppSpec 是平台唯一接受的部署规格结构。
+type AppSpec struct {
+	SchemaVersion string    `json:"schema_version" yaml:"schema_version"`
+	App           AppInfo   `json:"app" yaml:"app"`
+	Image         ImageSpec `json:"image" yaml:"image"`
+	Replicas      int       `json:"replicas" yaml:"replicas"`
+	Ports         []Port    `json:"ports" yaml:"ports"`
+	Env           []EnvVar  `json:"env,omitempty" yaml:"env,omitempty"`
+	Resources     Resources `json:"resources" yaml:"resources"`
+	Probes        Probes    `json:"probes" yaml:"probes"`
+	Ingress       Ingress   `json:"ingress" yaml:"ingress"`
+	Strategy      Strategy  `json:"strategy" yaml:"strategy"`
+}
+
+// AppInfo 是与命名相关的元信息。
+type AppInfo struct {
+	Name string `json:"name" yaml:"name"`
+}
+
+// ImageSpec 描述已推送镜像；digest 是唯一权威引用。
+type ImageSpec struct {
+	Repository      string `json:"repository" yaml:"repository"`
+	Digest          string `json:"digest" yaml:"digest"`
+	ImagePullPolicy string `json:"image_pull_policy,omitempty" yaml:"image_pull_policy,omitempty"`
+}
+
+// Port 同时描述容器端口与 Service 端口。
+type Port struct {
+	Name          string `json:"name" yaml:"name"`
+	ContainerPort int    `json:"container_port" yaml:"container_port"`
+	ServicePort   int    `json:"service_port" yaml:"service_port"`
+	Protocol      string `json:"protocol,omitempty" yaml:"protocol,omitempty"`
+}
+
+// EnvVar 的取值二选一：明文 value 或 secretRef。
+// 平台不会把 secretRef 的明文写入清单或数据库。
+type EnvVar struct {
+	Name      string     `json:"name" yaml:"name"`
+	Value     string     `json:"value,omitempty" yaml:"value,omitempty"`
+	SecretRef *SecretRef `json:"secret_ref,omitempty" yaml:"secret_ref,omitempty"`
+}
+
+// SecretRef 引用目标 namespace 中已存在的 Secret。
+type SecretRef struct {
+	Name string `json:"name" yaml:"name"`
+	Key  string `json:"key" yaml:"key"`
+}
+
+// Resources 对应 Pod 的 requests/limits。
+type Resources struct {
+	Requests ResourceList `json:"requests" yaml:"requests"`
+	Limits   ResourceList `json:"limits" yaml:"limits"`
+}
+
+// ResourceList 仅支持 CPU 与内存，避免打开任意资源字段。
+type ResourceList struct {
+	CPU    string `json:"cpu,omitempty" yaml:"cpu,omitempty"`
+	Memory string `json:"memory,omitempty" yaml:"memory,omitempty"`
+}
+
+// Probes 包含 readiness / liveness 两个 HTTP 探针。
+type Probes struct {
+	Readiness *Probe `json:"readiness,omitempty" yaml:"readiness,omitempty"`
+	Liveness  *Probe `json:"liveness,omitempty" yaml:"liveness,omitempty"`
+}
+
+// Probe 是固定 HTTP GET 探针；端口必须属于容器端口。
+type Probe struct {
+	Path                string `json:"path" yaml:"path"`
+	Port                int    `json:"port" yaml:"port"`
+	InitialDelaySeconds int    `json:"initial_delay_seconds,omitempty" yaml:"initial_delay_seconds,omitempty"`
+	PeriodSeconds       int    `json:"period_seconds,omitempty" yaml:"period_seconds,omitempty"`
+	TimeoutSeconds      int    `json:"timeout_seconds,omitempty" yaml:"timeout_seconds,omitempty"`
+	FailureThreshold    int    `json:"failure_threshold,omitempty" yaml:"failure_threshold,omitempty"`
+}
+
+// Ingress 描述对外暴露方式。
+type Ingress struct {
+	Enabled   bool   `json:"enabled" yaml:"enabled"`
+	Host      string `json:"host,omitempty" yaml:"host,omitempty"`
+	Path      string `json:"path,omitempty" yaml:"path,omitempty"`
+	PathType  string `json:"path_type,omitempty" yaml:"path_type,omitempty"`
+	TLS       bool   `json:"tls" yaml:"tls"`
+	TLSSecret string `json:"tls_secret,omitempty" yaml:"tls_secret,omitempty"`
+}
+
+// Strategy 限定为 RollingUpdate / Recreate。
+type Strategy struct {
+	Type           string `json:"type" yaml:"type"`
+	MaxSurge       string `json:"max_surge,omitempty" yaml:"max_surge,omitempty"`
+	MaxUnavailable string `json:"max_unavailable,omitempty" yaml:"max_unavailable,omitempty"`
+}
+
+// FieldMeta 是逐字段证据。
+type FieldMeta struct {
+	Source     string  `json:"source"`     // 文件:行号 或 rule:<name>/ai:<provider>/user
+	Confidence float64 `json:"confidence"` // 0..1
+	Required   bool    `json:"required"`
+	Origin     string  `json:"origin"`
+	Note       string  `json:"note,omitempty"`
+}
+
+// Evidence 是 AppSpec 的伴生证据文档，与 spec 一起持久化。
+type Evidence struct {
+	Facts         Facts                `json:"facts"`
+	Fields        map[string]FieldMeta `json:"fields"`
+	Provider      string               `json:"provider"`
+	Model         string               `json:"model,omitempty"`
+	PromptVersion string               `json:"prompt_version,omitempty"`
+	FillRate      float64              `json:"fill_rate"`
+	AIFallback    bool                 `json:"ai_fallback"`
+	Warnings      []string             `json:"warnings,omitempty"`
+}
+
+// NewEvidence 构造带空字段表的证据。
+func NewEvidence() Evidence {
+	return Evidence{Fields: map[string]FieldMeta{}}
+}
+
+// Set 写入某字段的证据。
+func (e *Evidence) Set(path string, meta FieldMeta) {
+	if e.Fields == nil {
+		e.Fields = map[string]FieldMeta{}
+	}
+	e.Fields[path] = meta
+}
+
+// Get 读取某字段证据。
+func (e Evidence) Get(path string) (FieldMeta, bool) {
+	m, ok := e.Fields[path]
+	return m, ok
+}
+
+// SortedFields 返回按字段路径排序的证据键，保证序列化稳定。
+func (e Evidence) SortedFields() []string {
+	out := make([]string, 0, len(e.Fields))
+	for k := range e.Fields {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// CanonicalJSON 以结构体字段顺序序列化，用于稳定 hash。
+func (s AppSpec) CanonicalJSON() ([]byte, error) {
+	return json.Marshal(s)
+}
+
+// ParseSpec 把持久化的 app_spec_json 解析回结构体。
+func ParseSpec(raw []byte) (AppSpec, error) {
+	var spec AppSpec
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		return AppSpec{}, err
+	}
+	return spec, nil
+}
+
+// Hash 返回 AppSpec 的 sha256（hex）。
+func (s AppSpec) Hash() string {
+	body, err := s.CanonicalJSON()
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
+// HashBytes 返回任意字节的 sha256（hex）。
+func HashBytes(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
+// RequiredFields 是进入 PENDING_CONFIRM 前必须可靠填写的字段路径。
+func RequiredFields() []string {
+	return []string{
+		"app.name",
+		"image.repository",
+		"image.digest",
+		"replicas",
+		"ports[0].container_port",
+		"resources.requests.cpu",
+		"resources.requests.memory",
+		"probes.readiness.path",
+		"probes.readiness.port",
+	}
+}
+
+// FillRate 统计必填字段中「有值且置信度达标」的比例。
+func FillRate(spec AppSpec, ev Evidence) float64 {
+	fields := RequiredFields()
+	if spec.Ingress.Enabled {
+		fields = append(fields, "ingress.host", "ingress.path")
+	}
+	if len(fields) == 0 {
+		return 0
+	}
+	filled := 0
+	for _, path := range fields {
+		v, ok := fieldValue(spec, path)
+		if !ok || strings.TrimSpace(v) == "" {
+			continue
+		}
+		meta, ok := ev.Get(path)
+		if !ok || meta.Confidence < MinConfidence {
+			continue
+		}
+		filled++
+	}
+	return float64(filled) / float64(len(fields))
+}

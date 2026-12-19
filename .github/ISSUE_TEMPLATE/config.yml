@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞（私密）
+    url: https://github.com/fast-cicd/fast-cicd/security/advisories/new
+    about: 请勿公开报告安全漏洞，使用 Security Advisories 或 SECURITY.md 中的邮箱
+  - name: 使用问题与讨论
+    url: https://github.com/fast-cicd/fast-cicd/discussions
+    about: 安装、配置与使用问题请先在 Discussions 搜索

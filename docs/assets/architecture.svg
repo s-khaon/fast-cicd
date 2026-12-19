@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="500" viewBox="0 0 1000 500" role="img" aria-labelledby="title desc">
+  <title id="title">fast-cicd 架构</title>
+  <desc id="desc">浏览器通过 Ingress 访问控制面；控制面使用 PostgreSQL、Runner 与 Harbor，并通过 namespace 级凭证部署到用户 K3s。</desc>
+  <defs>
+    <style>
+      .bg { fill: #f8fafc; }
+      .zone { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; rx: 12; }
+      .box { fill: #eef2ff; stroke: #6366f1; stroke-width: 1.5; rx: 8; }
+      .box2 { fill: #ecfdf5; stroke: #10b981; stroke-width: 1.5; rx: 8; }
+      .box3 { fill: #fff7ed; stroke: #f59e0b; stroke-width: 1.5; rx: 8; }
+      .label { font: 14px/1.4 "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .muted { font: 12px/1.4 "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #475569; }
+      .title { font: 600 16px/1.4 "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .arrow { stroke: #64748b; stroke-width: 1.8; fill: none; marker-end: url(#arrow); }
+      .dash { stroke: #64748b; stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; marker-end: url(#arrow); }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="500"/>
+
+  <!-- 用户 -->
+  <rect class="zone" x="20" y="150" width="150" height="120"/>
+  <text class="title" x="95" y="180" text-anchor="middle">用户浏览器</text>
+  <text class="muted" x="95" y="205" text-anchor="middle">控制台 / API</text>
+  <text class="muted" x="95" y="225" text-anchor="middle">SSE 日志</text>
+
+  <!-- K3s 集群 -->
+  <rect class="zone" x="210" y="30" width="560" height="330"/>
+  <text class="title" x="230" y="58">用户自有 K3s（平台不安装、不升级）</text>
+
+  <rect class="box" x="240" y="80" width="220" height="90"/>
+  <text class="label" x="350" y="110" text-anchor="middle">Ingress (Traefik)</text>
+  <text class="muted" x="350" y="132" text-anchor="middle">fast-cicd.example.com</text>
+  <text class="muted" x="350" y="150" text-anchor="middle">命名空间 fast-cicd</text>
+
+  <rect class="box" x="240" y="200" width="220" height="120"/>
+  <text class="label" x="350" y="228" text-anchor="middle">控制面 Deployment</text>
+  <text class="muted" x="350" y="250" text-anchor="middle">Go API + 内置控制台</text>
+  <text class="muted" x="350" y="270" text-anchor="middle">凭证加密 / AppSpec / 部署执行</text>
+  <text class="muted" x="350" y="290" text-anchor="middle">迁移 initContainer</text>
+
+  <rect class="box" x="520" y="80" width="210" height="80"/>
+  <text class="label" x="625" y="108" text-anchor="middle">PostgreSQL</text>
+  <text class="muted" x="625" y="130" text-anchor="middle">StatefulSet / 外部实例</text>
+
+  <rect class="box2" x="520" y="200" width="210" height="90"/>
+  <text class="label" x="625" y="228" text-anchor="middle">Runner Deployment</text>
+  <text class="muted" x="625" y="250" text-anchor="middle">rootless BuildKit</text>
+  <text class="muted" x="625" y="270" text-anchor="middle">不挂 docker.sock</text>
+
+  <rect class="box3" x="240" y="360" width="490" height="60"/>
+  <text class="label" x="485" y="386" text-anchor="middle">应用 namespace（SA token / kubeconfig 仅限本 namespace）</text>
+  <text class="muted" x="485" y="406" text-anchor="middle">预检 → server-side apply → rollout/readiness → 回滚</text>
+
+  <!-- 外部 -->
+  <rect class="zone" x="810" y="30" width="170" height="150"/>
+  <text class="title" x="895" y="58" text-anchor="middle">镜像仓库</text>
+  <text class="muted" x="895" y="82" text-anchor="middle">Harbor / OCI</text>
+  <text class="muted" x="895" y="102" text-anchor="middle">digest 回读</text>
+  <text class="muted" x="895" y="122" text-anchor="middle">imagePullSecret</text>
+
+  <rect class="zone" x="810" y="210" width="170" height="150"/>
+  <text class="title" x="895" y="238" text-anchor="middle">源码</text>
+  <text class="muted" x="895" y="262" text-anchor="middle">GitHub</text>
+  <text class="muted" x="895" y="282" text-anchor="middle">自建 GitLab</text>
+  <text class="muted" x="895" y="302" text-anchor="middle">SSH 服务器路径</text>
+  <text class="muted" x="895" y="326" text-anchor="middle">只读快照</text>
+
+  <!-- 箭头 -->
+  <path class="arrow" d="M170 200 L238 125"/>
+  <path class="arrow" d="M170 230 L238 250"/>
+  <path class="arrow" d="M460 125 L518 118"/>
+  <path class="arrow" d="M460 250 L518 245"/>
+  <path class="dash" d="M730 245 L808 270"/>
+  <path class="dash" d="M730 110 L808 100"/>
+  <path class="arrow" d="M350 320 L350 358"/>
+  <path class="arrow" d="M625 290 L625 358"/>
+</svg>

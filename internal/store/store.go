@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Package store 定义平台持久化接口，PostgreSQL 为唯一生产实现。
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/fast-cicd/fast-cicd/internal/model"
+)
+
+var (
+	// ErrNotFound 表示资源不存在或不属于当前空间。
+	ErrNotFound = errors.New("资源不存在")
+	// ErrConflict 表示唯一约束冲突（邮箱、slug、成员重复等）。
+	ErrConflict = errors.New("资源冲突")
+)
+
+// CreateUserParams 描述新建用户所需字段。
+type CreateUserParams struct {
+	Email        string
+	PasswordHash string
+	DisplayName  string
+}
+
+// Store 是 API 层依赖的最小持久化接口。
+type Store interface {
+	Ping(ctx context.Context) error
+	Close()
+
+	CreateUser(ctx context.Context, p CreateUserParams) (model.User, error)
+	GetUserByEmail(ctx context.Context, email string) (model.User, error)
+	GetUser(ctx context.Context, id uuid.UUID) (model.User, error)
+	CountUsers(ctx context.Context) (int, error)
+
+	CreateSpaceWithOwner(ctx context.Context, name, slug, spaceType string, ownerID uuid.UUID) (model.Space, error)
+	GetSpace(ctx context.Context, id uuid.UUID) (model.Space, error)
+	ListSpacesForUser(ctx context.Context, userID uuid.UUID) ([]model.SpaceWithRole, error)
+	GetMembership(ctx context.Context, spaceID, userID uuid.UUID) (model.Membership, error)
+	AddMember(ctx context.Context, spaceID, userID uuid.UUID, role string) (model.Member, error)
+	ListMembers(ctx context.Context, spaceID uuid.UUID) ([]model.Member, error)
+
+	CreateCredential(ctx context.Context, c model.Credential) (model.Credential, error)
+	ListCredentials(ctx context.Context, spaceID uuid.UUID) ([]model.Credential, error)
+	GetCredential(ctx context.Context, spaceID, credentialID uuid.UUID) (model.Credential, error)
+	RevokeCredential(ctx context.Context, spaceID, credentialID uuid.UUID) error
+
+	CreateTarget(ctx context.Context, t model.Target) (model.Target, error)
+	CreateTargetWithCredential(ctx context.Context, t model.Target, c model.Credential) (model.Target, error)
+	ListTargets(ctx context.Context, spaceID uuid.UUID) ([]model.Target, error)
+	GetTarget(ctx context.Context, spaceID, targetID uuid.UUID) (model.Target, error)
+	UpdateTargetProbe(ctx context.Context, spaceID, targetID uuid.UUID, status string, quota json.RawMessage, probedAt time.Time) (model.Target, error)
+
+	InsertAuditEvent(ctx context.Context, e model.AuditEvent) error
+	ListAuditEvents(ctx context.Context, spaceID uuid.UUID, limit int) ([]model.AuditEvent, error)
+
+	InsertStateTransition(ctx context.Context, t model.StateTransition) error
+	ListStateTransitions(ctx context.Context, resourceType string, resourceID uuid.UUID) ([]model.StateTransition, error)
+
+	CreateProject(ctx context.Context, p model.Project, sc model.SourceConnection) (model.Project, error)
+	GetProject(ctx context.Context, spaceID, projectID uuid.UUID) (model.Project, error)
+	ListProjects(ctx context.Context, spaceID uuid.UUID) ([]model.Project, error)
+	UpdateProjectValidated(ctx context.Context, projectID uuid.UUID, status string, validatedAt time.Time) (model.Project, error)
+	GetSourceConnection(ctx context.Context, projectID uuid.UUID) (model.SourceConnection, error)
+
+	CreateBuild(ctx context.Context, b model.Build) (model.Build, bool, error)
+	GetBuild(ctx context.Context, buildID uuid.UUID) (model.Build, error)
+	GetBuildByIdempotencyKey(ctx context.Context, key string) (model.Build, error)
+	ListBuildsByProject(ctx context.Context, projectID uuid.UUID, limit int) ([]model.Build, error)
+	ClaimBuild(ctx context.Context, runnerID string, lease time.Duration) (model.Build, bool, error)
+	UpdateBuildStatus(ctx context.Context, buildID uuid.UUID, from, to, errorCode, errorDetail string, finished bool) (model.Build, error)
+	UpdateBuildStage(ctx context.Context, buildID uuid.UUID, from, to string) (model.Build, error)
+	UpdateBuildSnapshot(ctx context.Context, buildID uuid.UUID, snapshotHash string, size int64) error
+	SetBuildCanceled(ctx context.Context, buildID uuid.UUID) (model.Build, error)
+	HeartbeatBuild(ctx context.Context, buildID uuid.UUID, runnerID string, lease time.Duration) (bool, error)
+	AppendBuildLogs(ctx context.Context, buildID uuid.UUID, lines []string) error
+	ListBuildLogs(ctx context.Context, buildID uuid.UUID, afterID int64, limit int) ([]model.BuildLog, error)
+	InsertImageArtifact(ctx context.Context, a model.ImageArtifact) (model.ImageArtifact, error)
+	ListArtifactsByBuild(ctx context.Context, buildID uuid.UUID) ([]model.ImageArtifact, error)
+	GetImageArtifact(ctx context.Context, artifactID uuid.UUID) (model.ImageArtifact, error)
+	LatestSucceededBuild(ctx context.Context, projectID uuid.UUID) (model.Build, error)
+
+	CreateDeploymentSpec(ctx context.Context, spec model.DeploymentSpec) (model.DeploymentSpec, error)
+	GetDeploymentSpec(ctx context.Context, specID uuid.UUID) (model.DeploymentSpec, error)
+	LatestDeploymentSpec(ctx context.Context, projectID uuid.UUID) (model.DeploymentSpec, error)
+	UpdateDeploymentSpec(ctx context.Context, spec model.DeploymentSpec) (model.DeploymentSpec, error)
+	SupersedeOpenSpecs(ctx context.Context, projectID, keepID uuid.UUID) ([]uuid.UUID, error)
+
+	CreateDeployPlan(ctx context.Context, plan model.DeployPlan) (model.DeployPlan, error)
+	GetDeployPlanByHash(ctx context.Context, planHash string) (model.DeployPlan, error)
+	GetLatestPlanForProject(ctx context.Context, projectID, targetID uuid.UUID, namespace string) (model.DeployPlan, error)
+	InvalidateOpenPlansForSpec(ctx context.Context, specID uuid.UUID, reason string) (int, error)
+	ListPlanHosts(ctx context.Context, spaceID, targetID uuid.UUID, namespace string, excludeProjectID uuid.UUID) ([]string, error)
+	UseDeployPlan(ctx context.Context, planID uuid.UUID) (bool, error)
+
+	CreateDeployment(ctx context.Context, d model.Deployment) (model.Deployment, error)
+	GetDeployment(ctx context.Context, deploymentID uuid.UUID) (model.Deployment, error)
+	ListDeploymentsByProject(ctx context.Context, projectID uuid.UUID, limit int) ([]model.Deployment, error)
+	NextRevision(ctx context.Context, targetID uuid.UUID, namespace, appName string) (int, error)
+	UpdateDeploymentStatus(ctx context.Context, deploymentID uuid.UUID, from, to, errorCode, errorDetail string, health json.RawMessage, started, finished bool) (model.Deployment, error)
+	LatestSuccessfulDeployment(ctx context.Context, targetID uuid.UUID, namespace, appName string, beforeRevision int) (model.Deployment, error)
+	AppendDeploymentEvent(ctx context.Context, event model.DeploymentEvent) (model.DeploymentEvent, error)
+	ListDeploymentEvents(ctx context.Context, deploymentID uuid.UUID, afterID int64, limit int) ([]model.DeploymentEvent, error)
+}

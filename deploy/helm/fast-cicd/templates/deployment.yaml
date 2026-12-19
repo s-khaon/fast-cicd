@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "fast-cicd.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fast-cicd.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "fast-cicd.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "fast-cicd.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "fast-cicd.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      initContainers:
+        - name: migrate
+          image: {{ include "fast-cicd.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/fast-cicd", "migrate"]
+          env: &appEnv
+            - name: FAST_CICD_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "fast-cicd.secretName" . }}
+                  key: database-url
+            - name: FAST_CICD_MASTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "fast-cicd.secretName" . }}
+                  key: master-key
+            - name: FAST_CICD_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "fast-cicd.secretName" . }}
+                  key: session-secret
+            - name: FAST_CICD_BOOTSTRAP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "fast-cicd.secretName" . }}
+                  key: bootstrap-password
+            - name: FAST_CICD_BOOTSTRAP_EMAIL
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "fast-cicd.fullname" . }}
+                  key: FAST_CICD_BOOTSTRAP_EMAIL
+            - name: FAST_CICD_RUNNER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "fast-cicd.secretName" . }}
+                  key: runner-token
+            # AI 网关密钥仅在显式配置时存在；optional 保证默认安装不会因缺 key 失败。
+            - name: FAST_CICD_AI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "fast-cicd.secretName" . }}
+                  key: ai-api-key
+                  optional: true
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+      containers:
+        - name: control-plane
+          image: {{ include "fast-cicd.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/fast-cicd"]
+          args: ["serve"]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env: *appEnv
+          envFrom:
+            - configMapRef:
+                name: {{ include "fast-cicd.fullname" . }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

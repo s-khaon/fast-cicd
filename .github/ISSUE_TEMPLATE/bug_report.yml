@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Bug report
+description: 报告可复现的问题（安全漏洞请走私密渠道，见 SECURITY.md）
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请先搜索已有 issue，并移除日志中的 kubeconfig、token、密码与内网地址。
+  - type: input
+    id: version
+    attributes:
+      label: fast-cicd 版本
+      description: 输出 `fast-cicd version` 或 Helm chart 版本
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: cluster
+    attributes:
+      label: 环境
+      description: K3s 版本、IngressClass、存储与镜像仓库类型（不要填真实地址）
+      placeholder: K3s v1.30, traefik, local-path, Harbor
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: 组件
+      options:
+        - 控制面 API / 控制台
+        - 构建 Runner / 镜像推送
+        - AI AppSpec / 确认闸门
+        - 部署执行 / 回滚
+        - Helm chart / kustomize
+        - 文档 / 示例
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 从干净状态开始的最短步骤
+      placeholder: |
+        1. helm install ...
+        2. 创建项目并构建 ...
+        3. 部署后出现 ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 错误码、状态、相关日志（已脱敏）
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息
+      description: 截图、相关配置片段（使用 example.com 与 <CHANGE_ME> 占位）
+    validations:
+      required: false

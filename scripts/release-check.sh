@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# 发布前检查：版本一致性、许可证/社区文件、格式、静态检查、测试、清单、SPDX 与密钥扫描。
+# 用法：bash scripts/release-check.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+fail=0
+info() { printf '[ok]   %s\n' "$*"; }
+warn() { printf '[warn] %s\n' "$*"; }
+err()  { printf '[fail] %s\n' "$*"; fail=1; }
+
+version="$(tr -d '[:space:]' < VERSION)"
+info "VERSION=${version}"
+
+# 1. 版本一致性
+check_contains() {
+  local file="$1" needle="$2"
+  if grep -q -- "${needle}" "${file}"; then
+    info "${file} 包含 ${needle}"
+  else
+    err "${file} 缺少 ${needle}"
+  fi
+}
+check_contains Makefile 'VERSION ?= $(shell cat VERSION)'
+check_contains deploy/helm/fast-cicd/Chart.yaml "version: ${version}"
+check_contains deploy/helm/fast-cicd/Chart.yaml "appVersion: \"${version}\""
+check_contains cmd/fast-cicd/main.go "version = \"${version}\""
+check_contains cmd/runner/main.go "version = \"${version}\""
+check_contains Dockerfile "ARG VERSION=${version}"
+check_contains Dockerfile.runner "ARG VERSION=${version}"
+check_contains deploy/kustomize/kustomization.yaml "newTag: ${version}"
+if grep -rn '0\.1\.0-m[0-9]' --include='*.go' --include='*.yaml' --include='*.yml' \
+  --include='*.md' --include='Makefile' --include='Dockerfile*' . | grep -v '^./bin/' >/dev/null; then
+  err "发现里程碑版本号残留（0.1.0-mN）"
+fi
+
+# 2. 许可证与社区文件
+for file in LICENSE NOTICE CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md CHANGELOG.md ROADMAP.md; do
+  [ -s "${file}" ] && info "${file} 存在" || err "${file} 缺失"
+done
+grep -q "Apache License" LICENSE && info "LICENSE 为 Apache-2.0" || err "LICENSE 不是 Apache-2.0"
+grep -q "Signed-off-by" CONTRIBUTING.md && info "CONTRIBUTING 含 DCO 说明" || err "CONTRIBUTING 缺少 DCO 说明"
+
+# 3. 演示与示例
+for dir in examples/demo-node examples/demo-go examples/helm; do
+  [ -d "${dir}" ] && info "${dir} 存在" || err "${dir} 缺失"
+done
+
+# 4. 格式与静态检查
+if [ -n "$(gofmt -l .)" ]; then
+  err "gofmt 未通过：$(gofmt -l . | tr '\n' ' ')"
+else
+  info "gofmt 通过"
+fi
+go vet ./... && info "go vet 通过" || err "go vet 失败"
+go build ./... && info "go build 通过" || err "go build 失败"
+go test ./... >/dev/null && info "go test 通过" || err "go test 失败"
+if command -v node >/dev/null 2>&1; then
+  node --check internal/api/web/app.js && info "前端语法通过" || err "前端语法失败"
+  node --check examples/demo-node/server.js && info "demo-node 语法通过" || err "demo-node 语法失败"
+else
+  warn "未安装 node，跳过前端语法检查"
+fi
+
+# 演示项目可独立构建（examples/demo-go 是独立 module）
+if (cd examples/demo-go && go vet ./...) 2>/dev/null; then
+  info "demo-go 可构建"
+else
+  err "demo-go 构建失败"
+fi
+
+# 5. 清单
+if command -v helm >/dev/null 2>&1; then
+  helm lint deploy/helm/fast-cicd >/dev/null && info "helm lint 通过" || err "helm lint 失败"
+  helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd >/dev/null \
+    && info "helm template 通过" || err "helm template 失败"
+else
+  warn "未安装 helm，跳过 chart 校验"
+fi
+if command -v kubectl >/dev/null 2>&1; then
+  kubectl kustomize deploy/kustomize >/dev/null && info "kustomize 通过" || err "kustomize 失败"
+else
+  warn "未安装 kubectl，跳过 kustomize 校验"
+fi
+
+# 6. SPDX 与密钥扫描
+bash scripts/check-spdx.sh >/dev/null && info "SPDX 头通过" || err "SPDX 头缺失"
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks detect --source . --no-git --config .gitleaks.toml --redact --no-banner \
+    && info "gitleaks 零命中" || err "gitleaks 发现疑似密钥"
+else
+  warn "未安装 gitleaks，发布前必须在 CI 或本地补跑"
+fi
+
+# 7. 禁止出现的内部地址与占位符
+# 仅检查文档/配置/源码文本，允许 localhost 与 RFC 5737 文档网段。
+bad_patterns='(^|[^0-9])(10\.[0-9]+\.[0-9]+\.[0-9]+|192\.168\.[0-9]+\.[0-9]+|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]+\.[0-9]+)'
+if grep -rEn "${bad_patterns}" --include='*.go' --include='*.md' --include='*.yaml' --include='*.yml' \
+  --include='*.sh' --include='*.tpl' --include='Dockerfile*' . 2>/dev/null | grep -v '^./bin/' >/dev/null; then
+  err "发现私有网段地址（应使用 192.0.2.0/24、198.51.100.0/24、203.0.113.0/24）"
+else
+  info "未发现私有网段地址"
+fi
+if grep -rn 'agv2_\|/trae/shared\|trae\.internal' --include='*.go' --include='*.md' \
+  --include='*.yaml' --include='*.yml' --include='*.sh' . 2>/dev/null \
+  | grep -v '^./bin/' | grep -v '^./scripts/release-check.sh' >/dev/null; then
+  err "发现内部路径或标识"
+else
+  info "未发现内部路径或标识"
+fi
+
+# 8. 联系邮箱占位符提醒（发布前必须替换）
+if grep -q 'security@fast-cicd.example.com' SECURITY.md; then
+  warn "SECURITY.md 仍使用示例邮箱 security@fast-cicd.example.com，发布前替换"
+fi
+if grep -q 'conduct@fast-cicd.example.com' CODE_OF_CONDUCT.md; then
+  warn "CODE_OF_CONDUCT.md 仍使用示例邮箱 conduct@fast-cicd.example.com，发布前替换"
+fi
+
+if [ "${fail}" -ne 0 ]; then
+  echo
+  echo "发布前检查未通过，请修复 [fail] 项。"
+  exit 1
+fi
+echo
+echo "发布前自动检查通过；仍需人工核对 docs/release-checklist.md 中的仓库设置与真实集群验证。"

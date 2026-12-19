@@ -1,0 +1,840 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+
+	"github.com/fast-cicd/fast-cicd/internal/ai"
+	"github.com/fast-cicd/fast-cicd/internal/appspec"
+	"github.com/fast-cicd/fast-cicd/internal/model"
+	"github.com/fast-cicd/fast-cicd/internal/store"
+)
+
+const (
+	aiFieldConfidence   = 0.65
+	aiHostConfidence    = 0.55
+	specPromptVersion   = "v1"
+	maxSpecErrorDetails = 10
+)
+
+type generateSpecRequest struct {
+	BuildID     string `json:"build_id"`
+	AIProvider  string `json:"ai_provider"`
+	IngressHost string `json:"ingress_host"`
+}
+
+type patchSpecRequest struct {
+	AppSpec json.RawMessage `json:"app_spec"`
+	Note    string          `json:"note"`
+}
+
+type confirmSpecRequest struct {
+	TargetID    string `json:"target_id"`
+	Namespace   string `json:"namespace"`
+	IngressHost string `json:"ingress_host"`
+}
+
+func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
+	sid, ok := pathUUID(w, r, "sid", "资源不存在")
+	if !ok {
+		return
+	}
+	pid, ok := pathUUID(w, r, "pid", "资源不存在")
+	if !ok {
+		return
+	}
+	var req generateSpecRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	project, err := s.store.GetProject(r.Context(), sid, pid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	build, artifact, err := s.resolveSpecBuild(r.Context(), project, req.BuildID)
+	if err != nil {
+		s.writeSpecError(w, r, err)
+		return
+	}
+	target, hasTarget, err := s.projectTarget(r.Context(), project)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	sc, err := s.store.GetSourceConnection(r.Context(), project.ID)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	files, err := s.readSpecEvidence(r.Context(), project, sc, build)
+	if err != nil {
+		s.writeSourceError(w, r, err)
+		return
+	}
+
+	baseDomain := ""
+	namespace := ""
+	quota := map[string]string{}
+	ingressClass := ""
+	if hasTarget {
+		baseDomain = target.BaseDomain
+		namespace = target.Namespace
+		ingressClass = target.IngressClass
+		quota = normalizeQuota(target.QuotaSnapshot)
+	}
+	facts := appspec.ExtractFacts(files, appspec.Options{
+		DockerfilePath:  project.DockerfilePath,
+		AppName:         slugify(project.Name),
+		BaseDomain:      baseDomain,
+		TargetNamespace: namespace,
+		Quota:           quota,
+		ImageRepository: artifact.Repository,
+		ImageDigest:     artifact.Digest,
+		ImageArtifactID: artifact.ID.String(),
+	})
+	if host := strings.TrimSpace(req.IngressHost); host != "" {
+		facts.ManifestIngress = &appspec.Ingress{Enabled: true, Host: host, Path: "/", PathType: "Prefix", TLS: true}
+	}
+	baseline := appspec.BuildBaseline(facts)
+	spec := baseline.Spec
+	evidence := baseline.Evidence
+	evidence.PromptVersion = specPromptVersion
+
+	provider, providerErr := s.selectAIProvider(req.AIProvider)
+	fallback := false
+	adopted := []string{}
+	switch {
+	case providerErr != nil:
+		fallback = true
+		evidence.Warnings = append(evidence.Warnings, providerErr.Error())
+		evidence.Provider = "rules-only"
+	case provider == nil:
+		fallback = true
+		evidence.Warnings = append(evidence.Warnings, "AI 补全已禁用，仅使用规则结果")
+		evidence.Provider = "rules-only"
+	default:
+		evidence.Provider = provider.Name()
+		evidence.Model = provider.Model()
+		missing := ai.MissingFields(spec, evidence)
+		if len(missing) > 0 {
+			ctx, cancel := context.WithTimeout(r.Context(), s.cfg.AITimeout)
+			resp, aiErr := provider.Complete(ctx, ai.Request{Facts: facts, Skeleton: spec, Missing: missing})
+			cancel()
+			if aiErr != nil {
+				fallback = true
+				e := ai.AsError(aiErr)
+				evidence.Warnings = append(evidence.Warnings, "AI 不可用（"+e.Code+"），已降级为规则结果")
+				evidence.Provider = "rules-only"
+				evidence.Model = ""
+				s.log.Warn("ai completion failed", "code", e.Code, "provider", provider.Name())
+			} else {
+				adopted = appspec.MergeAIFields(&spec, &evidence, resp.AppSpec, resp.Provider, resp.Model, aiFieldConfidence)
+				if spec.Ingress.Enabled {
+					if meta, ok := evidence.Get("ingress.host"); ok && meta.Origin == appspec.OriginAI {
+						meta.Confidence = aiHostConfidence
+						evidence.Set("ingress.host", meta)
+					}
+				}
+			}
+		}
+	}
+	evidence.AIFallback = fallback
+	evidence.FillRate = appspec.FillRate(spec, evidence)
+	spec.SchemaVersion = appspec.SchemaVersion
+
+	allowedDigests, err := s.projectDigests(r.Context(), project.ID, artifact)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	existingHosts, err := s.existingHosts(r.Context(), project, target, hasTarget)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	rawSpec, _ := json.Marshal(spec)
+	validation := appspec.Validate(appspec.ValidationInput{
+		Spec:           spec,
+		Evidence:       evidence,
+		AllowedDigests: allowedDigests,
+		ExistingHosts:  existingHosts,
+		Quota:          quota,
+		RawJSON:        rawSpec,
+	})
+
+	revision := 1
+	if latest, err := s.store.LatestDeploymentSpec(r.Context(), project.ID); err == nil {
+		revision = latest.Revision + 1
+	} else if !errors.Is(err, store.ErrNotFound) {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	evidenceJSON, _ := json.Marshal(evidence)
+	validationJSON, _ := json.Marshal(validation)
+	createdBy := userFrom(r.Context()).ID
+	created, err := s.store.CreateDeploymentSpec(r.Context(), model.DeploymentSpec{
+		SpaceID:         sid,
+		ProjectID:       project.ID,
+		ImageArtifactID: artifact.ID,
+		Revision:        revision,
+		AppSpecJSON:     rawSpec,
+		AppSpecHash:     appspec.HashBytes(rawSpec),
+		EvidenceJSON:    evidenceJSON,
+		EvidenceHash:    appspec.HashBytes(evidenceJSON),
+		ValidationJSON:  validationJSON,
+		Status:          validation.Status,
+		AIProvider:      evidence.Provider,
+		AIModel:         evidence.Model,
+		CreatedBy:       &createdBy,
+	})
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	if superseded, err := s.store.SupersedeOpenSpecs(r.Context(), project.ID, created.ID); err == nil {
+		for _, oldID := range superseded {
+			_, _ = s.store.InvalidateOpenPlansForSpec(r.Context(), oldID, "superseded_by_new_spec")
+		}
+	}
+	s.transition(r, sid, "deployment_spec", created.ID, "", created.Status)
+	s.audit(r, &sid, "spec.generate", "deployment_spec", created.ID.String(), "SUCCESS")
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"spec":          created,
+		"validation":    validation,
+		"evidence":      evidence,
+		"fill_rate":     validation.FillRate,
+		"ai":            map[string]any{"provider": evidence.Provider, "model": evidence.Model, "fallback": fallback, "adopted_fields": adopted},
+		"build":         map[string]any{"id": build.ID, "commit_sha": build.CommitSHA},
+		"artifact":      artifact,
+		"ingress_class": ingressClass,
+	})
+}
+
+// resolveSpecBuild 选择用于生成 AppSpec 的成功构建与镜像产物。
+func (s *Server) resolveSpecBuild(ctx context.Context, project model.Project, buildID string) (model.Build, model.ImageArtifact, error) {
+	var build model.Build
+	var err error
+	if strings.TrimSpace(buildID) != "" {
+		id, parseErr := uuid.Parse(strings.TrimSpace(buildID))
+		if parseErr != nil {
+			return model.Build{}, model.ImageArtifact{}, specError(model.ErrNoBuild, "build_id 不是合法 UUID")
+		}
+		build, err = s.store.GetBuild(ctx, id)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return model.Build{}, model.ImageArtifact{}, specError(model.ErrNoBuild, "构建不存在")
+			}
+			return model.Build{}, model.ImageArtifact{}, err
+		}
+		if build.ProjectID != project.ID || build.SpaceID != project.SpaceID {
+			return model.Build{}, model.ImageArtifact{}, specError(model.ErrNoBuild, "构建不属于当前项目")
+		}
+	} else {
+		build, err = s.store.LatestSucceededBuild(ctx, project.ID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return model.Build{}, model.ImageArtifact{}, specError(model.ErrImageNotPushed, "项目尚无成功构建，请先完成一次构建")
+			}
+			return model.Build{}, model.ImageArtifact{}, err
+		}
+	}
+	if build.Status != model.BuildSucceeded {
+		return model.Build{}, model.ImageArtifact{}, specError(model.ErrNoBuild, "只有成功的构建才能生成 AppSpec")
+	}
+	artifacts, err := s.store.ListArtifactsByBuild(ctx, build.ID)
+	if err != nil {
+		return model.Build{}, model.ImageArtifact{}, err
+	}
+	for _, a := range artifacts {
+		if strings.HasPrefix(a.Digest, "sha256:") && len(a.Digest) == 71 {
+			return build, a, nil
+		}
+	}
+	return model.Build{}, model.ImageArtifact{}, specError(model.ErrImageNotPushed, "构建没有可用的镜像 digest，请重新构建")
+}
+
+// readSpecEvidence 从只读快照中提取 Dockerfile / 清单 / .env.example 等证据，不落盘。
+func (s *Server) readSpecEvidence(ctx context.Context, project model.Project, sc model.SourceConnection, build model.Build) (map[string][]byte, error) {
+	provider, err := s.projectSource(ctx, project, sc)
+	if err != nil {
+		return nil, err
+	}
+	defer provider.Close()
+	rc, err := provider.OpenSnapshot(ctx, build.CommitSHA)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	limits := appspec.DefaultSnapshotLimits()
+	if s.maxSnapshot > 0 && s.maxSnapshot < limits.MaxBytes {
+		limits.MaxBytes = s.maxSnapshot
+	}
+	return appspec.ReadSnapshotFiles(rc, limits)
+}
+
+func (s *Server) projectTarget(ctx context.Context, project model.Project) (model.Target, bool, error) {
+	if project.TargetID == nil {
+		return model.Target{}, false, nil
+	}
+	target, err := s.store.GetTarget(ctx, project.SpaceID, *project.TargetID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return model.Target{}, false, nil
+		}
+		return model.Target{}, false, err
+	}
+	return target, true, nil
+}
+
+func (s *Server) projectDigests(ctx context.Context, projectID uuid.UUID, primary model.ImageArtifact) ([]string, error) {
+	digests := []string{primary.Digest}
+	builds, err := s.store.ListBuildsByProject(ctx, projectID, 50)
+	if err != nil {
+		return digests, nil
+	}
+	for _, b := range builds {
+		if b.Status != model.BuildSucceeded {
+			continue
+		}
+		artifacts, err := s.store.ListArtifactsByBuild(ctx, b.ID)
+		if err != nil {
+			continue
+		}
+		for _, a := range artifacts {
+			digests = append(digests, a.Digest)
+		}
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(digests))
+	for _, d := range digests {
+		if d == "" || seen[d] {
+			continue
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+func (s *Server) existingHosts(ctx context.Context, project model.Project, target model.Target, hasTarget bool) ([]string, error) {
+	if !hasTarget {
+		return nil, nil
+	}
+	return s.store.ListPlanHosts(ctx, project.SpaceID, target.ID, target.Namespace, project.ID)
+}
+
+func (s *Server) selectAIProvider(choice string) (ai.Provider, error) {
+	switch strings.ToLower(strings.TrimSpace(choice)) {
+	case "", "auto":
+		return s.aiProvider, nil
+	case "mock", "rules":
+		return &ai.MockProvider{}, nil
+	case "http", "cloud", "openai":
+		if _, ok := s.aiProvider.(*ai.HTTPProvider); !ok {
+			return nil, ai.NewError(ai.CodeNotConfigured, "AI 网关未配置，当前仅支持内置规则 Provider")
+		}
+		return s.aiProvider, nil
+	case "none", "disabled":
+		return nil, nil
+	default:
+		return nil, ai.NewError(ai.CodeNotConfigured, "未知的 ai_provider，可选 auto/mock/http/none")
+	}
+}
+
+func (s *Server) handleGetSpec(w http.ResponseWriter, r *http.Request) {
+	spec, project, _, ok := s.authorizeSpec(w, r, model.RoleViewer)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"spec":    spec,
+		"project": project,
+	})
+}
+
+func (s *Server) handlePatchSpec(w http.ResponseWriter, r *http.Request) {
+	spec, project, user, ok := s.authorizeSpec(w, r, model.RoleMember)
+	if !ok {
+		return
+	}
+	var req patchSpecRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if len(req.AppSpec) == 0 {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "app_spec 不能为空")
+		return
+	}
+	if spec.Status == model.SpecSuperseded {
+		writeError(w, r, http.StatusConflict, model.ErrSpecNotConfirmable, "已作废的 spec 不能再修改，请重新生成")
+		return
+	}
+	if forbidden := appspec.ForbiddenIssues(req.AppSpec); len(forbidden) > 0 {
+		writeError(w, r, http.StatusUnprocessableEntity, "FORBIDDEN_FIELD",
+			"AppSpec 包含禁止字段", issueDetails(forbidden)...)
+		return
+	}
+	var newSpec appspec.AppSpec
+	if err := strictUnmarshal(req.AppSpec, &newSpec); err != nil {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "app_spec 不是合法 AppSpec: "+err.Error())
+		return
+	}
+	var oldSpec appspec.AppSpec
+	if err := json.Unmarshal(spec.AppSpecJSON, &oldSpec); err != nil {
+		writeError(w, r, http.StatusConflict, CodeValidation, "当前 spec 无法解析，请重新生成")
+		return
+	}
+	evidence := appspec.Evidence{}
+	if len(spec.EvidenceJSON) > 0 {
+		if err := json.Unmarshal(spec.EvidenceJSON, &evidence); err != nil {
+			writeError(w, r, http.StatusConflict, CodeValidation, "证据数据损坏，请重新生成")
+			return
+		}
+	}
+	if evidence.Fields == nil {
+		evidence.Fields = map[string]appspec.FieldMeta{}
+	}
+	appspec.MarkUserEdits(oldSpec, newSpec, &evidence)
+	newRaw, _ := json.Marshal(newSpec)
+	allowedDigests, quota, existingHosts, err := s.validationContext(r.Context(), project, spec)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	validation := appspec.Validate(appspec.ValidationInput{
+		Spec:           newSpec,
+		Evidence:       evidence,
+		AllowedDigests: allowedDigests,
+		ExistingHosts:  existingHosts,
+		Quota:          quota,
+		RawJSON:        newRaw,
+	})
+	evidence.FillRate = validation.FillRate
+	evidenceJSON, _ := json.Marshal(evidence)
+	validationJSON, _ := json.Marshal(validation)
+	updated := spec
+	updated.AppSpecJSON = newRaw
+	updated.AppSpecHash = appspec.HashBytes(newRaw)
+	updated.EvidenceJSON = evidenceJSON
+	updated.EvidenceHash = appspec.HashBytes(evidenceJSON)
+	updated.ValidationJSON = validationJSON
+	updated.Status = validation.Status
+
+	// 已确认的 spec 不可原地修改：生成新 revision 并作废旧 spec 与旧 plan。
+	if spec.Status == model.SpecConfirmed {
+		revision := spec.Revision + 1
+		if latest, err := s.store.LatestDeploymentSpec(r.Context(), project.ID); err == nil && latest.Revision >= revision {
+			revision = latest.Revision + 1
+		}
+		createdBy := user.ID
+		created := updated
+		created.ID = uuid.Nil
+		created.Revision = revision
+		created.CreatedBy = &createdBy
+		saved, err := s.store.CreateDeploymentSpec(r.Context(), created)
+		if err != nil {
+			s.writeStoreError(w, r, err)
+			return
+		}
+		if n, err := s.store.InvalidateOpenPlansForSpec(r.Context(), spec.ID, "spec_updated"); err == nil && n > 0 {
+			s.audit(r, &saved.SpaceID, "plan.invalidate", "deployment_spec", spec.ID.String(), "SUCCESS")
+		}
+		old := spec
+		old.Status = model.SpecSuperseded
+		if _, err := s.store.UpdateDeploymentSpec(r.Context(), old); err == nil {
+			s.transition(r, spec.SpaceID, "deployment_spec", spec.ID, spec.Status, model.SpecSuperseded)
+		}
+		s.transition(r, saved.SpaceID, "deployment_spec", saved.ID, "", saved.Status)
+		s.audit(r, &saved.SpaceID, "spec.update", "deployment_spec", saved.ID.String(), "SUCCESS")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"spec": saved, "validation": validation, "evidence": evidence,
+			"superseded_spec_id": spec.ID.String(), "revision": saved.Revision,
+		})
+		return
+	}
+
+	saved, err := s.store.UpdateDeploymentSpec(r.Context(), updated)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	// 字段一经改动，旧 plan 立即失效。
+	if n, err := s.store.InvalidateOpenPlansForSpec(r.Context(), saved.ID, "spec_updated"); err == nil && n > 0 {
+		s.audit(r, &saved.SpaceID, "plan.invalidate", "deployment_spec", saved.ID.String(), "SUCCESS")
+	}
+	if spec.Status != saved.Status {
+		s.transition(r, saved.SpaceID, "deployment_spec", saved.ID, spec.Status, saved.Status)
+	}
+	s.audit(r, &saved.SpaceID, "spec.update", "deployment_spec", saved.ID.String(), "SUCCESS")
+	writeJSON(w, http.StatusOK, map[string]any{"spec": saved, "validation": validation, "evidence": evidence})
+}
+
+func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
+	spec, project, user, ok := s.authorizeSpec(w, r, model.RoleMember)
+	if !ok {
+		return
+	}
+	var req confirmSpecRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if spec.Status != model.SpecPendingConfirm {
+		details := s.specIssueDetails(spec)
+		writeError(w, r, http.StatusUnprocessableEntity, model.ErrSpecNotConfirmable,
+			"spec 尚未通过校验或已确认，不能生成 DeployPlan", details...)
+		return
+	}
+	target, hasTarget, err := s.projectTarget(r.Context(), project)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	if !hasTarget {
+		writeError(w, r, http.StatusUnprocessableEntity, model.ErrNoTarget, "项目尚未绑定 K3s target")
+		return
+	}
+	if v := strings.TrimSpace(req.TargetID); v != "" && v != target.ID.String() {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "target_id 与项目绑定的 target 不一致")
+		return
+	}
+	namespace := target.Namespace
+	if v := strings.TrimSpace(req.Namespace); v != "" && v != namespace {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "namespace 必须与 target 一致")
+		return
+	}
+	var current appspec.AppSpec
+	if err := json.Unmarshal(spec.AppSpecJSON, &current); err != nil {
+		writeError(w, r, http.StatusConflict, CodeValidation, "spec 无法解析，请重新生成")
+		return
+	}
+	if v := strings.TrimSpace(req.IngressHost); v != "" && !strings.EqualFold(v, current.Ingress.Host) {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "修改 host 属于字段改动，请先 PATCH spec 再确认")
+		return
+	}
+	allowedDigests, quota, existingHosts, err := s.validationContext(r.Context(), project, spec)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	var evidence appspec.Evidence
+	if len(spec.EvidenceJSON) > 0 {
+		_ = json.Unmarshal(spec.EvidenceJSON, &evidence)
+	}
+	if evidence.Fields == nil {
+		evidence.Fields = map[string]appspec.FieldMeta{}
+	}
+	rawSpec, _ := json.Marshal(current)
+	validation := appspec.Validate(appspec.ValidationInput{
+		Spec:           current,
+		Evidence:       evidence,
+		AllowedDigests: allowedDigests,
+		ExistingHosts:  existingHosts,
+		Quota:          quota,
+		RawJSON:        rawSpec,
+	})
+	if validation.Status != appspec.StatusPendingConfirm {
+		validationJSON, _ := json.Marshal(validation)
+		updated := spec
+		updated.Status = validation.Status
+		updated.ValidationJSON = validationJSON
+		if _, err := s.store.UpdateDeploymentSpec(r.Context(), updated); err == nil {
+			s.transition(r, spec.SpaceID, "deployment_spec", spec.ID, spec.Status, updated.Status)
+		}
+		details := issueDetails(validation.Issues)
+		writeError(w, r, http.StatusUnprocessableEntity, model.ErrSpecNotConfirmable, "语义校验未通过，请修正字段", details...)
+		return
+	}
+
+	imagePullSecret := ""
+	if project.RegistryCredentialID != nil {
+		imagePullSecret = imagePullSecretName
+	}
+	manifest, err := appspec.Render(current, appspec.RenderOptions{
+		Namespace:              namespace,
+		IngressClass:           target.IngressClass,
+		SpecHash:               spec.AppSpecHash,
+		ImagePullSecret:        imagePullSecret,
+		ProgressDeadlineSecond: int(s.deployTimeout.Seconds()),
+	})
+	if err != nil {
+		s.log.Error("render manifest failed", "spec_id", spec.ID, "error", err)
+		writeError(w, r, http.StatusInternalServerError, CodeInternal, "渲染清单失败")
+		return
+	}
+	previous := ""
+	if prevPlan, err := s.store.GetLatestPlanForProject(r.Context(), project.ID, target.ID, namespace); err == nil {
+		previous = prevPlan.ManifestYAML
+	} else if !errors.Is(err, store.ErrNotFound) {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	diff := appspec.Diff([]byte(previous), manifest)
+	now := s.now()
+	expiresAt := now.Add(s.planTTL)
+	planHash := appspec.ComputePlanHash(appspec.PlanInput{
+		SpecHash:    spec.AppSpecHash,
+		TargetID:    target.ID.String(),
+		Namespace:   namespace,
+		ImageDigest: current.Image.Digest,
+		IssuedAt:    now.UTC().Format(time.RFC3339Nano),
+		Nonce:       uuid.NewString(),
+	})
+	// 新的确认会作废同一 spec 之前未使用的 plan。
+	if n, err := s.store.InvalidateOpenPlansForSpec(r.Context(), spec.ID, "reconfirmed"); err == nil && n > 0 {
+		s.audit(r, &spec.SpaceID, "plan.invalidate", "deployment_spec", spec.ID.String(), "SUCCESS")
+	}
+	plan := model.DeployPlan{
+		SpaceID:      spec.SpaceID,
+		SpecID:       spec.ID,
+		PlanHash:     planHash,
+		AppSpecHash:  spec.AppSpecHash,
+		ImageDigest:  current.Image.Digest,
+		TargetID:     target.ID,
+		Namespace:    namespace,
+		IngressHost:  current.Ingress.Host,
+		ManifestYAML: string(manifest),
+		ManifestHash: appspec.ManifestHash(manifest),
+		DiffYAML:     diff,
+		ExpiresAt:    expiresAt,
+		ConfirmedBy:  user.ID,
+	}
+	savedPlan, err := s.store.CreateDeployPlan(r.Context(), plan)
+	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			if existing, getErr := s.store.GetDeployPlanByHash(r.Context(), planHash); getErr == nil {
+				savedPlan = existing
+			} else {
+				s.writeStoreError(w, r, err)
+				return
+			}
+		} else {
+			s.writeStoreError(w, r, err)
+			return
+		}
+	}
+	updated := spec
+	updated.Status = model.SpecConfirmed
+	validationJSON, _ := json.Marshal(validation)
+	updated.ValidationJSON = validationJSON
+	if _, err := s.store.UpdateDeploymentSpec(r.Context(), updated); err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	s.transition(r, spec.SpaceID, "deployment_spec", spec.ID, spec.Status, model.SpecConfirmed)
+	s.audit(r, &spec.SpaceID, "spec.confirm", "deploy_plan", savedPlan.PlanHash, "SUCCESS")
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"plan":     savedPlan,
+		"spec":     updated,
+		"manifest": string(manifest),
+		"diff":     diff,
+		"state":    appspec.EvaluatePlan(now, savedPlan.ExpiresAt, savedPlan.InvalidatedAt, savedPlan.UsedAt),
+	})
+}
+
+func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request) {
+	plan, spec, project, ok := s.authorizePlan(w, r, model.RoleViewer)
+	if !ok {
+		return
+	}
+	state := appspec.EvaluatePlan(s.now(), plan.ExpiresAt, plan.InvalidatedAt, plan.UsedAt)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"plan":     plan,
+		"spec":     spec,
+		"project":  project,
+		"manifest": plan.ManifestYAML,
+		"state":    state,
+	})
+}
+
+func (s *Server) handlePlanManifest(w http.ResponseWriter, r *http.Request) {
+	plan, _, _, ok := s.authorizePlan(w, r, model.RoleViewer)
+	if !ok {
+		return
+	}
+	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(plan.ManifestYAML))
+}
+
+// authorizeSpec 解析 spec 所属项目并执行空间角色校验。
+func (s *Server) authorizeSpec(w http.ResponseWriter, r *http.Request, minRole string) (model.DeploymentSpec, model.Project, *model.User, bool) {
+	specID, err := uuid.Parse(chi.URLParam(r, "spec_id"))
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+		return model.DeploymentSpec{}, model.Project{}, nil, false
+	}
+	spec, err := s.store.GetDeploymentSpec(r.Context(), specID)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return model.DeploymentSpec{}, model.Project{}, nil, false
+	}
+	project, err := s.store.GetProject(r.Context(), spec.SpaceID, spec.ProjectID)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return model.DeploymentSpec{}, model.Project{}, nil, false
+	}
+	user := userFrom(r.Context())
+	m, err := s.store.GetMembership(r.Context(), spec.SpaceID, user.ID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+			return model.DeploymentSpec{}, model.Project{}, nil, false
+		}
+		s.writeStoreError(w, r, err)
+		return model.DeploymentSpec{}, model.Project{}, nil, false
+	}
+	if roleRank(m.Role) < roleRank(minRole) {
+		writeError(w, r, http.StatusForbidden, CodeForbidden, "当前角色无权执行该操作")
+		return model.DeploymentSpec{}, model.Project{}, nil, false
+	}
+	return spec, project, user, true
+}
+
+func (s *Server) authorizePlan(w http.ResponseWriter, r *http.Request, minRole string) (model.DeployPlan, model.DeploymentSpec, model.Project, bool) {
+	hash := strings.TrimSpace(chi.URLParam(r, "plan_hash"))
+	if hash == "" || len(hash) != 64 {
+		writeError(w, r, http.StatusNotFound, CodeNotFound, "plan 不存在")
+		return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
+	}
+	plan, err := s.store.GetDeployPlanByHash(r.Context(), hash)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
+	}
+	spec, err := s.store.GetDeploymentSpec(r.Context(), plan.SpecID)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
+	}
+	project, err := s.store.GetProject(r.Context(), spec.SpaceID, spec.ProjectID)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
+	}
+	user := userFrom(r.Context())
+	m, err := s.store.GetMembership(r.Context(), spec.SpaceID, user.ID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+			return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
+		}
+		s.writeStoreError(w, r, err)
+		return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
+	}
+	if roleRank(m.Role) < roleRank(minRole) {
+		writeError(w, r, http.StatusForbidden, CodeForbidden, "当前角色无权执行该操作")
+		return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
+	}
+	return plan, spec, project, true
+}
+
+func (s *Server) validationContext(ctx context.Context, project model.Project, spec model.DeploymentSpec) ([]string, map[string]string, []string, error) {
+	artifact, err := s.store.GetImageArtifact(ctx, spec.ImageArtifactID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	digests, err := s.projectDigests(ctx, project.ID, artifact)
+	if err != nil {
+		digests = []string{artifact.Digest}
+	}
+	target, hasTarget, err := s.projectTarget(ctx, project)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	quota := map[string]string{}
+	hosts := []string{}
+	if hasTarget {
+		quota = normalizeQuota(target.QuotaSnapshot)
+		hosts, err = s.existingHosts(ctx, project, target, hasTarget)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	return digests, quota, hosts, nil
+}
+
+func (s *Server) specIssueDetails(spec model.DeploymentSpec) []string {
+	if len(spec.ValidationJSON) == 0 {
+		return nil
+	}
+	var validation appspec.ValidationResult
+	if err := json.Unmarshal(spec.ValidationJSON, &validation); err != nil {
+		return nil
+	}
+	return issueDetails(validation.Issues)
+}
+
+func issueDetails(issues []appspec.Issue) []string {
+	out := []string{}
+	for _, issue := range issues {
+		if issue.Severity == appspec.SeverityWarning {
+			continue
+		}
+		out = append(out, fmt.Sprintf("%s: %s (%s)", issue.Field, issue.Message, issue.Code))
+		if len(out) >= maxSpecErrorDetails {
+			break
+		}
+	}
+	return out
+}
+
+// normalizeQuota 把 target.quota_snapshot 归一化为资源名 -> 值。
+func normalizeQuota(raw json.RawMessage) map[string]string {
+	out := map[string]string{}
+	if len(raw) == 0 {
+		return out
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return out
+	}
+	if hard, ok := parsed["hard"].(map[string]any); ok {
+		parsed = hard
+	}
+	for key, value := range parsed {
+		switch v := value.(type) {
+		case string:
+			out[key] = v
+		case float64:
+			out[key] = strconv.FormatFloat(v, 'f', -1, 64)
+		}
+	}
+	return out
+}
+
+func strictUnmarshal(raw []byte, dst any) error {
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	return dec.Decode(dst)
+}
+
+type specFailure struct {
+	code    string
+	message string
+}
+
+func (e *specFailure) Error() string { return e.message }
+
+func specError(code, message string) error { return &specFailure{code: code, message: message} }
+
+func (s *Server) writeSpecError(w http.ResponseWriter, r *http.Request, err error) {
+	var se *specFailure
+	if errors.As(err, &se) {
+		writeError(w, r, http.StatusUnprocessableEntity, se.code, se.message)
+		return
+	}
+	s.writeStoreError(w, r, err)
+}

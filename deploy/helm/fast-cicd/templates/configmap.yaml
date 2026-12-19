@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "fast-cicd.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fast-cicd.labels" . | nindent 4 }}
+data:
+  FAST_CICD_ADDR: {{ .Values.config.addr | quote }}
+  FAST_CICD_LOG_LEVEL: {{ .Values.config.logLevel | quote }}
+  FAST_CICD_COOKIE_SECURE: {{ .Values.config.cookieSecure | quote }}
+  FAST_CICD_SESSION_TTL: {{ .Values.config.sessionTTL | quote }}
+  FAST_CICD_BOOTSTRAP_EMAIL: {{ .Values.config.bootstrapEmail | quote }}
+  FAST_CICD_BUILD_TIMEOUT: {{ .Values.config.buildTimeout | quote }}
+  FAST_CICD_MAX_SNAPSHOT_BYTES: {{ .Values.config.maxSnapshotBytes | quote }}
+  FAST_CICD_RUNNER_LEASE: {{ .Values.config.runnerLease | quote }}
+  FAST_CICD_AI_ENDPOINT: {{ .Values.config.aiEndpoint | quote }}
+  FAST_CICD_AI_MODEL: {{ .Values.config.aiModel | quote }}
+  FAST_CICD_AI_TIMEOUT: {{ .Values.config.aiTimeout | quote }}
+  FAST_CICD_PLAN_TTL: {{ .Values.config.planTTL | quote }}
+  FAST_CICD_DEPLOY_TIMEOUT: {{ .Values.config.deployTimeout | quote }}
+  FAST_CICD_DEPLOY_POLL: {{ .Values.config.deployPoll | quote }}
+  FAST_CICD_DEPLOY_DRY_RUN: {{ .Values.config.deployDryRun | quote }}

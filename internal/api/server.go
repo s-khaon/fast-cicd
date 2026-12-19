@@ -1,0 +1,499 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package api
+
+import (
+	"context"
+	"crypto/subtle"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/google/uuid"
+
+	"github.com/fast-cicd/fast-cicd/internal/ai"
+	"github.com/fast-cicd/fast-cicd/internal/auth"
+	"github.com/fast-cicd/fast-cicd/internal/config"
+	"github.com/fast-cicd/fast-cicd/internal/crypto"
+	"github.com/fast-cicd/fast-cicd/internal/deploy"
+	"github.com/fast-cicd/fast-cicd/internal/kube"
+	"github.com/fast-cicd/fast-cicd/internal/model"
+	"github.com/fast-cicd/fast-cicd/internal/source"
+	"github.com/fast-cicd/fast-cicd/internal/store"
+)
+
+//go:embed web/index.html web/app.js web/app.css
+var consoleAssets embed.FS
+
+const (
+	sessionCookie = "fc_session"
+	maxBodyBytes  = 1 << 20
+)
+
+type ctxKey int
+
+const (
+	ctxUser ctxKey = iota
+	ctxMembership
+)
+
+// BuildInfo 由 main 注入 ldflags 信息。
+type BuildInfo struct {
+	Version string `json:"version"`
+	Commit  string `json:"commit"`
+}
+
+// Server 聚合 HTTP 依赖。
+type Server struct {
+	cfg      config.Config
+	store    store.Store
+	sessions *auth.SessionManager
+	enc      *crypto.Encryptor
+	log      *slog.Logger
+	build    BuildInfo
+	now      func() time.Time
+	probe    func(context.Context, kube.AuthPayload, string) (*kube.Result, error)
+
+	sourceFactory func(source.Config) (source.Provider, error)
+	maxSnapshot   int64
+	buildTimeout  time.Duration
+	runnerLease   time.Duration
+
+	aiProvider ai.Provider
+	planTTL    time.Duration
+
+	deployFactory func(kube.AuthPayload) (deploy.Cluster, error)
+	deployTimeout time.Duration
+	deployPoll    time.Duration
+	deployDryRun  bool
+	deployAsync   bool
+}
+
+// New 构造 API Server。
+func New(cfg config.Config, st store.Store, log *slog.Logger, build BuildInfo) (*Server, error) {
+	enc, err := crypto.New(cfg.MasterKey)
+	if err != nil {
+		return nil, fmt.Errorf("初始化凭证加密: %w", err)
+	}
+	sessions, err := auth.NewSessionManager(cfg.SessionSecret, int64(cfg.SessionTTL.Seconds()))
+	if err != nil {
+		return nil, fmt.Errorf("初始化会话: %w", err)
+	}
+	// 直接构造配置（如测试）时补齐默认值。
+	if cfg.MaxSnapshotSize <= 0 {
+		cfg.MaxSnapshotSize = 200 << 20
+	}
+	if cfg.BuildTimeout <= 0 {
+		cfg.BuildTimeout = 20 * time.Minute
+	}
+	if cfg.RunnerLease <= 0 {
+		cfg.RunnerLease = 10 * time.Minute
+	}
+	if cfg.PlanTTL <= 0 {
+		cfg.PlanTTL = 30 * time.Minute
+	}
+	if cfg.AITimeout <= 0 {
+		cfg.AITimeout = 20 * time.Second
+	}
+	if cfg.DeployTimeout <= 0 {
+		cfg.DeployTimeout = 5 * time.Minute
+	}
+	if cfg.DeployPoll <= 0 {
+		cfg.DeployPoll = 2 * time.Second
+	}
+	return &Server{
+		cfg:      cfg,
+		store:    st,
+		sessions: sessions,
+		enc:      enc,
+		log:      log,
+		build:    build,
+		now:      time.Now,
+		probe:    kube.Probe,
+
+		sourceFactory: source.New,
+		maxSnapshot:   cfg.MaxSnapshotSize,
+		buildTimeout:  cfg.BuildTimeout,
+		runnerLease:   cfg.RunnerLease,
+
+		aiProvider: ai.New(ai.Config{
+			Endpoint: cfg.AIEndpoint,
+			Model:    cfg.AIModel,
+			APIKey:   cfg.AIAPIKey,
+			Timeout:  cfg.AITimeout,
+		}),
+		planTTL: cfg.PlanTTL,
+
+		deployFactory: func(p kube.AuthPayload) (deploy.Cluster, error) { return deploy.NewKubeCluster(p) },
+		deployTimeout: cfg.DeployTimeout,
+		deployPoll:    cfg.DeployPoll,
+		deployDryRun:  cfg.DeployDryRun,
+		deployAsync:   true,
+	}, nil
+}
+
+// Handler 返回完整路由。
+func (s *Server) Handler() http.Handler {
+	r := chi.NewRouter()
+	r.Use(middleware.RequestID)
+	r.Use(s.recoverer)
+	r.Use(s.accessLog)
+	r.Use(s.securityHeaders)
+
+	r.Get("/healthz", s.handleHealthz)
+	r.Get("/readyz", s.handleReadyz)
+	r.Get("/", s.handleConsoleAsset("web/index.html", "text/html; charset=utf-8"))
+	r.Get("/app.js", s.handleConsoleAsset("web/app.js", "application/javascript; charset=utf-8"))
+	r.Get("/app.css", s.handleConsoleAsset("web/app.css", "text/css; charset=utf-8"))
+
+	r.Route("/internal/v1", func(r chi.Router) {
+		r.Use(s.requireRunner)
+		r.Use(s.requireJSON)
+		r.Post("/runner/claim", s.handleRunnerClaim)
+		r.Get("/builds/{bid}/snapshot", s.handleRunnerSnapshot)
+		r.Post("/builds/{bid}/logs", s.handleRunnerLogs)
+		r.Post("/builds/{bid}/stage", s.handleRunnerStage)
+		r.Post("/builds/{bid}/heartbeat", s.handleRunnerHeartbeat)
+		r.Post("/builds/{bid}/result", s.handleRunnerResult)
+	})
+
+	r.Route("/api/v1", func(r chi.Router) {
+		r.Use(s.requireJSON)
+		r.Get("/version", s.handleVersion)
+		r.Post("/auth/login", s.handleLogin)
+
+		r.Group(func(r chi.Router) {
+			r.Use(s.requireAuth)
+			r.Post("/auth/logout", s.handleLogout)
+			r.Get("/me", s.handleMe)
+
+			r.Get("/spaces", s.handleListSpaces)
+			r.Post("/spaces", s.handleCreateSpace)
+
+			r.Route("/spaces/{sid}", func(r chi.Router) {
+				r.With(s.requireRole(model.RoleViewer)).Get("/members", s.handleListMembers)
+				r.With(s.requireRole(model.RoleOwner)).Post("/members", s.handleAddMember)
+
+				r.With(s.requireRole(model.RoleMember)).Get("/credentials", s.handleListCredentials)
+				r.With(s.requireRole(model.RoleOwner)).Post("/credentials", s.handleCreateCredential)
+				r.With(s.requireRole(model.RoleOwner)).Delete("/credentials/{cid}", s.handleRevokeCredential)
+
+				r.With(s.requireRole(model.RoleMember)).Get("/targets", s.handleListTargets)
+				r.With(s.requireRole(model.RoleOwner)).Post("/targets", s.handleCreateTarget)
+				r.With(s.requireRole(model.RoleMember)).Post("/targets/{tid}/probe", s.handleProbeTarget)
+				r.With(s.requireRole(model.RoleMember)).Get("/targets/{tid}/namespaces", s.handleTargetNamespaces)
+
+				r.With(s.requireRole(model.RoleViewer)).Get("/projects", s.handleListProjects)
+				r.With(s.requireRole(model.RoleMember)).Post("/projects", s.handleCreateProject)
+				r.With(s.requireRole(model.RoleViewer)).Get("/projects/{pid}", s.handleGetProject)
+				r.With(s.requireRole(model.RoleMember)).Post("/projects/{pid}/validate", s.handleValidateProject)
+				r.With(s.requireRole(model.RoleMember)).Get("/projects/{pid}/refs", s.handleProjectRefs)
+				r.With(s.requireRole(model.RoleMember)).Post("/projects/{pid}/builds", s.handleCreateBuild)
+				r.With(s.requireRole(model.RoleMember)).Post("/projects/{pid}/specs/generate", s.handleGenerateSpec)
+
+				r.With(s.requireRole(model.RoleOwner)).Get("/audit-events", s.handleListAuditEvents)
+			})
+
+			r.Get("/builds/{bid}", s.handleGetBuild)
+			r.Get("/builds/{bid}/logs", s.handleBuildLogs)
+			r.Post("/builds/{bid}/cancel", s.handleCancelBuild)
+
+			r.Get("/specs/{spec_id}", s.handleGetSpec)
+			r.Patch("/specs/{spec_id}", s.handlePatchSpec)
+			r.Post("/specs/{spec_id}/confirm", s.handleConfirmSpec)
+			r.Get("/plans/{plan_hash}", s.handleGetPlan)
+			r.Get("/plans/{plan_hash}/manifest", s.handlePlanManifest)
+
+			r.Post("/plans/{plan_hash}/deploy", s.handleDeployPlan)
+			r.Get("/deployments/{did}", s.handleGetDeployment)
+			r.Get("/deployments/{did}/logs", s.handleDeploymentLogs)
+			r.Get("/deployments/{did}/manifest", s.handleDeploymentManifest)
+			r.Post("/deployments/{did}/rollback", s.handleRollbackDeployment)
+			r.Get("/spaces/{sid}/projects/{pid}/deployments", s.handleListDeployments)
+		})
+	})
+
+	return r
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := s.store.Ping(ctx); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable", "reason": "database"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+}
+
+func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.build)
+}
+
+func (s *Server) handleConsoleAsset(name, contentType string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := consoleAssets.ReadFile(name)
+		if err != nil {
+			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	}
+}
+
+func (s *Server) recoverer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.log.Error("panic recovered", "request_id", middleware.GetReqID(r.Context()), "panic", rec)
+				writeError(w, r, http.StatusInternalServerError, CodeInternal, "内部错误")
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) accessLog(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		next.ServeHTTP(ww, r)
+
+		actor := ""
+		if u := userFrom(r.Context()); u != nil {
+			actor = u.ID.String()
+		}
+		s.log.Info("http request",
+			"request_id", middleware.GetReqID(r.Context()),
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", ww.Status(),
+			"bytes", ww.BytesWritten(),
+			"duration_ms", time.Since(start).Milliseconds(),
+			"actor_id", actor,
+		)
+	})
+}
+
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Security-Policy",
+			"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) requireJSON(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			ct := r.Header.Get("Content-Type")
+			if !strings.HasPrefix(strings.ToLower(ct), "application/json") {
+				writeError(w, r, http.StatusUnsupportedMediaType, CodeUnsupportedMedia,
+					"写操作必须使用 application/json")
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) requireRunner(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.RunnerToken == "" {
+			writeError(w, r, http.StatusServiceUnavailable, CodeInternal, "Runner 未配置")
+			return
+		}
+		got := r.Header.Get("X-Runner-Token")
+		if subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.RunnerToken)) != 1 {
+			writeError(w, r, http.StatusUnauthorized, CodeAuthRequired, "Runner 认证失败")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := bearerToken(r)
+		if token == "" {
+			if c, err := r.Cookie(sessionCookie); err == nil {
+				token = c.Value
+			}
+		}
+		if token == "" {
+			writeError(w, r, http.StatusUnauthorized, CodeAuthRequired, "请先登录")
+			return
+		}
+		st, err := s.sessions.Verify(token, s.now().Unix())
+		if err != nil {
+			writeError(w, r, http.StatusUnauthorized, CodeAuthRequired, "会话无效或已过期")
+			return
+		}
+		uid, err := uuid.Parse(st.UserID)
+		if err != nil {
+			writeError(w, r, http.StatusUnauthorized, CodeAuthRequired, "会话载荷非法")
+			return
+		}
+		user, err := s.store.GetUser(r.Context(), uid)
+		if err != nil {
+			s.writeStoreError(w, r, err)
+			return
+		}
+		if user.Status != "ACTIVE" {
+			writeError(w, r, http.StatusForbidden, CodeAccountDisabled, "账号已禁用")
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxUser, &user)))
+	})
+}
+
+func (s *Server) requireRole(min string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			user := userFrom(r.Context())
+			if user == nil {
+				writeError(w, r, http.StatusUnauthorized, CodeAuthRequired, "请先登录")
+				return
+			}
+			sid, err := uuid.Parse(chi.URLParam(r, "sid"))
+			if err != nil {
+				writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+				return
+			}
+			m, err := s.store.GetMembership(r.Context(), sid, user.ID)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					// 非本空间成员统一返回 404，避免泄露空间是否存在。
+					writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+					return
+				}
+				s.writeStoreError(w, r, err)
+				return
+			}
+			if roleRank(m.Role) < roleRank(min) {
+				writeError(w, r, http.StatusForbidden, CodeForbidden, "当前角色无权执行该操作")
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxMembership, &m)))
+		})
+	}
+}
+
+func userFrom(ctx context.Context) *model.User {
+	u, _ := ctx.Value(ctxUser).(*model.User)
+	return u
+}
+
+func membershipFrom(ctx context.Context) *model.Membership {
+	m, _ := ctx.Value(ctxMembership).(*model.Membership)
+	return m
+}
+
+func roleRank(role string) int {
+	switch role {
+	case model.RoleOwner:
+		return 3
+	case model.RoleMember:
+		return 2
+	case model.RoleViewer:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func bearerToken(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	if len(h) > 7 && strings.EqualFold(h[:7], "bearer ") {
+		return strings.TrimSpace(h[7:])
+	}
+	return ""
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, r, http.StatusRequestEntityTooLarge, CodeValidation, "请求体过大")
+			return false
+		}
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "请求体不是合法 JSON 或包含未知字段")
+		return false
+	}
+	return true
+}
+
+func pathUUID(w http.ResponseWriter, r *http.Request, name, notFoundMessage string) (uuid.UUID, bool) {
+	id, err := uuid.Parse(chi.URLParam(r, name))
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, CodeNotFound, notFoundMessage)
+		return uuid.Nil, false
+	}
+	return id, true
+}
+
+func (s *Server) transition(r *http.Request, spaceID uuid.UUID, resourceType string, resourceID uuid.UUID, from, to string) {
+	var actor *uuid.UUID
+	if user := userFrom(r.Context()); user != nil {
+		id := user.ID
+		actor = &id
+	}
+	err := s.store.InsertStateTransition(r.Context(), model.StateTransition{
+		SpaceID:      &spaceID,
+		ResourceType: resourceType,
+		ResourceID:   resourceID,
+		FromState:    from,
+		ToState:      to,
+		ActorID:      actor,
+	})
+	if err != nil {
+		s.log.Error("write state transition failed", "resource_type", resourceType, "resource_id", resourceID, "error", err)
+	}
+}
+
+func (s *Server) audit(r *http.Request, spaceID *uuid.UUID, action, resourceType, resourceID, result string) {
+	var actor *uuid.UUID
+	if user := userFrom(r.Context()); user != nil {
+		id := user.ID
+		actor = &id
+	}
+	s.auditAs(r, actor, spaceID, action, resourceType, resourceID, result)
+}
+
+func (s *Server) auditAs(r *http.Request, actor, spaceID *uuid.UUID, action, resourceType, resourceID, result string) {
+	event := model.AuditEvent{
+		SpaceID:      spaceID,
+		ActorID:      actor,
+		Action:       action,
+		ResourceType: resourceType,
+		ResourceID:   resourceID,
+		Result:       result,
+		RequestID:    middleware.GetReqID(r.Context()),
+	}
+	if err := s.store.InsertAuditEvent(r.Context(), event); err != nil {
+		// 审计写入失败不应改变主流程结果，但必须留下错误日志。
+		s.log.Error("write audit event failed", "action", action, "error", err)
+	}
+}

@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Package config 从环境变量加载平台运行配置。
+// 平台不依赖任何配置文件路径，所有配置均可由 Helm values 注入。
+package config
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	defaultAddr            = ":8080"
+	defaultSessionTTL      = 12 * time.Hour
+	defaultShutdownTimeout = 15 * time.Second
+	defaultBuildTimeout    = 20 * time.Minute
+	defaultSnapshotLimit   = 200 << 20
+	defaultRunnerLease     = 10 * time.Minute
+	defaultAITimeout       = 20 * time.Second
+	defaultPlanTTL         = 30 * time.Minute
+	defaultDeployTimeout   = 5 * time.Minute
+	defaultDeployPoll      = 2 * time.Second
+)
+
+// Config 是控制面进程的完整配置。
+type Config struct {
+	Addr            string
+	DatabaseURL     string
+	MasterKey       []byte
+	SessionSecret   []byte
+	CookieSecure    bool
+	SessionTTL      time.Duration
+	LogLevel        slog.Level
+	BootstrapEmail  string
+	BootstrapSecret string
+	ShutdownTimeout time.Duration
+	RunnerToken     string
+	BuildTimeout    time.Duration
+	MaxSnapshotSize int64
+	RunnerLease     time.Duration
+
+	// AI 网关：未配置 Endpoint 时使用内置规则 Provider，不会发起外网请求。
+	AIEndpoint string
+	AIModel    string
+	AIAPIKey   string
+	AITimeout  time.Duration
+	PlanTTL    time.Duration
+
+	// M3 部署执行。
+	DeployTimeout time.Duration
+	DeployPoll    time.Duration
+	DeployDryRun  bool
+}
+
+// Load 读取并校验环境变量。getenv 便于测试注入。
+func Load(getenv func(string) string) (Config, error) {
+	cfg := Config{
+		Addr:            strings.TrimSpace(getenv("FAST_CICD_ADDR")),
+		DatabaseURL:     strings.TrimSpace(getenv("FAST_CICD_DATABASE_URL")),
+		CookieSecure:    true,
+		SessionTTL:      defaultSessionTTL,
+		LogLevel:        slog.LevelInfo,
+		BootstrapEmail:  strings.ToLower(strings.TrimSpace(getenv("FAST_CICD_BOOTSTRAP_EMAIL"))),
+		BootstrapSecret: getenv("FAST_CICD_BOOTSTRAP_PASSWORD"),
+		ShutdownTimeout: defaultShutdownTimeout,
+		RunnerToken:     getenv("FAST_CICD_RUNNER_TOKEN"),
+		BuildTimeout:    defaultBuildTimeout,
+		MaxSnapshotSize: defaultSnapshotLimit,
+		RunnerLease:     defaultRunnerLease,
+		AIEndpoint:      strings.TrimSpace(getenv("FAST_CICD_AI_ENDPOINT")),
+		AIModel:         strings.TrimSpace(getenv("FAST_CICD_AI_MODEL")),
+		AIAPIKey:        strings.TrimSpace(getenv("FAST_CICD_AI_API_KEY")),
+		AITimeout:       defaultAITimeout,
+		PlanTTL:         defaultPlanTTL,
+		DeployTimeout:   defaultDeployTimeout,
+		DeployPoll:      defaultDeployPoll,
+	}
+	if cfg.Addr == "" {
+		cfg.Addr = defaultAddr
+	}
+
+	if cfg.DatabaseURL == "" {
+		return Config{}, errors.New("FAST_CICD_DATABASE_URL 未配置")
+	}
+
+	rawKey := strings.TrimSpace(getenv("FAST_CICD_MASTER_KEY"))
+	if rawKey == "" {
+		return Config{}, errors.New("FAST_CICD_MASTER_KEY 未配置：需要 base64 编码的 32 字节密钥")
+	}
+	key, err := base64.StdEncoding.DecodeString(rawKey)
+	if err != nil {
+		return Config{}, fmt.Errorf("FAST_CICD_MASTER_KEY 不是合法 base64: %w", err)
+	}
+	if len(key) != 32 {
+		return Config{}, fmt.Errorf("FAST_CICD_MASTER_KEY 长度必须为 32 字节，实际 %d", len(key))
+	}
+	cfg.MasterKey = key
+
+	secret := getenv("FAST_CICD_SESSION_SECRET")
+	if len(secret) < 32 {
+		return Config{}, errors.New("FAST_CICD_SESSION_SECRET 至少需要 32 个字符")
+	}
+	cfg.SessionSecret = []byte(secret)
+
+	if v := strings.TrimSpace(getenv("FAST_CICD_COOKIE_SECURE")); v != "" {
+		cfg.CookieSecure = v == "true" || v == "1"
+	}
+
+	if v := strings.TrimSpace(getenv("FAST_CICD_SESSION_TTL")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("FAST_CICD_SESSION_TTL 非法: %w", err)
+		}
+		if d < 5*time.Minute || d > 30*24*time.Hour {
+			return Config{}, errors.New("FAST_CICD_SESSION_TTL 必须在 5m 到 720h 之间")
+		}
+		cfg.SessionTTL = d
+	}
+
+	if v := strings.TrimSpace(getenv("FAST_CICD_LOG_LEVEL")); v != "" {
+		var lvl slog.Level
+		if err := lvl.UnmarshalText([]byte(v)); err != nil {
+			return Config{}, fmt.Errorf("FAST_CICD_LOG_LEVEL 非法: %w", err)
+		}
+		cfg.LogLevel = lvl
+	}
+
+	if (cfg.BootstrapEmail == "") != (cfg.BootstrapSecret == "") {
+		return Config{}, errors.New("FAST_CICD_BOOTSTRAP_EMAIL 与 FAST_CICD_BOOTSTRAP_PASSWORD 必须同时配置")
+	}
+	if cfg.BootstrapSecret != "" && len(cfg.BootstrapSecret) < 12 {
+		return Config{}, errors.New("FAST_CICD_BOOTSTRAP_PASSWORD 至少需要 12 个字符")
+	}
+	if cfg.BootstrapEmail != "" && !strings.Contains(cfg.BootstrapEmail, "@") {
+		return Config{}, errors.New("FAST_CICD_BOOTSTRAP_EMAIL 不是合法邮箱")
+	}
+
+	if cfg.RunnerToken != "" && len(cfg.RunnerToken) < 24 {
+		return Config{}, errors.New("FAST_CICD_RUNNER_TOKEN 至少需要 24 个字符")
+	}
+	if v := strings.TrimSpace(getenv("FAST_CICD_BUILD_TIMEOUT")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < time.Minute || d > 2*time.Hour {
+			return Config{}, errors.New("FAST_CICD_BUILD_TIMEOUT 必须在 1m 到 2h 之间")
+		}
+		cfg.BuildTimeout = d
+	}
+	if v := strings.TrimSpace(getenv("FAST_CICD_MAX_SNAPSHOT_BYTES")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 1<<20 || n > 2<<30 {
+			return Config{}, errors.New("FAST_CICD_MAX_SNAPSHOT_BYTES 必须在 1MiB 到 2GiB 之间")
+		}
+		cfg.MaxSnapshotSize = n
+	}
+	if v := strings.TrimSpace(getenv("FAST_CICD_RUNNER_LEASE")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < time.Minute || d > time.Hour {
+			return Config{}, errors.New("FAST_CICD_RUNNER_LEASE 必须在 1m 到 1h 之间")
+		}
+		cfg.RunnerLease = d
+	}
+
+	if cfg.AIEndpoint != "" {
+		if !strings.HasPrefix(cfg.AIEndpoint, "http://") && !strings.HasPrefix(cfg.AIEndpoint, "https://") {
+			return Config{}, errors.New("FAST_CICD_AI_ENDPOINT 必须是 http(s) URL")
+		}
+		if cfg.AIModel == "" {
+			return Config{}, errors.New("配置 FAST_CICD_AI_ENDPOINT 时必须同时配置 FAST_CICD_AI_MODEL")
+		}
+	}
+	if v := strings.TrimSpace(getenv("FAST_CICD_AI_TIMEOUT")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 5*time.Second || d > 2*time.Minute {
+			return Config{}, errors.New("FAST_CICD_AI_TIMEOUT 必须在 5s 到 2m 之间")
+		}
+		cfg.AITimeout = d
+	}
+	if v := strings.TrimSpace(getenv("FAST_CICD_PLAN_TTL")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 5*time.Minute || d > 24*time.Hour {
+			return Config{}, errors.New("FAST_CICD_PLAN_TTL 必须在 5m 到 24h 之间")
+		}
+		cfg.PlanTTL = d
+	}
+
+	if v := strings.TrimSpace(getenv("FAST_CICD_DEPLOY_TIMEOUT")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 30*time.Second || d > 15*time.Minute {
+			return Config{}, errors.New("FAST_CICD_DEPLOY_TIMEOUT 必须在 30s 到 15m 之间")
+		}
+		cfg.DeployTimeout = d
+	}
+	if v := strings.TrimSpace(getenv("FAST_CICD_DEPLOY_POLL")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 500*time.Millisecond || d > 30*time.Second {
+			return Config{}, errors.New("FAST_CICD_DEPLOY_POLL 必须在 500ms 到 30s 之间")
+		}
+		cfg.DeployPoll = d
+	}
+	if v := strings.TrimSpace(getenv("FAST_CICD_DEPLOY_DRY_RUN")); v != "" {
+		cfg.DeployDryRun = v == "true" || v == "1"
+	}
+
+	return cfg, nil
+}
+
+// LoadFromEnv 是 Load(os.Getenv) 的便捷封装。
+func LoadFromEnv() (Config, error) {
+	return Load(os.Getenv)
+}

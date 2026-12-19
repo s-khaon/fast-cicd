@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package appspec
+
+import (
+	"bytes"
+	"sort"
+	"strconv"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// RenderOptions 是渲染所需的固定上下文。
+type RenderOptions struct {
+	Namespace              string
+	IngressClass           string
+	SpecHash               string
+	ImagePullSecret        string
+	ProgressDeadlineSecond int
+}
+
+const managedByLabel = "fast-cicd"
+
+// Render 用固定模板渲染 Deployment / Service / Ingress。
+// 输出不包含时间戳、随机数或 map 遍历顺序，同一输入必定字节一致。
+func Render(spec AppSpec, opts RenderOptions) ([]byte, error) {
+	labels := map[string]string{
+		"app.kubernetes.io/name":       spec.App.Name,
+		"app.kubernetes.io/instance":   spec.App.Name,
+		"app.kubernetes.io/managed-by": managedByLabel,
+	}
+	annotations := map[string]string{
+		"fast-cicd.io/app-spec-hash": opts.SpecHash,
+		"fast-cicd.io/managed-by":    managedByLabel,
+	}
+	meta := k8sMetadata{
+		Name:        spec.App.Name,
+		Namespace:   opts.Namespace,
+		Labels:      labels,
+		Annotations: annotations,
+	}
+
+	var buf bytes.Buffer
+	if err := writeDoc(&buf, buildDeployment(spec, meta, labels, annotations, opts)); err != nil {
+		return nil, err
+	}
+	if err := writeDoc(&buf, buildService(spec, meta, labels)); err != nil {
+		return nil, err
+	}
+	if spec.Ingress.Enabled {
+		if err := writeDoc(&buf, buildIngress(spec, meta, labels, opts)); err != nil {
+			return nil, err
+		}
+	}
+	return buf.Bytes(), nil
+}
+
+func writeDoc(buf *bytes.Buffer, value any) error {
+	if buf.Len() > 0 {
+		buf.WriteString("---\n")
+	}
+	enc := yaml.NewEncoder(buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(value); err != nil {
+		_ = enc.Close()
+		return err
+	}
+	return enc.Close()
+}
+
+type k8sMetadata struct {
+	Name        string            `yaml:"name"`
+	Namespace   string            `yaml:"namespace,omitempty"`
+	Labels      map[string]string `yaml:"labels,omitempty"`
+	Annotations map[string]string `yaml:"annotations,omitempty"`
+}
+
+type k8sObject struct {
+	APIVersion string      `yaml:"apiVersion"`
+	Kind       string      `yaml:"kind"`
+	Metadata   k8sMetadata `yaml:"metadata"`
+	Spec       any         `yaml:"spec"`
+}
+
+type deploymentSpec struct {
+	Replicas                int            `yaml:"replicas"`
+	Selector                k8sSelector    `yaml:"selector"`
+	Strategy                k8sStrategy    `yaml:"strategy"`
+	Template                k8sPodTemplate `yaml:"template"`
+	RevisionHistoryLimit    int            `yaml:"revisionHistoryLimit,omitempty"`
+	ProgressDeadlineSeconds int            `yaml:"progressDeadlineSeconds,omitempty"`
+}
+
+type k8sSelector struct {
+	MatchLabels map[string]string `yaml:"matchLabels"`
+}
+
+type k8sStrategy struct {
+	Type          string            `yaml:"type"`
+	RollingUpdate *k8sRollingUpdate `yaml:"rollingUpdate,omitempty"`
+}
+
+type k8sRollingUpdate struct {
+	MaxSurge       string `yaml:"maxSurge,omitempty"`
+	MaxUnavailable string `yaml:"maxUnavailable,omitempty"`
+}
+
+type k8sPodTemplate struct {
+	Metadata k8sMetadata `yaml:"metadata"`
+	Spec     k8sPodSpec  `yaml:"spec"`
+}
+
+type k8sPodSpec struct {
+	Containers       []k8sContainer            `yaml:"containers"`
+	SecurityContext  k8sPodSecurity            `yaml:"securityContext"`
+	ImagePullSecrets []k8sLocalObjectReference `yaml:"imagePullSecrets,omitempty"`
+}
+
+type k8sLocalObjectReference struct {
+	Name string `yaml:"name"`
+}
+
+type k8sPodSecurity struct {
+	RunAsNonRoot   bool              `yaml:"runAsNonRoot"`
+	SeccompProfile k8sSeccompProfile `yaml:"seccompProfile"`
+}
+
+type k8sSeccompProfile struct {
+	Type string `yaml:"type"`
+}
+
+type k8sContainer struct {
+	Name            string             `yaml:"name"`
+	Image           string             `yaml:"image"`
+	ImagePullPolicy string             `yaml:"imagePullPolicy,omitempty"`
+	Ports           []k8sContainerPort `yaml:"ports,omitempty"`
+	Env             []k8sEnvVar        `yaml:"env,omitempty"`
+	Resources       k8sResources       `yaml:"resources"`
+	ReadinessProbe  *k8sHTTPProbe      `yaml:"readinessProbe,omitempty"`
+	LivenessProbe   *k8sHTTPProbe      `yaml:"livenessProbe,omitempty"`
+	SecurityContext k8sContainerSec    `yaml:"securityContext"`
+}
+
+type k8sContainerPort struct {
+	Name          string `yaml:"name"`
+	ContainerPort int    `yaml:"containerPort"`
+	Protocol      string `yaml:"protocol,omitempty"`
+}
+
+type k8sEnvVar struct {
+	Name      string        `yaml:"name"`
+	Value     string        `yaml:"value,omitempty"`
+	ValueFrom *k8sValueFrom `yaml:"valueFrom,omitempty"`
+}
+
+type k8sValueFrom struct {
+	SecretKeyRef *k8sSecretKeyRef `yaml:"secretKeyRef,omitempty"`
+}
+
+type k8sSecretKeyRef struct {
+	Name string `yaml:"name"`
+	Key  string `yaml:"key"`
+}
+
+type k8sResources struct {
+	Requests k8sResourceList `yaml:"requests"`
+	Limits   k8sResourceList `yaml:"limits"`
+}
+
+type k8sResourceList struct {
+	CPU    string `yaml:"cpu,omitempty"`
+	Memory string `yaml:"memory,omitempty"`
+}
+
+type k8sHTTPProbe struct {
+	HTTPGet             k8sHTTPGet `yaml:"httpGet"`
+	InitialDelaySeconds int        `yaml:"initialDelaySeconds,omitempty"`
+	PeriodSeconds       int        `yaml:"periodSeconds,omitempty"`
+	TimeoutSeconds      int        `yaml:"timeoutSeconds,omitempty"`
+	FailureThreshold    int        `yaml:"failureThreshold,omitempty"`
+}
+
+type k8sHTTPGet struct {
+	Path string `yaml:"path"`
+	Port int    `yaml:"port"`
+}
+
+type k8sContainerSec struct {
+	AllowPrivilegeEscalation bool `yaml:"allowPrivilegeEscalation"`
+	RunAsNonRoot             bool `yaml:"runAsNonRoot"`
+	ReadOnlyRootFilesystem   bool `yaml:"readOnlyRootFilesystem"`
+}
+
+func buildDeployment(spec AppSpec, meta k8sMetadata, labels, annotations map[string]string, opts RenderOptions) k8sObject {
+	ports := append([]Port{}, spec.Ports...)
+	sort.SliceStable(ports, func(i, j int) bool { return ports[i].ContainerPort < ports[j].ContainerPort })
+	containerPorts := make([]k8sContainerPort, 0, len(ports))
+	for _, p := range ports {
+		protocol := p.Protocol
+		if protocol == "" {
+			protocol = "TCP"
+		}
+		containerPorts = append(containerPorts, k8sContainerPort{Name: p.Name, ContainerPort: p.ContainerPort, Protocol: protocol})
+	}
+
+	env := append([]EnvVar{}, spec.Env...)
+	sort.SliceStable(env, func(i, j int) bool { return env[i].Name < env[j].Name })
+	envVars := make([]k8sEnvVar, 0, len(env))
+	for _, e := range env {
+		item := k8sEnvVar{Name: e.Name}
+		if e.SecretRef != nil {
+			item.ValueFrom = &k8sValueFrom{SecretKeyRef: &k8sSecretKeyRef{Name: e.SecretRef.Name, Key: e.SecretRef.Key}}
+		} else {
+			item.Value = e.Value
+		}
+		envVars = append(envVars, item)
+	}
+
+	strategy := k8sStrategy{Type: spec.Strategy.Type}
+	if strategy.Type == "" {
+		strategy.Type = "RollingUpdate"
+	}
+	if strategy.Type == "RollingUpdate" {
+		strategy.RollingUpdate = &k8sRollingUpdate{MaxSurge: spec.Strategy.MaxSurge, MaxUnavailable: spec.Strategy.MaxUnavailable}
+	}
+
+	container := k8sContainer{
+		Name:            spec.App.Name,
+		Image:           spec.Image.Repository + "@" + spec.Image.Digest,
+		ImagePullPolicy: spec.Image.ImagePullPolicy,
+		Ports:           containerPorts,
+		Env:             envVars,
+		Resources: k8sResources{
+			Requests: k8sResourceList{CPU: spec.Resources.Requests.CPU, Memory: spec.Resources.Requests.Memory},
+			Limits:   k8sResourceList{CPU: spec.Resources.Limits.CPU, Memory: spec.Resources.Limits.Memory},
+		},
+		ReadinessProbe: toK8sProbe(spec.Probes.Readiness),
+		LivenessProbe:  toK8sProbe(spec.Probes.Liveness),
+		SecurityContext: k8sContainerSec{
+			AllowPrivilegeEscalation: false,
+			RunAsNonRoot:             true,
+			ReadOnlyRootFilesystem:   false,
+		},
+	}
+
+	progressDeadline := opts.ProgressDeadlineSecond
+	if progressDeadline <= 0 {
+		progressDeadline = 300
+	}
+	podSpec := k8sPodSpec{
+		Containers:      []k8sContainer{container},
+		SecurityContext: k8sPodSecurity{RunAsNonRoot: true, SeccompProfile: k8sSeccompProfile{Type: "RuntimeDefault"}},
+	}
+	if strings.TrimSpace(opts.ImagePullSecret) != "" {
+		podSpec.ImagePullSecrets = []k8sLocalObjectReference{{Name: opts.ImagePullSecret}}
+	}
+
+	return k8sObject{
+		APIVersion: "apps/v1",
+		Kind:       "Deployment",
+		Metadata:   meta,
+		Spec: deploymentSpec{
+			Replicas: spec.Replicas,
+			Selector: k8sSelector{MatchLabels: map[string]string{
+				"app.kubernetes.io/name":     spec.App.Name,
+				"app.kubernetes.io/instance": spec.App.Name,
+			}},
+			Strategy:                strategy,
+			ProgressDeadlineSeconds: progressDeadline,
+			Template: k8sPodTemplate{
+				Metadata: k8sMetadata{Labels: labels, Annotations: annotations},
+				Spec:     podSpec,
+			},
+		},
+	}
+}
+
+func toK8sProbe(probe *Probe) *k8sHTTPProbe {
+	if probe == nil {
+		return nil
+	}
+	return &k8sHTTPProbe{
+		HTTPGet:             k8sHTTPGet{Path: probe.Path, Port: probe.Port},
+		InitialDelaySeconds: probe.InitialDelaySeconds,
+		PeriodSeconds:       probe.PeriodSeconds,
+		TimeoutSeconds:      probe.TimeoutSeconds,
+		FailureThreshold:    probe.FailureThreshold,
+	}
+}
+
+type serviceSpec struct {
+	Type     string            `yaml:"type"`
+	Selector map[string]string `yaml:"selector"`
+	Ports    []k8sServicePort  `yaml:"ports"`
+}
+
+type k8sServicePort struct {
+	Name       string `yaml:"name"`
+	Port       int    `yaml:"port"`
+	TargetPort int    `yaml:"targetPort"`
+	Protocol   string `yaml:"protocol,omitempty"`
+}
+
+func buildService(spec AppSpec, meta k8sMetadata, labels map[string]string) k8sObject {
+	ports := append([]Port{}, spec.Ports...)
+	sort.SliceStable(ports, func(i, j int) bool { return ports[i].ServicePort < ports[j].ServicePort })
+	svcPorts := make([]k8sServicePort, 0, len(ports))
+	for _, p := range ports {
+		protocol := p.Protocol
+		if protocol == "" {
+			protocol = "TCP"
+		}
+		svcPorts = append(svcPorts, k8sServicePort{Name: p.Name, Port: p.ServicePort, TargetPort: p.ContainerPort, Protocol: protocol})
+	}
+	return k8sObject{
+		APIVersion: "v1",
+		Kind:       "Service",
+		Metadata:   meta,
+		Spec: serviceSpec{
+			Type: "ClusterIP",
+			Selector: map[string]string{
+				"app.kubernetes.io/name":     spec.App.Name,
+				"app.kubernetes.io/instance": spec.App.Name,
+			},
+			Ports: svcPorts,
+		},
+	}
+}
+
+type ingressSpec struct {
+	IngressClassName string        `yaml:"ingressClassName,omitempty"`
+	Rules            []ingressRule `yaml:"rules"`
+	TLS              []ingressTLS  `yaml:"tls,omitempty"`
+}
+
+type ingressRule struct {
+	Host string          `yaml:"host"`
+	HTTP ingressRuleHTTP `yaml:"http"`
+}
+
+type ingressRuleHTTP struct {
+	Paths []ingressPath `yaml:"paths"`
+}
+
+type ingressPath struct {
+	Path     string         `yaml:"path"`
+	PathType string         `yaml:"pathType"`
+	Backend  ingressBackend `yaml:"backend"`
+}
+
+type ingressBackend struct {
+	Service ingressBackendService `yaml:"service"`
+}
+
+type ingressBackendService struct {
+	Name string             `yaml:"name"`
+	Port ingressBackendPort `yaml:"port"`
+}
+
+type ingressBackendPort struct {
+	Number int `yaml:"number"`
+}
+
+type ingressTLS struct {
+	Hosts      []string `yaml:"hosts"`
+	SecretName string   `yaml:"secretName,omitempty"`
+}
+
+func buildIngress(spec AppSpec, meta k8sMetadata, labels map[string]string, opts RenderOptions) k8sObject {
+	pathType := spec.Ingress.PathType
+	if pathType == "" {
+		pathType = "Prefix"
+	}
+	servicePort := 80
+	if len(spec.Ports) > 0 {
+		servicePort = spec.Ports[0].ServicePort
+	}
+	ing := ingressSpec{
+		IngressClassName: strings.TrimSpace(opts.IngressClass),
+		Rules: []ingressRule{{
+			Host: spec.Ingress.Host,
+			HTTP: ingressRuleHTTP{Paths: []ingressPath{{
+				Path:     firstNonEmpty(spec.Ingress.Path, "/"),
+				PathType: pathType,
+				Backend: ingressBackend{Service: ingressBackendService{
+					Name: spec.App.Name,
+					Port: ingressBackendPort{Number: servicePort},
+				}},
+			}}},
+		}},
+	}
+	if spec.Ingress.TLS && spec.Ingress.Host != "" {
+		secret := spec.Ingress.TLSSecret
+		if secret == "" {
+			secret = spec.App.Name + "-tls"
+		}
+		ing.TLS = []ingressTLS{{Hosts: []string{spec.Ingress.Host}, SecretName: secret}}
+	}
+	return k8sObject{APIVersion: "networking.k8s.io/v1", Kind: "Ingress", Metadata: meta, Spec: ing}
+}
+
+// ManifestHash 返回渲染结果的 sha256，用于审计与 diff 判断。
+func ManifestHash(manifest []byte) string {
+	return HashBytes(manifest)
+}
+
+// portKey 供测试与调试使用。
+func portKey(port int) string { return strconv.Itoa(port) }

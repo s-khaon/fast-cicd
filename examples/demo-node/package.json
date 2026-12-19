@@ -1,0 +1,10 @@
+{
+  "name": "fast-cicd-demo-node",
+  "version": "0.1.0",
+  "private": true,
+  "description": "fast-cicd 演示项目（Node，无第三方依赖）",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "license": "Apache-2.0"
+}

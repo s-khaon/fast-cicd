@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package appspec
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+// SchemaProblem 是结构校验问题。
+type SchemaProblem struct {
+	Field   string
+	Code    string
+	Message string
+}
+
+// SchemaJSON 是随平台发布的 AppSpec JSON Schema（draft-07），
+// 前端与外部集成方可用它做同构校验。任何时刻都必须与 AppSpec 结构一致。
+const SchemaJSON = `{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://fast-cicd.dev/schema/appspec-v1.json",
+  "title": "fast-cicd AppSpec",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "app", "image", "replicas", "ports", "resources", "probes", "ingress", "strategy"],
+  "properties": {
+    "schema_version": {"type": "string", "enum": ["v1"]},
+    "app": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {"name": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"}}
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "digest"],
+      "properties": {
+        "repository": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._/-]{1,180}$"},
+        "digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+        "image_pull_policy": {"type": "string", "enum": ["IfNotPresent", "Always", "Never"]}
+      }
+    },
+    "replicas": {"type": "integer", "minimum": 1, "maximum": 50},
+    "ports": {
+      "type": "array", "minItems": 1, "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "container_port", "service_port"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"},
+          "container_port": {"type": "integer", "minimum": 1, "maximum": 65535},
+          "service_port": {"type": "integer", "minimum": 1, "maximum": 65535},
+          "protocol": {"type": "string", "enum": ["TCP", "UDP"]}
+        }
+      }
+    },
+    "env": {
+      "type": "array", "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$"},
+          "value": {"type": "string"},
+          "secret_ref": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "key"],
+            "properties": {
+              "name": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"},
+              "key": {"type": "string", "minLength": 1, "maxLength": 253}
+            }
+          }
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requests", "limits"],
+      "properties": {
+        "requests": {"$ref": "#/definitions/resourceList"},
+        "limits": {"$ref": "#/definitions/resourceList"}
+      }
+    },
+    "probes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "readiness": {"$ref": "#/definitions/probe"},
+        "liveness": {"$ref": "#/definitions/probe"}
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "tls"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "host": {"type": "string", "maxLength": 253},
+        "path": {"type": "string", "pattern": "^/"},
+        "path_type": {"type": "string", "enum": ["Prefix", "Exact", "ImplementationSpecific"]},
+        "tls": {"type": "boolean"},
+        "tls_secret": {"type": "string"}
+      }
+    },
+    "strategy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {"type": "string", "enum": ["RollingUpdate", "Recreate"]},
+        "max_surge": {"type": "string"},
+        "max_unavailable": {"type": "string"}
+      }
+    }
+  },
+  "definitions": {
+    "resourceList": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?(m)?$"},
+        "memory": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?$"}
+      }
+    },
+    "probe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "port"],
+      "properties": {
+        "path": {"type": "string", "pattern": "^/"},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "initial_delay_seconds": {"type": "integer", "minimum": 0, "maximum": 600},
+        "period_seconds": {"type": "integer", "minimum": 1, "maximum": 300},
+        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 60},
+        "failure_threshold": {"type": "integer", "minimum": 1, "maximum": 20}
+      }
+    }
+  }
+}`
+
+var (
+	repoPattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]{1,180}$`)
+	labelPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	cpuPattern   = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?(m)?$`)
+	memPattern   = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?$`)
+)
+
+// SchemaIssues 做与 SchemaJSON 等价的结构校验（手写实现，避免额外依赖）。
+func SchemaIssues(spec AppSpec) []SchemaProblem {
+	problems := []SchemaProblem{}
+	add := func(field, code, message string) {
+		problems = append(problems, SchemaProblem{Field: field, Code: code, Message: message})
+	}
+	if spec.SchemaVersion != SchemaVersion {
+		add("schema_version", "SCHEMA_VERSION", "schema_version 必须为 v1")
+	}
+	if !labelPattern.MatchString(spec.App.Name) {
+		add("app.name", "APP_NAME_INVALID", "应用名必须是合法 DNS label")
+	}
+	if !repoPattern.MatchString(spec.Image.Repository) || strings.Contains(spec.Image.Repository, "..") {
+		add("image.repository", "IMAGE_REPOSITORY_INVALID", "镜像仓库地址非法")
+	}
+	switch spec.Image.ImagePullPolicy {
+	case "", "IfNotPresent", "Always", "Never":
+	default:
+		add("image.image_pull_policy", "IMAGE_PULL_POLICY_INVALID", "image_pull_policy 取值非法")
+	}
+	if spec.Replicas < 1 || spec.Replicas > 50 {
+		add("replicas", "REPLICAS_RANGE", "replicas 必须在 1 到 50 之间")
+	}
+	if len(spec.Ports) == 0 {
+		add("ports", "PORTS_REQUIRED", "至少需要一个容器端口")
+	}
+	if len(spec.Ports) > 10 {
+		add("ports", "PORTS_LIMIT", "端口数量不能超过 10")
+	}
+	seenPortName := map[string]bool{}
+	for i, p := range spec.Ports {
+		field := fmt.Sprintf("ports[%d]", i)
+		if !labelPattern.MatchString(p.Name) {
+			add(field+".name", "PORT_NAME_INVALID", "端口名必须是合法 DNS label")
+		}
+		if seenPortName[p.Name] {
+			add(field+".name", "PORT_NAME_DUPLICATE", "端口名重复")
+		}
+		seenPortName[p.Name] = true
+		if p.ContainerPort < 1 || p.ContainerPort > 65535 {
+			add(field+".container_port", "CONTAINER_PORT_RANGE", "container_port 必须在 1 到 65535 之间")
+		}
+		if p.ServicePort < 1 || p.ServicePort > 65535 {
+			add(field+".service_port", "SERVICE_PORT_RANGE", "service_port 必须在 1 到 65535 之间")
+		}
+		switch p.Protocol {
+		case "", "TCP", "UDP":
+		default:
+			add(field+".protocol", "PROTOCOL_INVALID", "protocol 只能是 TCP 或 UDP")
+		}
+	}
+	if len(spec.Env) > 100 {
+		add("env", "ENV_LIMIT", "环境变量数量不能超过 100")
+	}
+	for i, env := range spec.Env {
+		if !envNamePattern.MatchString(env.Name) {
+			add(fmt.Sprintf("env[%d].name", i), "ENV_NAME_INVALID", "环境变量名非法")
+		}
+	}
+	if spec.Resources.Requests.CPU != "" && !cpuPattern.MatchString(spec.Resources.Requests.CPU) {
+		add("resources.requests.cpu", "QUANTITY_INVALID", "CPU 请求格式非法")
+	}
+	if spec.Resources.Requests.Memory != "" && !memPattern.MatchString(spec.Resources.Requests.Memory) {
+		add("resources.requests.memory", "QUANTITY_INVALID", "内存请求格式非法")
+	}
+	if spec.Resources.Limits.CPU != "" && !cpuPattern.MatchString(spec.Resources.Limits.CPU) {
+		add("resources.limits.cpu", "QUANTITY_INVALID", "CPU 上限格式非法")
+	}
+	if spec.Resources.Limits.Memory != "" && !memPattern.MatchString(spec.Resources.Limits.Memory) {
+		add("resources.limits.memory", "QUANTITY_INVALID", "内存上限格式非法")
+	}
+	checkProbe := func(field string, probe *Probe) {
+		if probe == nil {
+			return
+		}
+		if !strings.HasPrefix(probe.Path, "/") {
+			add(field+".path", "PROBE_PATH_INVALID", "探针路径必须以 / 开头")
+		}
+		if probe.Port < 1 || probe.Port > 65535 {
+			add(field+".port", "PROBE_PORT_RANGE", "探针端口必须在 1 到 65535 之间")
+		}
+	}
+	checkProbe("probes.readiness", spec.Probes.Readiness)
+	checkProbe("probes.liveness", spec.Probes.Liveness)
+	if spec.Ingress.Enabled {
+		if strings.TrimSpace(spec.Ingress.Path) == "" {
+			add("ingress.path", "INGRESS_PATH_REQUIRED", "启用 Ingress 时 path 不能为空")
+		}
+		switch spec.Ingress.PathType {
+		case "", "Prefix", "Exact", "ImplementationSpecific":
+		default:
+			add("ingress.path_type", "INGRESS_PATH_TYPE_INVALID", "path_type 取值非法")
+		}
+	}
+	switch spec.Strategy.Type {
+	case "", "RollingUpdate", "Recreate":
+	default:
+		add("strategy.type", "STRATEGY_INVALID", "strategy.type 只能是 RollingUpdate 或 Recreate")
+	}
+	return problems
+}

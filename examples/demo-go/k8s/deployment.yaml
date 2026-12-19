@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+# 演示用「残缺」清单：image 只有 tag、没有 digest，缺少 requests/limits、探针与部分环境变量值。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-go
+  labels:
+    app: demo-go
+spec:
+  selector:
+    matchLabels:
+      app: demo-go
+  template:
+    metadata:
+      labels:
+        app: demo-go
+    spec:
+      containers:
+        - name: app
+          image: demo-go:latest
+          ports:
+            - containerPort: 8080
+          env:
+            - name: APP_VERSION
+              value: ""

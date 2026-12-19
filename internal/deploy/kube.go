@@ -1,0 +1,526 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package deploy
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
+
+	"github.com/fast-cicd/fast-cicd/internal/appspec"
+	"github.com/fast-cicd/fast-cicd/internal/kube"
+)
+
+// KubeCluster 是基于用户 target 凭证的真实集群实现。
+type KubeCluster struct {
+	payload kube.AuthPayload
+	cs      kubernetes.Interface
+	dyn     dynamic.Interface
+}
+
+// NewKubeCluster 使用 target 凭证构造集群客户端。
+func NewKubeCluster(p kube.AuthPayload) (*KubeCluster, error) {
+	cs, err := p.NewClientset()
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := p.RestConfig()
+	if err != nil {
+		return nil, err
+	}
+	dyn, err := dynamic.NewForConfig(cfg)
+	if err != nil {
+		return nil, kube.NewError("API_UNREACHABLE", "无法初始化 Kubernetes 动态客户端")
+	}
+	return &KubeCluster{payload: p, cs: cs, dyn: dyn}, nil
+}
+
+// NewKubeClusterWithClients 用于测试注入 fake clients。
+func NewKubeClusterWithClients(p kube.AuthPayload, cs kubernetes.Interface, dyn dynamic.Interface) *KubeCluster {
+	return &KubeCluster{payload: p, cs: cs, dyn: dyn}
+}
+
+// Preflight 执行 namespace/RBAC、ResourceQuota、Ingress host 与仓库可达性检查。
+func (c *KubeCluster) Preflight(ctx context.Context, in PreflightInput) (PreflightResult, error) {
+	if _, err := kube.Probe(ctx, c.payload, in.Namespace); err != nil {
+		if e := kube.AsError(err); e != nil {
+			return PreflightResult{}, NewError(e.Code, e.Message, e.Details...)
+		}
+		return PreflightResult{}, NewError(ErrPreflight, "namespace 权限预检失败")
+	}
+	result := PreflightResult{NamespaceExists: true}
+	if _, err := c.cs.AppsV1().Deployments(in.Namespace).List(ctx, metav1.ListOptions{Limit: 1}); err != nil {
+		if apierrors.IsNotFound(err) {
+			return result, NewError(ErrNamespaceNotFound, "namespace "+in.Namespace+" 不存在")
+		}
+		if apierrors.IsForbidden(err) {
+			return result, NewError(ErrRBACDenied, "凭证无权访问 namespace "+in.Namespace)
+		}
+		return result, NewError(ErrPreflight, "访问 Kubernetes API 失败")
+	}
+	quota, err := c.checkQuota(ctx, in)
+	if err != nil {
+		return result, err
+	}
+	result.Quota = quota
+	if err := c.checkHostConflict(ctx, in); err != nil {
+		return result, err
+	}
+	if in.Registry != nil && in.Registry.Registry != "" {
+		if err := checkRegistryReachable(ctx, *in.Registry); err != nil {
+			return result, err
+		}
+	}
+	return result, nil
+}
+
+// EnsureImagePullSecret 在目标 namespace 创建/更新 Harbor robot 账号的拉取密钥。
+func (c *KubeCluster) EnsureImagePullSecret(ctx context.Context, namespace, name string, auth RegistryAuth) error {
+	if auth.Registry == "" || auth.Username == "" || auth.Password == "" {
+		return NewError(ErrImagePullSecret, "缺少可用的镜像仓库凭证")
+	}
+	if err := kube.EnsureImagePullSecret(ctx, c.payload, namespace, name, auth.Registry, auth.Username, auth.Password); err != nil {
+		if e := kube.AsError(err); e != nil {
+			return NewError(ErrImagePullSecret, "写入 imagePullSecret 失败: "+e.Message, e.Details...)
+		}
+		return NewError(ErrImagePullSecret, "写入 imagePullSecret 失败")
+	}
+	return nil
+}
+
+var manifestGVR = map[string]schema.GroupVersionResource{
+	"Deployment": {Group: "apps", Version: "v1", Resource: "deployments"},
+	"Service":    {Group: "", Version: "v1", Resource: "services"},
+	"Ingress":    {Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"},
+}
+
+// Apply 使用 server-side apply 应用多文档清单。
+func (c *KubeCluster) Apply(ctx context.Context, namespace string, manifest []byte) error {
+	dec := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(manifest), 4096)
+	applied := 0
+	for {
+		obj := &unstructured.Unstructured{}
+		if err := dec.Decode(obj); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return NewError(ErrApplyFailed, "解析渲染清单失败: "+err.Error())
+		}
+		if len(obj.Object) == 0 {
+			continue
+		}
+		kind := obj.GetKind()
+		gvr, ok := manifestGVR[kind]
+		if !ok {
+			return NewError(ErrApplyFailed, "清单包含不支持的资源类型 "+kind)
+		}
+		name := obj.GetName()
+		if name == "" {
+			return NewError(ErrApplyFailed, "清单缺少 metadata.name")
+		}
+		if obj.GetNamespace() == "" {
+			obj.SetNamespace(namespace)
+		}
+		body, err := json.Marshal(obj.Object)
+		if err != nil {
+			return NewError(ErrApplyFailed, "序列化清单失败")
+		}
+		force := true
+		_, err = c.dyn.Resource(gvr).Namespace(obj.GetNamespace()).Patch(ctx, name, types.ApplyPatchType, body,
+			metav1.PatchOptions{FieldManager: "fast-cicd", Force: &force})
+		if err != nil {
+			if apierrors.IsForbidden(err) {
+				return NewError(ErrRBACDenied, "无权 apply "+kind+" "+name)
+			}
+			return NewError(ErrApplyFailed, fmt.Sprintf("server-side apply %s/%s 失败", kind, name))
+		}
+		applied++
+	}
+	if applied == 0 {
+		return NewError(ErrApplyFailed, "渲染清单为空")
+	}
+	return nil
+}
+
+// WaitRollout 等待 Deployment 可用，并提前识别镜像拉取/启动失败。
+func (c *KubeCluster) WaitRollout(ctx context.Context, namespace, appName string, timeout, poll time.Duration) (RolloutResult, error) {
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	if poll <= 0 {
+		poll = 2 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+
+	for {
+		dep, err := c.cs.AppsV1().Deployments(namespace).Get(ctx, appName, metav1.GetOptions{})
+		if err == nil {
+			result, fatal := inspectDeployment(dep)
+			pods, podErr := c.Pods(ctx, namespace, appName)
+			result.Pods = pods
+			if podErr != nil {
+				return result, podErr
+			}
+			if fatal != nil {
+				return result, fatal
+			}
+			if result.Ready {
+				return result, nil
+			}
+		} else if !apierrors.IsNotFound(err) {
+			return RolloutResult{}, NewError(ErrApplyFailed, "读取 Deployment 状态失败")
+		}
+		if time.Now().After(deadline) {
+			return RolloutResult{Message: "rollout 超时"}, NewError(ErrReadinessTimeout, "等待 readiness 超时，已超过部署时限")
+		}
+		select {
+		case <-ctx.Done():
+			return RolloutResult{Message: "rollout 取消"}, NewError(ErrReadinessTimeout, "部署被取消或超时")
+		case <-ticker.C:
+		}
+	}
+}
+
+func inspectDeployment(dep *appsv1.Deployment) (RolloutResult, *Error) {
+	desired := int32(1)
+	if dep.Spec.Replicas != nil && *dep.Spec.Replicas > 0 {
+		desired = *dep.Spec.Replicas
+	}
+	result := RolloutResult{
+		Message:    fmt.Sprintf("updated=%d available=%d desired=%d", dep.Status.UpdatedReplicas, dep.Status.AvailableReplicas, desired),
+		Conditions: []string{},
+	}
+	for _, cond := range dep.Status.Conditions {
+		result.Conditions = append(result.Conditions, fmt.Sprintf("%s=%s(%s)", cond.Type, cond.Status, cond.Reason))
+		if cond.Type == appsv1.DeploymentProgressing && cond.Status == corev1.ConditionFalse && cond.Reason == "ProgressDeadlineExceeded" {
+			return result, NewError(ErrRolloutTimeout, "Deployment 超过 progressDeadlineSeconds 仍未完成")
+		}
+	}
+	if dep.Status.ObservedGeneration >= dep.Generation && dep.Status.UpdatedReplicas >= desired && dep.Status.AvailableReplicas >= desired {
+		result.Ready = true
+		result.Message = "deployment available"
+	}
+	return result, nil
+}
+
+// Pods 列出应用 Pod 的状态。
+func (c *KubeCluster) Pods(ctx context.Context, namespace, appName string) ([]PodStatus, error) {
+	list, err := c.cs.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: "app.kubernetes.io/instance=" + appName,
+	})
+	if err != nil {
+		return nil, NewError(ErrPreflight, "读取 Pod 状态失败")
+	}
+	out := make([]PodStatus, 0, len(list.Items))
+	for _, pod := range list.Items {
+		out = append(out, podStatus(pod))
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	if err := podFatalError(out); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+func podStatus(pod corev1.Pod) PodStatus {
+	status := PodStatus{
+		Name:     pod.Name,
+		Phase:    string(pod.Status.Phase),
+		PodIP:    pod.Status.PodIP,
+		Node:     pod.Spec.NodeName,
+		Ready:    true,
+		Restarts: 0,
+	}
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodReady {
+			status.Ready = cond.Status == corev1.ConditionTrue
+		}
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		item := ContainerStatus{
+			Name:         cs.Name,
+			Ready:        cs.Ready,
+			RestartCount: cs.RestartCount,
+			Image:        cs.Image,
+		}
+		status.Restarts += cs.RestartCount
+		if cs.State.Waiting != nil {
+			item.Reason = cs.State.Waiting.Reason
+			item.Message = cs.State.Waiting.Message
+		}
+		if cs.State.Terminated != nil {
+			item.Reason = cs.State.Terminated.Reason
+			item.Message = cs.State.Terminated.Message
+		}
+		status.Containers = append(status.Containers, item)
+	}
+	return status
+}
+
+func podFatalError(pods []PodStatus) *Error {
+	for _, pod := range pods {
+		for _, c := range pod.Containers {
+			switch c.Reason {
+			case "ImagePullBackOff", "ErrImagePull", "InvalidImageName":
+				return NewError(ErrImagePullBackOff, "镜像拉取失败，请检查 imagePullSecret 与镜像地址", c.Message)
+			case "CrashLoopBackOff":
+				return NewError(ErrCrashLoopBackOff, "容器反复崩溃（CrashLoopBackOff）", c.Message)
+			case "CreateContainerConfigError", "CreateContainerError":
+				return NewError(ErrCreateContainer, "容器配置错误，无法创建容器", c.Message)
+			}
+		}
+	}
+	return nil
+}
+
+// Logs 汇总应用 Pod 当前与上一次崩溃的日志，限制 total 字节数。
+func (c *KubeCluster) Logs(ctx context.Context, namespace, appName string, maxBytes int64) (string, error) {
+	if maxBytes <= 0 {
+		maxBytes = 128 << 10
+	}
+	pods, err := c.Pods(ctx, namespace, appName)
+	if err != nil && len(pods) == 0 {
+		return "", err
+	}
+	var buf strings.Builder
+	tail := int64(200)
+	for _, pod := range pods {
+		for _, container := range pod.Containers {
+			if buf.Len() >= int(maxBytes) {
+				return buf.String(), nil
+			}
+			if text := c.podLog(ctx, namespace, pod.Name, container.Name, false, tail); text != "" {
+				buf.WriteString("# " + pod.Name + "/" + container.Name + "\n")
+				buf.WriteString(text)
+				if !strings.HasSuffix(text, "\n") {
+					buf.WriteString("\n")
+				}
+			}
+			if container.RestartCount > 0 {
+				if text := c.podLog(ctx, namespace, pod.Name, container.Name, true, tail); text != "" {
+					buf.WriteString("# " + pod.Name + "/" + container.Name + " (previous)\n")
+					buf.WriteString(text)
+					if !strings.HasSuffix(text, "\n") {
+						buf.WriteString("\n")
+					}
+				}
+			}
+		}
+	}
+	return buf.String(), nil
+}
+
+func (c *KubeCluster) podLog(ctx context.Context, namespace, pod, container string, previous bool, tail int64) string {
+	req := c.cs.CoreV1().Pods(namespace).GetLogs(pod, &corev1.PodLogOptions{
+		Container: container,
+		Previous:  previous,
+		TailLines: &tail,
+	})
+	stream, err := req.Stream(ctx)
+	if err != nil {
+		return ""
+	}
+	defer stream.Close()
+	body, err := io.ReadAll(io.LimitReader(stream, 64<<10))
+	if err != nil {
+		return ""
+	}
+	return string(body)
+}
+
+func (c *KubeCluster) checkQuota(ctx context.Context, in PreflightInput) (map[string]string, error) {
+	quotas, err := c.cs.CoreV1().ResourceQuotas(in.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		if apierrors.IsForbidden(err) {
+			return nil, nil
+		}
+		return nil, NewError(ErrPreflight, "读取 ResourceQuota 失败")
+	}
+	if len(quotas.Items) == 0 {
+		return nil, nil
+	}
+	existing := existingUsage(ctx, c.cs, in.Namespace, in.AppName)
+	newUsage := aggregateUsage(in)
+	snapshot := map[string]string{}
+	for _, quota := range quotas.Items {
+		for key, hard := range quota.Status.Hard {
+			name := string(key)
+			snapshot[name] = hard.String()
+			required, ok := newUsage[name]
+			if !ok {
+				continue
+			}
+			cpu := strings.HasSuffix(name, "cpu")
+			hardValue, ok := parseQuantity(hard.String(), cpu)
+			if !ok {
+				continue
+			}
+			used := quota.Status.Used[key]
+			usedValue, _ := parseQuantity(used.String(), cpu)
+			available := hardValue - usedValue
+			if old, ok := existing[name]; ok {
+				available += old.Value
+			}
+			if required.Value > available {
+				return snapshot, NewError(ErrQuotaExceeded,
+					fmt.Sprintf("namespace 配额不足：%s 需要 %s，可用 %s", name, formatQuantity(required.Value, cpu), formatQuantity(available, cpu)))
+			}
+		}
+	}
+	return snapshot, nil
+}
+
+func (c *KubeCluster) checkHostConflict(ctx context.Context, in PreflightInput) error {
+	if len(in.Hosts) == 0 {
+		return nil
+	}
+	ingresses, err := c.cs.NetworkingV1().Ingresses(in.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		if apierrors.IsForbidden(err) {
+			return NewError(ErrRBACDenied, "无权读取 Ingress，无法检查 host 冲突")
+		}
+		return NewError(ErrPreflight, "读取 Ingress 失败")
+	}
+	owners := map[string]string{}
+	for _, ing := range ingresses.Items {
+		for _, rule := range ing.Spec.Rules {
+			if rule.Host != "" {
+				owners[strings.ToLower(rule.Host)] = ing.Name
+			}
+		}
+	}
+	for _, host := range in.Hosts {
+		if owner, ok := owners[strings.ToLower(host)]; ok && owner != in.AppName {
+			return NewError(ErrHostConflict, "Ingress host "+host+" 已被 "+owner+" 占用")
+		}
+	}
+	return nil
+}
+
+func aggregateUsage(in PreflightInput) map[string]resourceQuantity {
+	replicas := in.Replicas
+	if replicas <= 0 {
+		replicas = 1
+	}
+	out := map[string]resourceQuantity{}
+	add := func(key, value string, cpu bool) {
+		if value == "" {
+			return
+		}
+		qty, ok := parseQuantity(value, cpu)
+		if !ok {
+			return
+		}
+		out[key] = resourceQuantity{Value: qty * float64(replicas), Raw: value}
+	}
+	add("requests.cpu", in.Requests.CPU, true)
+	add("requests.memory", in.Requests.Memory, false)
+	add("limits.cpu", in.Limits.CPU, true)
+	add("limits.memory", in.Limits.Memory, false)
+	out["pods"] = resourceQuantity{Value: float64(replicas), Raw: fmt.Sprintf("%d", replicas)}
+	return out
+}
+
+// existingUsage 返回当前同名 Deployment 已占用的配额，更新时先抵扣，避免重复计算。
+func existingUsage(ctx context.Context, cs kubernetes.Interface, namespace, appName string) map[string]resourceQuantity {
+	out := map[string]resourceQuantity{}
+	dep, err := cs.AppsV1().Deployments(namespace).Get(ctx, appName, metav1.GetOptions{})
+	if err != nil {
+		return out
+	}
+	replicas := 1
+	if dep.Spec.Replicas != nil && *dep.Spec.Replicas > 1 {
+		replicas = int(*dep.Spec.Replicas)
+	}
+	for _, container := range dep.Spec.Template.Spec.Containers {
+		sum := func(key, value string, cpu bool) {
+			qty, ok := parseQuantity(value, cpu)
+			if !ok {
+				return
+			}
+			item := out[key]
+			item.Value += qty * float64(replicas)
+			out[key] = item
+		}
+		sum("requests.cpu", container.Resources.Requests.Cpu().String(), true)
+		sum("requests.memory", container.Resources.Requests.Memory().String(), false)
+		sum("limits.cpu", container.Resources.Limits.Cpu().String(), true)
+		sum("limits.memory", container.Resources.Limits.Memory().String(), false)
+	}
+	out["pods"] = resourceQuantity{Value: float64(replicas)}
+	return out
+}
+
+// resourceQuantity 是 avoid 依赖 apimachinery Quantity 的轻量比较值。
+type resourceQuantity struct {
+	Value float64
+	Raw   string
+}
+
+func parseQuantity(value string, cpu bool) (float64, bool) {
+	return appspec.ParseQuantity(value, cpu)
+}
+
+func formatQuantity(value float64, cpu bool) string {
+	if cpu {
+		return fmt.Sprintf("%.3f", value)
+	}
+	return fmt.Sprintf("%.0f", value)
+}
+
+func checkRegistryReachable(ctx context.Context, auth RegistryAuth) error {
+	registry := strings.TrimSpace(auth.Registry)
+	for _, prefix := range []string{"https://", "http://"} {
+		registry = strings.TrimPrefix(registry, prefix)
+	}
+	if registry == "" {
+		return nil
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://"+registry+"/v2/", nil)
+	if err != nil {
+		return NewError(ErrRegistryUnreachable, "镜像仓库地址非法")
+	}
+	if auth.Username != "" {
+		req.SetBasicAuth(auth.Username, auth.Password)
+	}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}}
+	resp, err := client.Do(req)
+	if err != nil {
+		return NewError(ErrRegistryUnreachable, "无法连接镜像仓库 "+registry+"，请检查网络与 registry 配置")
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return nil
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return NewError(ErrRegistryAuth, "镜像仓库认证失败，请检查 registry 凭证")
+	default:
+		if resp.StatusCode >= 500 {
+			return NewError(ErrRegistryUnreachable, fmt.Sprintf("镜像仓库返回 HTTP %d", resp.StatusCode))
+		}
+		return nil
+	}
+}

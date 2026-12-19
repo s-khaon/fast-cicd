@@ -1,0 +1,541 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package api
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+
+	"github.com/fast-cicd/fast-cicd/internal/kube"
+	"github.com/fast-cicd/fast-cicd/internal/model"
+	"github.com/fast-cicd/fast-cicd/internal/source"
+	"github.com/fast-cicd/fast-cicd/internal/store"
+)
+
+const imagePullSecretName = "fast-cicd-registry"
+
+var digestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+
+type registryCredential struct {
+	Registry string `json:"registry"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+func parseRegistryCredential(raw []byte) (registryCredential, error) {
+	var p registryCredential
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return p, errors.New("registry 凭证不是合法 JSON")
+	}
+	p.Registry = strings.TrimSpace(p.Registry)
+	p.Registry = strings.TrimPrefix(p.Registry, "https://")
+	p.Registry = strings.TrimPrefix(p.Registry, "http://")
+	p.Registry = strings.TrimRight(p.Registry, "/")
+	if len(strings.Split(p.Registry, "/")) > 1 {
+		return p, errors.New("registry 只填写主机名[:端口]，不要包含仓库路径")
+	}
+	if p.Registry == "" || p.Username == "" || p.Password == "" {
+		return p, errors.New("registry 凭证需要 registry、username、password")
+	}
+	return p, nil
+}
+
+type runnerTask struct {
+	BuildID        string            `json:"build_id"`
+	ProjectID      string            `json:"project_id"`
+	SourceKind     string            `json:"source_kind"`
+	StripTopLevel  bool              `json:"strip_top_level"`
+	Ref            string            `json:"ref"`
+	CommitSHA      string            `json:"commit_sha"`
+	DockerfilePath string            `json:"dockerfile_path"`
+	SnapshotURL    string            `json:"snapshot_url"`
+	Registry       string            `json:"registry"`
+	Repository     string            `json:"repository"`
+	Tags           []string          `json:"tags"`
+	Username       string            `json:"username"`
+	Password       string            `json:"password"`
+	BuildArgs      map[string]string `json:"build_args,omitempty"`
+	Secrets        map[string]string `json:"secrets,omitempty"`
+	TimeoutSeconds int               `json:"timeout_seconds"`
+}
+
+func shortSHA(commit string) string {
+	if len(commit) > 7 {
+		return commit[:7]
+	}
+	return commit
+}
+
+func buildTags(ref, commit string) []string {
+	branch := slugify(strings.ReplaceAll(ref, "/", "-"))
+	if len(branch) > 40 {
+		branch = branch[:40]
+	}
+	short := shortSHA(commit)
+	tags := []string{branch + "-" + short}
+	if short != "" && short != tags[0] {
+		tags = append(tags, short)
+	}
+	return tags
+}
+
+func (s *Server) handleRunnerClaim(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		RunnerID string `json:"runner_id"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	runnerID := strings.TrimSpace(req.RunnerID)
+	if runnerID == "" {
+		runnerID = strings.TrimSpace(r.Header.Get("X-Runner-Id"))
+	}
+	if runnerID == "" {
+		runnerID = "runner"
+	}
+	build, claimed, err := s.store.ClaimBuild(r.Context(), runnerID, s.runnerLease)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	if !claimed {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	s.transition(r, build.SpaceID, "build", build.ID, model.BuildQueued, model.BuildBuilding)
+	s.audit(r, &build.SpaceID, "build.claim", "build", build.ID.String(), "SUCCESS")
+
+	task, err := s.runnerTask(r.Context(), build)
+	if err != nil {
+		s.failClaimedBuild(r.Context(), build, "TASK_PREPARE_FAILED", err.Error())
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	writeJSON(w, http.StatusOK, task)
+}
+
+func (s *Server) runnerTask(ctx context.Context, build model.Build) (*runnerTask, error) {
+	var cfg model.BuildConfig
+	if err := json.Unmarshal(build.ConfigJSON, &cfg); err != nil {
+		return nil, errors.New("构建配置损坏")
+	}
+	if _, _, err := s.credentialPayload(ctx, build.SpaceID, cfg.SourceCredentialID, sourceUse(cfg.SourceKind), nil); err != nil {
+		return nil, fmt.Errorf("源码凭证不可用: %w", err)
+	}
+	_, regRaw, err := s.credentialPayload(ctx, build.SpaceID, cfg.RegistryCredentialID, "registry_push", nil)
+	if err != nil {
+		return nil, fmt.Errorf("镜像仓库凭证不可用: %w", err)
+	}
+	reg, err := parseRegistryCredential(regRaw)
+	if err != nil {
+		return nil, err
+	}
+
+	secrets := map[string]string{}
+	for _, ref := range cfg.Secrets {
+		cred, raw, err := s.credentialPayload(ctx, build.SpaceID, ref.CredentialID, "build_secret", nil)
+		if err != nil {
+			return nil, fmt.Errorf("构建 secret %s 不可用: %w", ref.ID, err)
+		}
+		if cred.Type != model.CredentialBuildSecret {
+			return nil, fmt.Errorf("构建 secret %s 类型不正确", ref.ID)
+		}
+		var payload struct {
+			Value string `json:"value"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil || payload.Value == "" {
+			return nil, fmt.Errorf("构建 secret %s 内容非法", ref.ID)
+		}
+		secrets[ref.ID] = payload.Value
+	}
+
+	repository := strings.Trim(cfg.ImageRepository, "/")
+	repository = strings.TrimPrefix(repository, reg.Registry+"/")
+	if repository == "" {
+		project, err := s.store.GetProject(ctx, build.SpaceID, build.ProjectID)
+		if err != nil {
+			return nil, err
+		}
+		space, err := s.store.GetSpace(ctx, build.SpaceID)
+		if err != nil {
+			return nil, err
+		}
+		repository = space.Slug + "/" + slugify(project.Name)
+	}
+
+	return &runnerTask{
+		BuildID:        build.ID.String(),
+		ProjectID:      build.ProjectID.String(),
+		SourceKind:     cfg.SourceKind,
+		StripTopLevel:  cfg.SourceKind != model.SourceSSH,
+		Ref:            build.Ref,
+		CommitSHA:      build.CommitSHA,
+		DockerfilePath: cfg.DockerfilePath,
+		SnapshotURL:    "/internal/v1/builds/" + build.ID.String() + "/snapshot",
+		Registry:       reg.Registry,
+		Repository:     repository,
+		Tags:           buildTags(build.Ref, build.CommitSHA),
+		Username:       reg.Username,
+		Password:       reg.Password,
+		BuildArgs:      cfg.BuildArgs,
+		Secrets:        secrets,
+		TimeoutSeconds: cfg.TimeoutSeconds,
+	}, nil
+}
+
+func (s *Server) failClaimedBuild(ctx context.Context, build model.Build, code, detail string) {
+	if len(detail) > 4000 {
+		detail = detail[:4000]
+	}
+	updated, err := s.store.UpdateBuildStatus(ctx, build.ID, build.Status, model.BuildFailed, code, detail, true)
+	if err != nil {
+		s.log.Error("mark build failed", "build_id", build.ID, "error", err)
+		return
+	}
+	s.recordTransition(ctx, build.SpaceID, build, build.Status, updated.Status)
+}
+
+func (s *Server) recordTransition(ctx context.Context, spaceID uuid.UUID, build model.Build, from, to string) {
+	err := s.store.InsertStateTransition(ctx, model.StateTransition{
+		SpaceID:      &spaceID,
+		ResourceType: "build",
+		ResourceID:   build.ID,
+		FromState:    from,
+		ToState:      to,
+	})
+	if err != nil {
+		s.log.Error("write build transition failed", "build_id", build.ID, "error", err)
+	}
+}
+
+func (s *Server) handleRunnerSnapshot(w http.ResponseWriter, r *http.Request) {
+	bid, err := uuid.Parse(chiURLParam(r, "bid"))
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+		return
+	}
+	build, err := s.store.GetBuild(r.Context(), bid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	if build.Status != model.BuildBuilding {
+		writeError(w, r, http.StatusConflict, CodeValidation, "构建不在 BUILDING 状态")
+		return
+	}
+	var cfg model.BuildConfig
+	if err := json.Unmarshal(build.ConfigJSON, &cfg); err != nil {
+		writeError(w, r, http.StatusInternalServerError, CodeInternal, "构建配置损坏")
+		return
+	}
+	cred, plaintext, err := s.credentialPayload(r.Context(), build.SpaceID, cfg.SourceCredentialID, sourceUse(cfg.SourceKind), nil)
+	_ = cred
+	if err != nil {
+		s.writeKubeError(w, r, err)
+		return
+	}
+	provider, err := s.sourceFactory(source.Config{
+		Kind:       cfg.SourceKind,
+		Endpoint:   cfg.Endpoint,
+		RepoRef:    cfg.RepoRef,
+		Path:       cfg.Path,
+		Credential: plaintext,
+	})
+	if err != nil {
+		s.writeSourceError(w, r, err)
+		return
+	}
+	defer provider.Close()
+
+	body, err := provider.OpenSnapshot(r.Context(), cfg.CommitSHA)
+	if err != nil {
+		s.writeSourceError(w, r, err)
+		return
+	}
+	defer body.Close()
+
+	w.Header().Set("Content-Type", "application/x-tar")
+	w.Header().Set("X-Snapshot-Commit", cfg.CommitSHA)
+	w.WriteHeader(http.StatusOK)
+	hasher := sha256.New()
+	limit := s.maxSnapshot
+	n, copyErr := io.Copy(io.MultiWriter(w, hasher), io.LimitReader(body, limit+1))
+	if n > limit {
+		s.failClaimedBuild(r.Context(), build, model.ErrArchiveTooLarge,
+			fmt.Sprintf("快照超过上限 %d 字节", limit))
+		return
+	}
+	if copyErr != nil {
+		s.failClaimedBuild(r.Context(), build, model.ErrSnapshotFailed, "快照传输失败: "+copyErr.Error())
+		return
+	}
+	if err := s.store.UpdateBuildSnapshot(r.Context(), build.ID, hex.EncodeToString(hasher.Sum(nil)), n); err != nil {
+		s.log.Error("update snapshot meta failed", "build_id", build.ID, "error", err)
+	}
+}
+
+func chiURLParam(r *http.Request, name string) string {
+	return chi.URLParam(r, name)
+}
+func (s *Server) handleRunnerLogs(w http.ResponseWriter, r *http.Request) {
+	bid, err := uuid.Parse(chiURLParam(r, "bid"))
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+		return
+	}
+	var req struct {
+		Lines []string `json:"lines"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if len(req.Lines) > 200 {
+		req.Lines = req.Lines[len(req.Lines)-200:]
+	}
+	for i, line := range req.Lines {
+		line = strings.ReplaceAll(line, "\x00", "")
+		if len(line) > 8192 {
+			line = line[:8192]
+		}
+		req.Lines[i] = line
+	}
+	if err := s.store.AppendBuildLogs(r.Context(), bid, req.Lines); err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleRunnerStage(w http.ResponseWriter, r *http.Request) {
+	bid, err := uuid.Parse(chiURLParam(r, "bid"))
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+		return
+	}
+	var req struct {
+		Status string `json:"status"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.Status != model.BuildBuilding && req.Status != model.BuildPushing {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "stage 只能是 BUILDING 或 PUSHING")
+		return
+	}
+	build, err := s.store.GetBuild(r.Context(), bid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	if build.Status == req.Status || isTerminalBuild(build.Status) {
+		writeJSON(w, http.StatusOK, build)
+		return
+	}
+	updated, err := s.store.UpdateBuildStage(r.Context(), bid, build.Status, req.Status)
+	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeJSON(w, http.StatusOK, build)
+			return
+		}
+		s.writeStoreError(w, r, err)
+		return
+	}
+	s.recordTransition(r.Context(), build.SpaceID, build, build.Status, updated.Status)
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleRunnerHeartbeat(w http.ResponseWriter, r *http.Request) {
+	bid, err := uuid.Parse(chiURLParam(r, "bid"))
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+		return
+	}
+	var req struct {
+		RunnerID string `json:"runner_id"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.RunnerID == "" {
+		req.RunnerID = r.Header.Get("X-Runner-Id")
+	}
+	cancel, err := s.store.HeartbeatBuild(r.Context(), bid, req.RunnerID, s.runnerLease)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusOK, map[string]bool{"cancel_requested": false})
+			return
+		}
+		s.writeStoreError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"cancel_requested": cancel})
+}
+
+type runnerResult struct {
+	Status      string   `json:"status"`
+	ErrorCode   string   `json:"error_code"`
+	ErrorDetail string   `json:"error_detail"`
+	Digest      string   `json:"digest"`
+	Size        int64    `json:"size"`
+	Tags        []string `json:"tags"`
+	Registry    string   `json:"registry"`
+	Repository  string   `json:"repository"`
+}
+
+var allowedBuildErrors = map[string]bool{
+	model.ErrDockerfileSyntax:       true,
+	model.ErrBaseImagePull:          true,
+	model.ErrProxyUnreachable:       true,
+	model.ErrRegistryAuth:           true,
+	model.ErrRegistryUnreachable:    true,
+	model.ErrRegistryDigestMismatch: true,
+	model.ErrRegistryQuota:          true,
+	model.ErrBuildTimeout:           true,
+	model.ErrDiskFull:               true,
+	model.ErrBuildFailed:            true,
+	model.ErrCanceled:               true,
+	model.ErrSnapshotFailed:         true,
+	model.ErrArchiveTooLarge:        true,
+	model.ErrSourceAuth:             true,
+	model.ErrSourcePath:             true,
+	model.ErrSourceUnreachable:      true,
+	model.ErrHostKeyMismatch:        true,
+	model.ErrNoDockerfile:           true,
+}
+
+func (s *Server) handleRunnerResult(w http.ResponseWriter, r *http.Request) {
+	bid, err := uuid.Parse(chiURLParam(r, "bid"))
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+		return
+	}
+	var req runnerResult
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	build, err := s.store.GetBuild(r.Context(), bid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	if isTerminalBuild(build.Status) {
+		writeJSON(w, http.StatusOK, build)
+		return
+	}
+
+	if req.Status == model.BuildSucceeded {
+		if !digestPattern.MatchString(req.Digest) {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "digest 必须是 sha256:<64 hex>")
+			return
+		}
+		registry := strings.TrimPrefix(strings.TrimPrefix(req.Registry, "https://"), "http://")
+		registry = strings.TrimRight(registry, "/")
+		repository := strings.Trim(req.Repository, "/")
+		repository = strings.TrimPrefix(repository, registry+"/")
+		if registry == "" || repository == "" || len(req.Tags) == 0 {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "registry/repository/tags 不能为空")
+			return
+		}
+		req.Registry = registry
+		req.Repository = repository
+		artifact, err := s.store.InsertImageArtifact(r.Context(), model.ImageArtifact{
+			BuildID:    build.ID,
+			Registry:   registry,
+			Repository: repository,
+			Tag:        req.Tags[0],
+			Tags:       req.Tags,
+			Digest:     req.Digest,
+			Size:       req.Size,
+		})
+		if err != nil {
+			s.writeStoreError(w, r, err)
+			return
+		}
+		updated, err := s.store.UpdateBuildStatus(r.Context(), bid, build.Status, model.BuildSucceeded, "", "", true)
+		if err != nil {
+			s.writeStoreError(w, r, err)
+			return
+		}
+		s.recordTransition(r.Context(), build.SpaceID, build, build.Status, updated.Status)
+		s.auditAs(r, nil, &build.SpaceID, "build.finish", "build", build.ID.String(), "SUCCESS")
+
+		warning := s.ensureImagePullSecret(r.Context(), build, req)
+		resp := map[string]any{"build": updated, "artifact": artifact}
+		if warning != "" {
+			resp["warning"] = warning
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	final := model.BuildFailed
+	if req.Status == model.BuildTimeout {
+		final = model.BuildTimeout
+	}
+	code := strings.TrimSpace(req.ErrorCode)
+	if !allowedBuildErrors[code] {
+		code = model.ErrBuildFailed
+	}
+	detail := req.ErrorDetail
+	if len(detail) > 16000 {
+		detail = detail[len(detail)-16000:]
+	}
+	updated, err := s.store.UpdateBuildStatus(r.Context(), bid, build.Status, final, code, detail, true)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	s.recordTransition(r.Context(), build.SpaceID, build, build.Status, updated.Status)
+	s.auditAs(r, nil, &build.SpaceID, "build.finish", "build", build.ID.String(), "FAILURE")
+	writeJSON(w, http.StatusOK, updated)
+}
+
+// ensureImagePullSecret 在目标 namespace 维护 Harbor robot 账号 Secret；失败不改变构建结果。
+func (s *Server) ensureImagePullSecret(ctx context.Context, build model.Build, req runnerResult) string {
+	var cfg model.BuildConfig
+	if err := json.Unmarshal(build.ConfigJSON, &cfg); err != nil {
+		return "构建配置损坏，未同步 imagePullSecret"
+	}
+	project, err := s.store.GetProject(ctx, build.SpaceID, build.ProjectID)
+	if err != nil || project.TargetID == nil {
+		return ""
+	}
+	target, err := s.store.GetTarget(ctx, build.SpaceID, *project.TargetID)
+	if err != nil {
+		return "target 不可用，未同步 imagePullSecret"
+	}
+	cred, targetRaw, err := s.credentialPayload(ctx, build.SpaceID, target.CredentialID, "kube_deploy", nil)
+	_ = cred
+	if err != nil {
+		return "target 凭证不可用，未同步 imagePullSecret"
+	}
+	payload, err := kube.ParseAuthPayload(targetRaw)
+	if err != nil {
+		return "target 凭证解析失败，未同步 imagePullSecret"
+	}
+	_, regRaw, err := s.credentialPayload(ctx, build.SpaceID, cfg.RegistryCredentialID, "registry_push", nil)
+	if err != nil {
+		return "镜像仓库凭证不可用，未同步 imagePullSecret"
+	}
+	reg, err := parseRegistryCredential(regRaw)
+	if err != nil {
+		return "镜像仓库凭证解析失败，未同步 imagePullSecret"
+	}
+	if err := kube.EnsureImagePullSecret(ctx, payload, target.Namespace, imagePullSecretName,
+		req.Registry, reg.Username, reg.Password); err != nil {
+		s.log.Warn("ensure imagePullSecret failed", "build_id", build.ID, "error", err)
+		return "构建成功，但 imagePullSecret 同步失败: " + err.Error()
+	}
+	return ""
+}

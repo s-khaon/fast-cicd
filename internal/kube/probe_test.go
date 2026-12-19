@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package kube
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func saPayload(server, token, caPEM string) AuthPayload {
+	return AuthPayload{AuthType: AuthSAToken, APIServer: server, Token: token, CAPEM: caPEM}
+}
+
+func TestProbeAcceptsNamespaceScopedSAToken(t *testing.T) {
+	srv, caPEM := newFakeCluster(t)
+	res, err := Probe(context.Background(), saPayload(srv.URL, "sa-good", caPEM), "app-a")
+	if err != nil {
+		t.Fatalf("Probe: %v details=%v", err, AsError(err).Details)
+	}
+	if !res.NamespaceExists {
+		t.Error("namespace should exist")
+	}
+	if len(res.Checks) != len(requiredResources) {
+		t.Fatalf("checks = %d, want %d", len(res.Checks), len(requiredResources))
+	}
+	for _, c := range res.Checks {
+		if !c.Allowed {
+			t.Errorf("resource %s/%s denied: %v", c.Group, c.Resource, c.DeniedVerbs)
+		}
+	}
+	if !res.NamespaceListLimited {
+		t.Error("namespace list should be limited for namespace-scoped SA")
+	}
+	if len(res.Namespaces) != 1 || res.Namespaces[0] != "app-a" {
+		t.Errorf("unexpected namespaces: %v", res.Namespaces)
+	}
+	if !strings.Contains(string(res.Quota), "pods") {
+		t.Errorf("quota snapshot missing: %s", res.Quota)
+	}
+	if !strings.Contains(res.Identity, "serviceaccount:app-a") {
+		t.Errorf("unexpected identity: %q", res.Identity)
+	}
+	if len(res.Warnings) == 0 {
+		t.Error("expected warnings about limited namespace list")
+	}
+}
+
+func TestProbeAcceptsKubeconfigWithoutExec(t *testing.T) {
+	srv, caPEM := newFakeCluster(t)
+	payload := AuthPayload{AuthType: AuthKubeconfig, Kubeconfig: kubeconfigFor(srv.URL, "sa-good", caPEM)}
+	res, err := Probe(context.Background(), payload, "app-a")
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if !res.NamespaceExists {
+		t.Error("namespace should exist")
+	}
+}
+
+func TestProbeRejectsClusterAdmin(t *testing.T) {
+	srv, caPEM := newFakeCluster(t)
+	_, err := Probe(context.Background(), saPayload(srv.URL, "sa-admin", caPEM), "app-a")
+	assertKubeCode(t, err, "CLUSTER_ADMIN_REJECTED")
+}
+
+func TestProbeRejectsNamespaceWritePrivilege(t *testing.T) {
+	srv, caPEM := newFakeCluster(t)
+	_, err := Probe(context.Background(), saPayload(srv.URL, "sa-ns-writer", caPEM), "app-a")
+	assertKubeCode(t, err, "CLUSTER_ADMIN_REJECTED")
+}
+
+func TestProbeRejectsMissingRBAC(t *testing.T) {
+	srv, caPEM := newFakeCluster(t)
+	_, err := Probe(context.Background(), saPayload(srv.URL, "sa-missing-secret", caPEM), "app-a")
+	assertKubeCode(t, err, "RBAC_DENIED")
+	ke := AsError(err)
+	if !strings.Contains(strings.Join(ke.Details, " "), "secrets") {
+		t.Errorf("details should mention secrets: %v", ke.Details)
+	}
+}
+
+func TestProbeRejectsMissingNamespace(t *testing.T) {
+	srv, caPEM := newFakeCluster(t)
+	_, err := Probe(context.Background(), saPayload(srv.URL, "sa-good", caPEM), "missing")
+	assertKubeCode(t, err, "NAMESPACE_NOT_FOUND")
+}
+
+func TestProbeRejectsInvalidNamespace(t *testing.T) {
+	_, err := Probe(context.Background(), AuthPayload{AuthType: AuthSAToken}, "Bad_NS")
+	assertKubeCode(t, err, "INVALID_NAMESPACE")
+}
+
+func TestAuthPayloadRejectsExecPlugin(t *testing.T) {
+	execKubeconfig := `apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster:
+    server: https://127.0.0.1:6443
+users:
+- name: u
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: /bin/sh
+      args: ["-c", "true"]
+contexts:
+- name: c
+  context: {cluster: c, user: u}
+current-context: c
+`
+	p, err := ParseAuthPayload([]byte(`{"auth_type":"kubeconfig","kubeconfig":` + quoteJSON(execKubeconfig) + `}`))
+	if err != nil {
+		t.Fatalf("ParseAuthPayload: %v", err)
+	}
+	_, err = p.RestConfig()
+	assertKubeCode(t, err, "EXEC_AUTH_REJECTED")
+}
+
+func TestAuthPayloadRejectsInsecureTLS(t *testing.T) {
+	kubeconfig := `apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster:
+    server: https://127.0.0.1:6443
+    insecure-skip-tls-verify: true
+users:
+- name: u
+  user:
+    token: abc
+contexts:
+- name: c
+  context: {cluster: c, user: u}
+current-context: c
+`
+	p, err := ParseAuthPayload([]byte(`{"auth_type":"kubeconfig","kubeconfig":` + quoteJSON(kubeconfig) + `}`))
+	if err != nil {
+		t.Fatalf("ParseAuthPayload: %v", err)
+	}
+	_, err = p.RestConfig()
+	assertKubeCode(t, err, "TLS_INSECURE_REJECTED")
+}
+
+func TestAuthPayloadRejectsPlainHTTP(t *testing.T) {
+	p := AuthPayload{AuthType: AuthSAToken, APIServer: "http://127.0.0.1:6443", Token: "x"}
+	_, err := p.RestConfig()
+	assertKubeCode(t, err, "CLEARTEXT_REJECTED")
+}
+
+func TestAuthPayloadRequiresFields(t *testing.T) {
+	cases := []string{
+		`{}`,
+		`{"auth_type":"sa_token"}`,
+		`{"auth_type":"sa_token","api_server":"https://example.com"}`,
+		`{"auth_type":"kubeconfig"}`,
+		`{"auth_type":"unknown"}`,
+	}
+	for _, raw := range cases {
+		if _, err := ParseAuthPayload([]byte(raw)); err == nil {
+			t.Errorf("expected error for %s", raw)
+		}
+	}
+}
+
+func assertKubeCode(t *testing.T, err error, want string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected error %s, got nil", want)
+	}
+	ke := AsError(err)
+	if ke.Code != want {
+		t.Fatalf("code = %s, want %s (%v)", ke.Code, want, err)
+	}
+}
+
+func quoteJSON(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}

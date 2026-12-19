@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package ai
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fast-cicd/fast-cicd/internal/appspec"
+)
+
+func sampleSpec(t *testing.T) appspec.AppSpec {
+	t.Helper()
+	base := appspec.BuildBaseline(appspec.ExtractFacts(map[string][]byte{
+		"Dockerfile": []byte("FROM node:20\nEXPOSE 3000\n"),
+	}, appspec.Options{
+		DockerfilePath:  "Dockerfile",
+		AppName:         "web",
+		ImageRepository: "team/web",
+		ImageDigest:     "sha256:" + strings.Repeat("a", 64),
+		ImageArtifactID: "artifact-1",
+	}))
+	return base.Spec
+}
+
+func TestMockProviderDeterministic(t *testing.T) {
+	provider := New(Config{})
+	if _, ok := provider.(*MockProvider); !ok {
+		t.Fatalf("default provider = %T, want *MockProvider", provider)
+	}
+	req := Request{
+		Facts: appspec.Facts{
+			ExposedPorts: []int{3000},
+			BaseDomain:   "apps.example.com",
+			HealthPath:   "/healthz",
+		},
+		Skeleton: appspec.AppSpec{App: appspec.AppInfo{Name: "web"}, SchemaVersion: appspec.SchemaVersion},
+		Missing:  []string{"ports[0].container_port", "ingress.host"},
+	}
+	first, err := provider.Complete(context.Background(), req)
+	if err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	second, err := provider.Complete(context.Background(), req)
+	if err != nil {
+		t.Fatalf("complete twice: %v", err)
+	}
+	if first.AppSpec.Hash() != second.AppSpec.Hash() {
+		t.Fatal("mock output must be deterministic")
+	}
+	if len(first.AppSpec.Ports) != 1 || first.AppSpec.Ports[0].ContainerPort != 3000 {
+		t.Fatalf("ports = %+v", first.AppSpec.Ports)
+	}
+	if !first.AppSpec.Ingress.Enabled || first.AppSpec.Ingress.Host != "web.apps.example.com" {
+		t.Fatalf("ingress = %+v", first.AppSpec.Ingress)
+	}
+}
+
+func TestHTTPProviderPayloadHasNoSecrets(t *testing.T) {
+	specBody, _ := json.Marshal(sampleSpec(t))
+	var captured string
+	var authHeader string
+	var path string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		captured = string(body)
+		authHeader = r.Header.Get("Authorization")
+		path = r.URL.Path
+		content := "```json\n" + string(specBody) + "\n```"
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]string{"content": content}}},
+		})
+	}))
+	defer server.Close()
+
+	provider := New(Config{
+		Endpoint: server.URL + "/v1",
+		Model:    "test-model",
+		APIKey:   "super-secret-key",
+		Timeout:  5 * time.Second,
+	})
+	resp, err := provider.Complete(context.Background(), Request{
+		Facts:    appspec.Facts{DetectedType: "node", ExposedPorts: []int{3000}},
+		Skeleton: sampleSpec(t),
+		Missing:  []string{"ingress.host"},
+	})
+	if err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if resp.Model != "test-model" || resp.AppSpec.SchemaVersion != appspec.SchemaVersion {
+		t.Fatalf("response = %+v", resp)
+	}
+	if path != "/v1/chat/completions" {
+		t.Fatalf("path = %s", path)
+	}
+	if authHeader != "Bearer super-secret-key" {
+		t.Fatalf("authorization header missing")
+	}
+	if strings.Contains(captured, "super-secret-key") {
+		t.Fatal("API key must never appear in request body")
+	}
+	for _, forbidden := range []string{"kubeconfig", "client-key-data", "Bearer "} {
+		if strings.Contains(captured, forbidden) {
+			t.Fatalf("request body contains %q", forbidden)
+		}
+	}
+}
+
+func TestHTTPProviderRejectsUnknownFields(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		content := `{"replicas":2,"hostPath":"/etc"}`
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]string{"content": content}}},
+		})
+	}))
+	defer server.Close()
+	provider := New(Config{Endpoint: server.URL, Model: "m", Timeout: 5 * time.Second})
+	_, err := provider.Complete(context.Background(), Request{})
+	if err == nil {
+		t.Fatal("unknown field must be rejected")
+	}
+	if AsError(err).Code != CodeInvalidOutput {
+		t.Fatalf("code = %s", AsError(err).Code)
+	}
+}
+
+func TestHTTPProviderTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer server.Close()
+	provider := New(Config{Endpoint: server.URL, Model: "m", Timeout: 40 * time.Millisecond})
+	_, err := provider.Complete(context.Background(), Request{})
+	if err == nil {
+		t.Fatal("timeout expected")
+	}
+	if AsError(err).Code != CodeTimeout {
+		t.Fatalf("code = %s", AsError(err).Code)
+	}
+}
+
+func TestHTTPProviderHTTPError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"bad key"}}`))
+	}))
+	defer server.Close()
+	provider := New(Config{Endpoint: server.URL, Model: "m", Timeout: 5 * time.Second})
+	_, err := provider.Complete(context.Background(), Request{})
+	if err == nil || AsError(err).Code != CodeUnavailable {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestMissingFields(t *testing.T) {
+	base := appspec.BuildBaseline(appspec.ExtractFacts(map[string][]byte{
+		"Dockerfile": []byte("FROM node:20\n"),
+	}, appspec.Options{
+		DockerfilePath:  "Dockerfile",
+		AppName:         "web",
+		ImageRepository: "team/web",
+		ImageDigest:     "sha256:" + strings.Repeat("a", 64),
+	}))
+	missing := MissingFields(base.Spec, base.Evidence)
+	found := false
+	for _, path := range missing {
+		if path == "ports[0].container_port" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing = %v", missing)
+	}
+}

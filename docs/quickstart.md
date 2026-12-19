@@ -1,0 +1,102 @@
+# Quickstart
+
+三种安装方式：Helm OCI（发布后推荐）、本地 Helm chart（当前仓库）、kustomize 离线清单。平台自身安装不需要 Docker。
+
+## 前置条件
+
+- 已有 K3s ≥ v1.27（或兼容的 Kubernetes），`kubectl` 可访问
+- `helm` ≥ 3.14（kustomize 方式不需要）
+- 默认 StorageClass（K3s 自带 `local-path`）与 IngressClass `traefik`
+- 一个 Harbor 或兼容 OCI Distribution 的镜像仓库（构建产物需要推送）
+- 一个可解析的域名（示例统一使用 `fast-cicd.example.com`）
+
+```bash
+HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
+```
+
+## 方式 A：Helm OCI（镜像与 chart 发布后）
+
+```bash
+helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
+  --version 0.1.0 \
+  --namespace fast-cicd --create-namespace \
+  --set ingress.host=fast-cicd.example.com
+```
+
+## 方式 B：本地 Helm chart（当前仓库）
+
+```bash
+# 1. 构建并推送镜像（只在这一步需要 Docker/BuildKit）
+docker build -t registry.example.com/fast-cicd/fast-cicd:0.1.0 .
+docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:0.1.0 .
+docker push registry.example.com/fast-cicd/fast-cicd:0.1.0
+docker push registry.example.com/fast-cicd/fast-cicd-runner:0.1.0
+
+# 2. 安装
+helm install fast-cicd ./deploy/helm/fast-cicd \
+  --namespace fast-cicd --create-namespace \
+  -f examples/helm/values-quickstart.yaml \
+  --set ingress.host=fast-cicd.example.com
+```
+
+## 方式 C：kustomize 离线
+
+```bash
+# 1. 替换 deploy/kustomize/secret.yaml 中所有 <CHANGE_ME_...>
+# 2. 替换 deploy/kustomize/{deployment,runner}.yaml 的镜像地址与 tag
+kubectl apply -k deploy/kustomize
+kubectl -n fast-cicd rollout status deploy/fast-cicd
+```
+
+## 登录
+
+```bash
+kubectl -n fast-cicd get secret fast-cicd-app \
+  -o jsonpath='{.data.bootstrap-password}' | base64 -d; echo
+```
+
+默认管理员邮箱 `admin@example.com`（`config.bootstrapEmail`）。打开 Ingress 地址，或：
+
+```bash
+kubectl -n fast-cicd port-forward svc/fast-cicd 8080:80
+```
+
+## 验证
+
+```bash
+kubectl -n fast-cicd get pods
+curl -fsS http://fast-cicd.example.com/healthz
+curl -fsS http://fast-cicd.example.com/readyz
+curl -fsS http://fast-cicd.example.com/api/v1/version
+```
+
+## 升级
+
+```bash
+# Helm：复用已有 Secret，不会轮换主密钥
+helm upgrade fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
+  --version 0.1.1 -n fast-cicd --reuse-values
+# 或本地 chart
+helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd \
+  -f examples/helm/values-quickstart.yaml --reuse-values
+```
+
+迁移由控制面 Deployment 的 initContainer 自动执行；升级前建议备份数据库与 `fast-cicd-app` Secret。
+
+## 卸载
+
+```bash
+helm uninstall fast-cicd -n fast-cicd
+# 内置 PostgreSQL 的 PVC 默认保留；确认不再需要后手动删除
+kubectl -n fast-cicd get pvc
+kubectl -n fast-cicd delete pvc -l app.kubernetes.io/name=fast-cicd
+```
+
+`kubectl delete -k deploy/kustomize` 卸载离线安装；同样需要手动处理 PVC 与 Secret。
+
+## 下一步
+
+- [15 分钟演示](demo.md)
+- [K3s 安装说明](install-k3s.md)
+- [部署与回滚](deploy.md)
+- [安全模型与最小权限](security.md)
