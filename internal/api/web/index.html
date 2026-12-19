@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>fast-cicd 控制台</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header>
+    <strong>fast-cicd</strong>
+    <span class="badge" id="version">M2</span>
+    <span class="badge" id="health">检查中…</span>
+    <span class="spacer"></span>
+    <span id="who" class="muted"></span>
+    <button id="logout" class="secondary" hidden>退出</button>
+  </header>
+
+  <main>
+    <section id="login-panel" class="card narrow">
+      <h1>登录</h1>
+      <p class="muted">初始管理员账号由 Helm 安装时生成，密码保存在安装命名空间的 Secret 中。</p>
+      <form id="login-form">
+        <label>邮箱<input id="login-email" type="email" autocomplete="username" required></label>
+        <label>密码<input id="login-password" type="password" autocomplete="current-password" required></label>
+        <button type="submit">登录</button>
+      </form>
+      <p id="login-error" class="error"></p>
+    </section>
+
+    <section id="app-panel" hidden>
+      <div class="row">
+        <section class="card">
+          <h2>空间</h2>
+          <ul id="space-list" class="list"></ul>
+          <form id="space-form" class="inline-form">
+            <input id="space-name" placeholder="新团队空间名称" required>
+            <button type="submit" class="secondary">创建</button>
+          </form>
+        </section>
+
+        <section class="card grow">
+          <h2 id="space-title">未选择空间</h2>
+          <p class="muted">M0 支持：凭证加密存储、K3s target 接入、namespace 级权限自检、审计。</p>
+          <div class="grid">
+            <div>
+              <h3>集群凭证</h3>
+              <table id="credential-table">
+                <thead><tr><th>类型</th><th>指纹</th><th>状态</th><th></th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <div>
+              <h3>K3s 目标</h3>
+              <table id="target-table">
+                <thead><tr><th>名称</th><th>namespace</th><th>状态</th><th></th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
+          <h3>接入 K3s（仅 namespace 级 SA / kubeconfig）</h3>
+          <form id="target-form" class="grid-form">
+            <label>名称<input id="target-name" placeholder="dev" required></label>
+            <label>namespace<input id="target-namespace" placeholder="app-a" required></label>
+            <label>IngressClass<input id="target-ingress" value="traefik"></label>
+            <label>Base Domain<input id="target-domain" placeholder="apps.example.com"></label>
+            <label>认证方式
+              <select id="target-auth-type">
+                <option value="sa_token">ServiceAccount token</option>
+                <option value="kubeconfig">kubeconfig</option>
+              </select>
+            </label>
+            <label class="wide" data-auth="sa_token">API Server<input id="target-api-server" placeholder="https://10.0.0.10:6443"></label>
+            <label class="wide" data-auth="sa_token">SA Token<textarea id="target-token" rows="3" placeholder="eyJhbGciOi..."></textarea></label>
+            <label class="wide" data-auth="sa_token">集群 CA（PEM，可留空使用系统根证书）<textarea id="target-ca" rows="3"></textarea></label>
+            <label class="wide" data-auth="kubeconfig" hidden>kubeconfig<textarea id="target-kubeconfig" rows="8" placeholder="apiVersion: v1..."></textarea></label>
+            <div class="wide"><button type="submit">创建 target</button></div>
+          </form>
+
+          <h3>结果</h3>
+          <pre id="output" class="output" aria-live="polite"></pre>
+          <h3>最近审计</h3>
+          <ul id="audit-list" class="list compact"></ul>
+        </section>
+      </div>
+
+      <section class="card">
+        <h2>项目接入与构建（M1）</h2>
+        <p class="muted">
+          GitHub / 自建 GitLab / SSH 路径均为只读接入；SSH 源码经只读 tar 快照传到 Runner，不落控制面磁盘。
+          构建由 rootless BuildKit 执行，镜像直接推送 Harbor，digest 以仓库回读为准。
+        </p>
+
+        <table id="project-table">
+          <thead><tr><th>项目</th><th>来源</th><th>镜像仓库</th><th>状态</th><th>最近构建</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+
+        <h3>新建项目</h3>
+        <form id="project-form" class="grid-form">
+          <label>项目名称<input id="project-name" placeholder="demo-app" required></label>
+          <label>来源
+            <select id="project-source">
+              <option value="github">GitHub</option>
+              <option value="gitlab">自建 GitLab</option>
+              <option value="ssh_path">SSH 路径</option>
+            </select>
+          </label>
+          <label class="wide" data-source="github">GitHub 仓库（owner/repo）<input id="project-repo" placeholder="acme/demo"></label>
+          <label class="wide" data-source="gitlab">GitLab 地址<input id="project-endpoint" placeholder="https://gitlab.example.com"></label>
+          <label class="wide" data-source="gitlab">GitLab 项目路径<input id="project-gitlab-repo" placeholder="group/demo"></label>
+          <label class="wide" data-source="ssh_path">SSH 主机[:端口]<input id="project-ssh-host" placeholder="git.example.com:22"></label>
+          <label class="wide" data-source="ssh_path">服务器目录<input id="project-ssh-path" placeholder="/srv/repos/demo"></label>
+          <label class="wide" data-source="ssh_path">Git 分支<input id="project-ssh-ref" placeholder="main"></label>
+          <label>默认分支<input id="project-branch" placeholder="main"></label>
+          <label>Dockerfile 路径<input id="project-dockerfile" value="Dockerfile"></label>
+          <label>源码凭证<select id="project-source-credential" required></select></label>
+          <label>Harbor 凭证<select id="project-registry-credential"></select></label>
+          <label class="wide">镜像仓库（可留空自动生成，如 team/demo-app）<input id="project-image-repo" placeholder="team/demo-app"></label>
+          <div class="wide">
+            <button type="submit">校验并创建</button>
+            <button type="button" id="project-refresh-refs" class="secondary">探测分支</button>
+            <span id="project-refs" class="muted"></span>
+          </div>
+        </form>
+
+        <h3>触发构建</h3>
+        <form id="build-form" class="inline-form">
+          <select id="build-project" required></select>
+          <input id="build-ref" placeholder="分支（留空用默认分支）">
+          <input id="build-args" placeholder="构建参数，如 VERSION=1.0.0,DEBUG=false">
+          <button type="submit">构建</button>
+          <button type="button" id="build-cancel" class="secondary" disabled>取消</button>
+        </form>
+        <p id="build-status" class="muted">尚未选择构建</p>
+        <pre id="build-logs" class="output logs" aria-live="polite"></pre>
+      </section>
+
+      <section class="card">
+        <h2>AppSpec 与确认闸门（M2）</h2>
+        <p class="muted">
+          AI 只补全结构化 AppSpec，平台用固定模板渲染 K8s 清单；每个字段都带来源与置信度。
+          未通过语义校验或低置信度字段未确认时，无法生成 DeployPlan。
+        </p>
+        <div class="inline-form">
+          <select id="spec-project" required></select>
+          <select id="spec-build"></select>
+          <button type="button" id="spec-generate">生成 AppSpec</button>
+          <span id="spec-status" class="muted">尚未生成</span>
+        </div>
+
+        <div id="spec-editor" hidden>
+          <h3>确认表单 <span id="spec-fill" class="badge"></span></h3>
+          <form id="spec-form" class="grid-form">
+            <label>应用名<input id="spec-app-name"></label>
+            <label>镜像 digest（只读）<input id="spec-image" readonly></label>
+            <label>副本数<input id="spec-replicas" type="number" min="1" max="50"></label>
+            <label>容器端口<input id="spec-container-port" type="number" min="1" max="65535"></label>
+            <label>Service 端口<input id="spec-service-port" type="number" min="1" max="65535"></label>
+            <label>CPU requests<input id="spec-cpu-req"></label>
+            <label>内存 requests<input id="spec-mem-req"></label>
+            <label>CPU limits<input id="spec-cpu-lim"></label>
+            <label>内存 limits<input id="spec-mem-lim"></label>
+            <label>readiness 路径<input id="spec-probe-path"></label>
+            <label>readiness 端口<input id="spec-probe-port" type="number" min="1" max="65535"></label>
+            <label>更新策略
+              <select id="spec-strategy">
+                <option value="RollingUpdate">RollingUpdate</option>
+                <option value="Recreate">Recreate</option>
+              </select>
+            </label>
+            <label>Ingress 启用<input id="spec-ingress-enabled" type="checkbox"></label>
+            <label>Ingress host<input id="spec-ingress-host" placeholder="app.example.com"></label>
+            <label>Ingress path<input id="spec-ingress-path" placeholder="/"></label>
+            <label>Ingress TLS<input id="spec-ingress-tls" type="checkbox"></label>
+            <label class="wide">环境变量（JSON，可编辑；敏感值请用 secret_ref）<textarea id="spec-env" rows="4"></textarea></label>
+            <div class="wide">
+              <button type="submit">保存修改</button>
+              <button type="button" id="spec-confirm" class="secondary">确认并生成 DeployPlan</button>
+            </div>
+          </form>
+
+          <h3>字段证据</h3>
+          <ul id="spec-evidence" class="list compact"></ul>
+          <h3>校验问题</h3>
+          <ul id="spec-issues" class="list compact"></ul>
+        </div>
+
+        <h3>DeployPlan</h3>
+        <p id="plan-meta" class="muted">尚未生成</p>
+        <pre id="plan-diff" class="output" aria-live="polite"></pre>
+        <pre id="plan-manifest" class="output logs"></pre>
+
+        <h3>部署与回滚（M3）</h3>
+        <div class="inline-form">
+          <button type="button" id="deploy-plan" disabled>部署当前 DeployPlan</button>
+          <button type="button" id="deployment-refresh" class="secondary">刷新部署详情</button>
+          <span id="deployment-status" class="muted">尚未部署</span>
+        </div>
+        <div id="deployment-detail" hidden>
+          <p id="deployment-meta" class="mono"></p>
+          <h4>Pod 状态</h4>
+          <table id="deployment-pods">
+            <thead><tr><th>Pod</th><th>Phase</th><th>Ready</th><th>重启</th><th>容器状态</th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <h4>部署事件与 Pod 日志</h4>
+          <pre id="deployment-events" class="output logs" aria-live="polite"></pre>
+          <button type="button" id="deployment-rollback" class="secondary">回滚到上一成功 revision</button>
+        </div>
+        <h4>部署历史</h4>
+        <ul id="deployment-history" class="list compact"></ul>
+      </section>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
