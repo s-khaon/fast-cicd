@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+# goreleaser 配置：多架构二进制、checksums、SBOM。镜像与 Helm chart 由
+# .github/workflows/release.yml 负责（需要 buildx / Helm OCI）。
+version: 2
+
+project_name: fast-cicd
+
+before:
+  hooks:
+    - go mod verify
+
+builds:
+  - id: fast-cicd
+    main: ./cmd/fast-cicd
+    binary: fast-cicd
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }} -X main.commit={{ .Commit }}
+  - id: fast-cicd-runner
+    main: ./cmd/runner
+    binary: fast-cicd-runner
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }} -X main.commit={{ .Commit }}
+
+archives:
+  - id: binaries
+    formats:
+      - tar.gz
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - LICENSE
+      - NOTICE
+      - README.md
+      - CHANGELOG.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+sboms:
+  - artifacts: archive
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  use: github
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "^ci:"
+      - "^style:"
+
+release:
+  draft: true
+  prerelease: auto
+  footer: |
+    **安装**：`helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd --version {{ .Version }} -n fast-cicd --create-namespace`
+    **校验**：`sha256sum -c checksums.txt`
+    **文档**：README、docs/demo.md、CHANGELOG.md

@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+# syntax=docker/dockerfile:1
+# v0.1.0 构建 Runner：rootless BuildKit + fast-cicd-runner（pull 模型领取任务）。
+
+FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+ARG VERSION=0.1.0
+ARG COMMIT=dev
+ARG TARGETOS=linux
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
+    -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" \
+    -o /out/fast-cicd-runner ./cmd/runner
+
+# 复用 rootless BuildKit 镜像内的 buildkitd/buildctl 与 rootless 运行环境。
+FROM moby/buildkit:v0.18.2-rootless
+USER root
+COPY --from=build /out/fast-cicd-runner /fast-cicd-runner
+RUN chmod 0755 /fast-cicd-runner
+USER 1000:1000
+ENTRYPOINT ["/fast-cicd-runner"]

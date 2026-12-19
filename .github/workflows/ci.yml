@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: Apache-2.0
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: gofmt
+        run: |
+          out="$(gofmt -l .)"
+          if [ -n "$out" ]; then echo "需要 gofmt: $out"; exit 1; fi
+      - name: vet
+        run: go vet ./...
+      - name: build
+        run: CGO_ENABLED=0 go build ./...
+
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: fastcicd
+          POSTGRES_PASSWORD: fastcicd
+          POSTGRES_DB: fastcicd
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fastcicd"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://fastcicd:fastcicd@127.0.0.1:5432/fastcicd?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: test
+        run: go test -race ./...
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: spdx headers
+        run: bash scripts/check-spdx.sh
+      - name: gitleaks
+        run: |
+          curl -sSfL -o gitleaks.tar.gz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz
+          tar -xzf gitleaks.tar.gz gitleaks
+          ./gitleaks detect --source . --redact --no-banner --verbose
+
+  manifests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.31.4
+      - name: helm lint
+        run: helm lint deploy/helm/fast-cicd
+      - name: helm template
+        run: helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd >/dev/null
+      - name: kustomize build
+        run: kubectl kustomize deploy/kustomize >/dev/null
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: docker build control plane
+        run: docker build -t fast-cicd:ci .
+      - name: docker build runner
+        run: docker build -f Dockerfile.runner -t fast-cicd-runner:ci .

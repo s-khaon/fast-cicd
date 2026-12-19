@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+# 允许示例占位符与文档中的示例值；真实密钥仍会被检出。
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "部署示例中的占位符"
+regexTarget = "match"
+regexes = [
+  '''<CHANGE_ME[^>]*>''',
+  '''postgres://fastcicd:<CHANGE_ME[^>]*>@''',
+]
