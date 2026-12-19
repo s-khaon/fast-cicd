@@ -14,9 +14,9 @@ resources:
 
 images:
   - name: ghcr.io/fast-cicd/fast-cicd
-    newTag: 0.1.0
+    newTag: 0.1.2
   - name: ghcr.io/fast-cicd/fast-cicd-runner
-    newTag: 0.1.0
+    newTag: 0.1.2
 
 labels:
   - pairs:

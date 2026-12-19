@@ -5,6 +5,17 @@
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-19
+
+### Fixed
+
+- 「接入 K3s」表单内联创建凭证时未写入 `allowed_uses`，凭证落成空数组：target 自检显示 `VERIFIED`，但部署时被 `CREDENTIAL_USE_NOT_ALLOWED` 拒绝。现在内联创建与 `POST /credentials` 使用同一套默认用途（`sa_token`/`kubeconfig` 为 `kube_deploy`）。
+- 新增数据修复迁移 `0005`，为历史空 `allowed_uses` 的凭证按类型补齐默认用途，升级后已有 target 无需重新接入即可部署。
+
+### Added
+
+- `DELETE /api/v1/spaces/{sid}/targets/{tid}`：删除未被部署计划或部署记录引用的 target，并在控制台「K3s 目标」列表提供删除按钮，用于清理接入失败留下的 `DEGRADED` target；被引用的 target 返回 `409 CONFLICT`。
+
 ## [0.1.1] - 2026-12-19
 
 ### Fixed
@@ -52,6 +63,7 @@
 - 仓库不含真实密钥、内网地址或 kubeconfig；示例统一使用 `example.com`、`198.51.100.0/24` 与 `<CHANGE_ME_...>`。
 - 全历史 gitleaks 零命中；CI 持续校验。
 
-[Unreleased]: https://github.com/fast-cicd/fast-cicd/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/fast-cicd/fast-cicd/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/fast-cicd/fast-cicd/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/fast-cicd/fast-cicd/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/fast-cicd/fast-cicd/releases/tag/v0.1.0

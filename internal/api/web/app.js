@@ -234,6 +234,12 @@ async function loadTargets() {
               "button",
               { class: "secondary small", onclick: () => listNamespaces(target) },
               "namespace"
+            ),
+            " ",
+            el(
+              "button",
+              { class: "danger small", onclick: () => deleteTarget(target) },
+              "删除"
             )
           )
         )
@@ -261,6 +267,18 @@ async function listNamespaces(target) {
   try {
     const data = await api(`/spaces/${state.space.id}/targets/${target.id}/namespaces`);
     output(data);
+  } catch (err) {
+    output(err.message);
+  }
+}
+
+async function deleteTarget(target) {
+  if (!window.confirm(`确认删除 target ${target.name}？该操作不可撤销，凭证需在凭证列表中单独撤销。`)) return;
+  try {
+    await api(`/spaces/${state.space.id}/targets/${target.id}`, { method: "DELETE" });
+    await loadTargets();
+    await loadAudit();
+    output(`target ${target.name} 已删除`);
   } catch (err) {
     output(err.message);
   }

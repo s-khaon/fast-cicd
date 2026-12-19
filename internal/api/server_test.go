@@ -23,10 +23,12 @@ import (
 
 type fakeStore struct {
 	store.Store
-	user        model.User
-	memberships map[uuid.UUID]model.Membership
-	credentials []model.Credential
-	auditEvents []model.AuditEvent
+	user            model.User
+	memberships     map[uuid.UUID]model.Membership
+	credentials     []model.Credential
+	targets         []model.Target
+	targetDeleteErr error
+	auditEvents     []model.AuditEvent
 }
 
 func (f *fakeStore) Ping(context.Context) error { return nil }
@@ -61,6 +63,65 @@ func (f *fakeStore) CreateCredential(_ context.Context, c model.Credential) (mod
 	c.UpdatedAt = c.CreatedAt
 	f.credentials = append(f.credentials, c)
 	return c, nil
+}
+
+func (f *fakeStore) GetCredential(_ context.Context, spaceID, id uuid.UUID) (model.Credential, error) {
+	for _, c := range f.credentials {
+		if c.ID == id && c.SpaceID == spaceID {
+			return c, nil
+		}
+	}
+	return model.Credential{}, store.ErrNotFound
+}
+
+func (f *fakeStore) CreateTarget(_ context.Context, t model.Target) (model.Target, error) {
+	if t.ID == uuid.Nil {
+		t.ID = uuid.New()
+	}
+	t.CreatedAt = time.Unix(1000, 0)
+	t.UpdatedAt = t.CreatedAt
+	f.targets = append(f.targets, t)
+	return t, nil
+}
+
+func (f *fakeStore) CreateTargetWithCredential(ctx context.Context, t model.Target, c model.Credential) (model.Target, error) {
+	c.CreatedAt = time.Unix(1000, 0)
+	c.UpdatedAt = c.CreatedAt
+	f.credentials = append(f.credentials, c)
+	t.CredentialID = c.ID
+	return f.CreateTarget(ctx, t)
+}
+
+func (f *fakeStore) ListTargets(_ context.Context, spaceID uuid.UUID) ([]model.Target, error) {
+	out := []model.Target{}
+	for _, t := range f.targets {
+		if t.SpaceID == spaceID {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeStore) GetTarget(_ context.Context, spaceID, targetID uuid.UUID) (model.Target, error) {
+	for _, t := range f.targets {
+		if t.SpaceID == spaceID && t.ID == targetID {
+			return t, nil
+		}
+	}
+	return model.Target{}, store.ErrNotFound
+}
+
+func (f *fakeStore) DeleteTarget(_ context.Context, spaceID, targetID uuid.UUID) error {
+	if f.targetDeleteErr != nil {
+		return f.targetDeleteErr
+	}
+	for i, t := range f.targets {
+		if t.SpaceID == spaceID && t.ID == targetID {
+			f.targets = append(f.targets[:i], f.targets[i+1:]...)
+			return nil
+		}
+	}
+	return store.ErrNotFound
 }
 
 func (f *fakeStore) InsertAuditEvent(_ context.Context, e model.AuditEvent) error {
@@ -295,5 +356,82 @@ func TestMemberCannotManageMembers(t *testing.T) {
 	}, token)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+}
+
+func TestInlineTargetCredentialGrantsKubeDeploy(t *testing.T) {
+	fs := newFakeStore()
+	srv, token, spaceA, _ := newTestServer(t, fs)
+
+	rec := doRequest(t, srv.Handler(), http.MethodPost, "/api/v1/spaces/"+spaceA.String()+"/targets", map[string]any{
+		"name":      "dev",
+		"namespace": "app-a",
+		"auth": map[string]string{
+			"auth_type":  "sa_token",
+			"api_server": "https://k3s.example.com:6443",
+			"token":      "inline-sa-token",
+		},
+	}, token)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body=%s", rec.Code, rec.Body.String())
+	}
+	if len(fs.credentials) != 1 {
+		t.Fatalf("credentials = %d, want 1", len(fs.credentials))
+	}
+	cred := fs.credentials[0]
+	if cred.Type != model.CredentialSAToken {
+		t.Fatalf("type = %q", cred.Type)
+	}
+	if len(cred.AllowedUses) != 1 || cred.AllowedUses[0] != "kube_deploy" {
+		t.Fatalf("allowed_uses = %v, want [kube_deploy]", cred.AllowedUses)
+	}
+	// 部署执行前的用途校验必须放行内联创建的凭证。
+	if _, _, err := srv.credentialPayload(context.Background(), spaceA, cred.ID, "kube_deploy", nil); err != nil {
+		t.Fatalf("credentialPayload(kube_deploy): %v", err)
+	}
+}
+
+func TestDeleteTarget(t *testing.T) {
+	fs := newFakeStore()
+	srv, token, spaceA, _ := newTestServer(t, fs)
+	tid := uuid.New()
+	fs.targets = []model.Target{{
+		ID: tid, SpaceID: spaceA, Name: "k3s-default", Namespace: "default",
+		CredentialID: uuid.New(), Status: model.TargetDegraded,
+	}}
+
+	rec := doRequest(t, srv.Handler(), http.MethodDelete, "/api/v1/spaces/"+spaceA.String()+"/targets/"+tid.String(), map[string]any{}, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if len(fs.targets) != 0 {
+		t.Fatalf("targets = %d, want 0", len(fs.targets))
+	}
+	if len(fs.auditEvents) != 1 || fs.auditEvents[0].Action != "target.delete" {
+		t.Fatalf("audit = %+v", fs.auditEvents)
+	}
+}
+
+func TestDeleteTargetNotFoundOrInUse(t *testing.T) {
+	fs := newFakeStore()
+	srv, token, spaceA, _ := newTestServer(t, fs)
+	h := srv.Handler()
+
+	rec := doRequest(t, h, http.MethodDelete, "/api/v1/spaces/"+spaceA.String()+"/targets/"+uuid.NewString(), map[string]any{}, token)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing target status = %d, want 404; body=%s", rec.Code, rec.Body.String())
+	}
+
+	tid := uuid.New()
+	fs.targets = []model.Target{{ID: tid, SpaceID: spaceA, Name: "used", Namespace: "default", CredentialID: uuid.New()}}
+	fs.targetDeleteErr = store.ErrConflict
+	rec = doRequest(t, h, http.MethodDelete, "/api/v1/spaces/"+spaceA.String()+"/targets/"+tid.String(), map[string]any{}, token)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("in-use target status = %d, want 409; body=%s", rec.Code, rec.Body.String())
+	}
+	var resp errorEnvelope
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if resp.Error.Code != CodeConflict {
+		t.Fatalf("code = %q, want %q", resp.Error.Code, CodeConflict)
 	}
 }

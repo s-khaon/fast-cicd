@@ -49,6 +49,15 @@ func allowedUsesFor(credType string) map[string]bool {
 	return out
 }
 
+// defaultAllowedUses 返回凭证类型的默认用途副本，避免调用方修改全局表。
+func defaultAllowedUses(credType string) []string {
+	uses := credentialDefaultUses[credType]
+	if len(uses) == 0 {
+		return []string{}
+	}
+	return append([]string(nil), uses...)
+}
+
 func credentialAAD(spaceID, credentialID uuid.UUID) string {
 	return spaceID.String() + ":" + credentialID.String()
 }
@@ -96,7 +105,7 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 	}
 	allowedUses := req.AllowedUses
 	if len(allowedUses) == 0 {
-		allowedUses = credentialDefaultUses[credType]
+		allowedUses = defaultAllowedUses(credType)
 	}
 	permitted := allowedUsesFor(credType)
 	for _, use := range allowedUses {
