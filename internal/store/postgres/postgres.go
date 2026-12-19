@@ -1,0 +1,1063 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Package postgres 是 store.Store 的 PostgreSQL 实现。
+package postgres
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/fast-cicd/fast-cicd/internal/model"
+	"github.com/fast-cicd/fast-cicd/internal/store"
+)
+
+// Postgres 实现 store.Store。
+type Postgres struct {
+	pool *pgxpool.Pool
+}
+
+// New 建立连接池并完成一次 Ping。
+func New(ctx context.Context, databaseURL string) (*Postgres, error) {
+	pool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("连接数据库: %w", err)
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := pool.Ping(pingCtx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("数据库不可用: %w", err)
+	}
+	return &Postgres{pool: pool}, nil
+}
+
+// Ping 用于 readiness 探针。
+func (p *Postgres) Ping(ctx context.Context) error {
+	return p.pool.Ping(ctx)
+}
+
+// Close 释放连接池。
+func (p *Postgres) Close() {
+	p.pool.Close()
+}
+
+func mapErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.ErrNotFound
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return store.ErrConflict
+	}
+	return err
+}
+
+func scanUser(row pgx.Row) (model.User, error) {
+	var u model.User
+	err := row.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.DisplayName, &u.Status, &u.CreatedAt, &u.UpdatedAt)
+	return u, mapErr(err)
+}
+
+func (p *Postgres) CreateUser(ctx context.Context, in store.CreateUserParams) (model.User, error) {
+	row := p.pool.QueryRow(ctx, `
+		INSERT INTO "user" (email, password_hash, display_name)
+		VALUES ($1, $2, $3)
+		RETURNING id, email, password_hash, display_name, status, created_at, updated_at`,
+		in.Email, in.PasswordHash, in.DisplayName)
+	return scanUser(row)
+}
+
+func (p *Postgres) GetUserByEmail(ctx context.Context, email string) (model.User, error) {
+	row := p.pool.QueryRow(ctx, `
+		SELECT id, email, password_hash, display_name, status, created_at, updated_at
+		FROM "user" WHERE email = $1`, email)
+	return scanUser(row)
+}
+
+func (p *Postgres) GetUser(ctx context.Context, id uuid.UUID) (model.User, error) {
+	row := p.pool.QueryRow(ctx, `
+		SELECT id, email, password_hash, display_name, status, created_at, updated_at
+		FROM "user" WHERE id = $1`, id)
+	return scanUser(row)
+}
+
+func (p *Postgres) CountUsers(ctx context.Context) (int, error) {
+	var n int
+	err := p.pool.QueryRow(ctx, `SELECT count(*) FROM "user"`).Scan(&n)
+	return n, mapErr(err)
+}
+
+func (p *Postgres) CreateSpaceWithOwner(ctx context.Context, name, slug, spaceType string, ownerID uuid.UUID) (model.Space, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return model.Space{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var s model.Space
+	err = tx.QueryRow(ctx, `
+		INSERT INTO space (type, name, slug, owner_user_id)
+		VALUES ($1, $2, $3, $4)
+		RETURNING id, type, name, slug, owner_user_id, created_at, updated_at`,
+		spaceType, name, slug, ownerID).
+		Scan(&s.ID, &s.Type, &s.Name, &s.Slug, &s.OwnerUserID, &s.CreatedAt, &s.UpdatedAt)
+	if err != nil {
+		return model.Space{}, mapErr(err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO membership (space_id, user_id, role) VALUES ($1, $2, 'owner')`, s.ID, ownerID); err != nil {
+		return model.Space{}, mapErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.Space{}, err
+	}
+	return s, nil
+}
+
+func (p *Postgres) GetSpace(ctx context.Context, id uuid.UUID) (model.Space, error) {
+	var s model.Space
+	err := p.pool.QueryRow(ctx, `
+		SELECT id, type, name, slug, owner_user_id, created_at, updated_at
+		FROM space WHERE id = $1`, id).
+		Scan(&s.ID, &s.Type, &s.Name, &s.Slug, &s.OwnerUserID, &s.CreatedAt, &s.UpdatedAt)
+	if err != nil {
+		return model.Space{}, mapErr(err)
+	}
+	return s, nil
+}
+
+func (p *Postgres) ListSpacesForUser(ctx context.Context, userID uuid.UUID) ([]model.SpaceWithRole, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT s.id, s.type, s.name, s.slug, s.owner_user_id, s.created_at, s.updated_at, m.role
+		FROM space s
+		JOIN membership m ON m.space_id = s.id
+		WHERE m.user_id = $1
+		ORDER BY s.created_at`, userID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+
+	out := []model.SpaceWithRole{}
+	for rows.Next() {
+		var s model.SpaceWithRole
+		if err := rows.Scan(&s.ID, &s.Type, &s.Name, &s.Slug, &s.OwnerUserID, &s.CreatedAt, &s.UpdatedAt, &s.Role); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) GetMembership(ctx context.Context, spaceID, userID uuid.UUID) (model.Membership, error) {
+	var m model.Membership
+	err := p.pool.QueryRow(ctx, `
+		SELECT id, space_id, user_id, role, created_at
+		FROM membership WHERE space_id = $1 AND user_id = $2`, spaceID, userID).
+		Scan(&m.ID, &m.SpaceID, &m.UserID, &m.Role, &m.CreatedAt)
+	if err != nil {
+		return model.Membership{}, mapErr(err)
+	}
+	return m, nil
+}
+
+func (p *Postgres) AddMember(ctx context.Context, spaceID, userID uuid.UUID, role string) (model.Member, error) {
+	var m model.Member
+	err := p.pool.QueryRow(ctx, `
+		INSERT INTO membership (space_id, user_id, role) VALUES ($1, $2, $3)
+		RETURNING user_id, role, created_at`, spaceID, userID, role).
+		Scan(&m.UserID, &m.Role, &m.CreatedAt)
+	if err != nil {
+		return model.Member{}, mapErr(err)
+	}
+	if err := p.pool.QueryRow(ctx, `SELECT email, display_name FROM "user" WHERE id = $1`, userID).
+		Scan(&m.Email, &m.DisplayName); err != nil {
+		return model.Member{}, mapErr(err)
+	}
+	return m, nil
+}
+
+func (p *Postgres) ListMembers(ctx context.Context, spaceID uuid.UUID) ([]model.Member, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT u.id, u.email, u.display_name, m.role, m.created_at
+		FROM membership m JOIN "user" u ON u.id = m.user_id
+		WHERE m.space_id = $1
+		ORDER BY m.created_at`, spaceID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+
+	out := []model.Member{}
+	for rows.Next() {
+		var m model.Member
+		if err := rows.Scan(&m.UserID, &m.Email, &m.DisplayName, &m.Role, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) CreateCredential(ctx context.Context, c model.Credential) (model.Credential, error) {
+	if c.AllowedUses == nil {
+		c.AllowedUses = []string{}
+	}
+	var out model.Credential
+	out.ID = c.ID
+	err := p.pool.QueryRow(ctx, `
+		INSERT INTO credential (id, space_id, owner_user_id, visibility, type, allowed_uses, payload_enc, fingerprint)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		RETURNING space_id, owner_user_id, visibility, type, allowed_uses, fingerprint, revoked_at, created_at, updated_at`,
+		c.ID, c.SpaceID, c.OwnerUserID, c.Visibility, c.Type, c.AllowedUses, c.PayloadEnc, c.Fingerprint).
+		Scan(&out.SpaceID, &out.OwnerUserID, &out.Visibility, &out.Type, &out.AllowedUses, &out.Fingerprint, &out.RevokedAt, &out.CreatedAt, &out.UpdatedAt)
+	return out, mapErr(err)
+}
+
+func (p *Postgres) ListCredentials(ctx context.Context, spaceID uuid.UUID) ([]model.Credential, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, space_id, owner_user_id, visibility, type, allowed_uses, fingerprint, revoked_at, created_at, updated_at
+		FROM credential WHERE space_id = $1 ORDER BY created_at DESC`, spaceID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+
+	out := []model.Credential{}
+	for rows.Next() {
+		var c model.Credential
+		if err := rows.Scan(&c.ID, &c.SpaceID, &c.OwnerUserID, &c.Visibility, &c.Type, &c.AllowedUses, &c.Fingerprint, &c.RevokedAt, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) GetCredential(ctx context.Context, spaceID, credentialID uuid.UUID) (model.Credential, error) {
+	var c model.Credential
+	err := p.pool.QueryRow(ctx, `
+		SELECT id, space_id, owner_user_id, visibility, type, allowed_uses, payload_enc, fingerprint, revoked_at, created_at, updated_at
+		FROM credential WHERE space_id = $1 AND id = $2 AND revoked_at IS NULL`, spaceID, credentialID).
+		Scan(&c.ID, &c.SpaceID, &c.OwnerUserID, &c.Visibility, &c.Type, &c.AllowedUses, &c.PayloadEnc, &c.Fingerprint, &c.RevokedAt, &c.CreatedAt, &c.UpdatedAt)
+	if err != nil {
+		return model.Credential{}, mapErr(err)
+	}
+	return c, nil
+}
+
+func (p *Postgres) RevokeCredential(ctx context.Context, spaceID, credentialID uuid.UUID) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE credential SET revoked_at = now(), updated_at = now()
+		WHERE space_id = $1 AND id = $2 AND revoked_at IS NULL`, spaceID, credentialID)
+	if err != nil {
+		return mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+func scanTarget(row pgx.Row) (model.Target, error) {
+	var t model.Target
+	var quota []byte
+	err := row.Scan(&t.ID, &t.SpaceID, &t.Name, &t.APIServer, &t.CredentialID, &t.Namespace,
+		&t.IngressClass, &t.BaseDomain, &t.Status, &quota, &t.LastProbedAt, &t.CreatedAt, &t.UpdatedAt)
+	if err != nil {
+		return model.Target{}, mapErr(err)
+	}
+	t.QuotaSnapshot = quota
+	return t, nil
+}
+
+const targetColumns = `id, space_id, name, api_server, credential_id, namespace, ingress_class, base_domain, status, quota_snapshot, last_probed_at, created_at, updated_at`
+
+func (p *Postgres) CreateTarget(ctx context.Context, t model.Target) (model.Target, error) {
+	if len(t.QuotaSnapshot) == 0 {
+		t.QuotaSnapshot = json.RawMessage(`{}`)
+	}
+	row := p.pool.QueryRow(ctx, `
+		INSERT INTO k3s_target (space_id, name, api_server, credential_id, namespace, ingress_class, base_domain, status, quota_snapshot)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING `+targetColumns,
+		t.SpaceID, t.Name, t.APIServer, t.CredentialID, t.Namespace, t.IngressClass, t.BaseDomain, model.TargetUnverified, t.QuotaSnapshot)
+	return scanTarget(row)
+}
+
+func (p *Postgres) CreateTargetWithCredential(ctx context.Context, t model.Target, c model.Credential) (model.Target, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return model.Target{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if c.AllowedUses == nil {
+		c.AllowedUses = []string{}
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO credential (id, space_id, owner_user_id, visibility, type, allowed_uses, payload_enc, fingerprint)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		c.ID, c.SpaceID, c.OwnerUserID, c.Visibility, c.Type, c.AllowedUses, c.PayloadEnc, c.Fingerprint); err != nil {
+		return model.Target{}, mapErr(err)
+	}
+
+	if len(t.QuotaSnapshot) == 0 {
+		t.QuotaSnapshot = json.RawMessage(`{}`)
+	}
+	row := tx.QueryRow(ctx, `
+		INSERT INTO k3s_target (space_id, name, api_server, credential_id, namespace, ingress_class, base_domain, status, quota_snapshot)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING `+targetColumns,
+		t.SpaceID, t.Name, t.APIServer, c.ID, t.Namespace, t.IngressClass, t.BaseDomain, model.TargetUnverified, t.QuotaSnapshot)
+	out, err := scanTarget(row)
+	if err != nil {
+		return model.Target{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.Target{}, err
+	}
+	return out, nil
+}
+
+func (p *Postgres) ListTargets(ctx context.Context, spaceID uuid.UUID) ([]model.Target, error) {
+	rows, err := p.pool.Query(ctx, `SELECT `+targetColumns+` FROM k3s_target WHERE space_id = $1 ORDER BY created_at`, spaceID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+
+	out := []model.Target{}
+	for rows.Next() {
+		t, err := scanTarget(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) GetTarget(ctx context.Context, spaceID, targetID uuid.UUID) (model.Target, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+targetColumns+` FROM k3s_target WHERE space_id = $1 AND id = $2`, spaceID, targetID)
+	return scanTarget(row)
+}
+
+func (p *Postgres) UpdateTargetProbe(ctx context.Context, spaceID, targetID uuid.UUID, status string, quota json.RawMessage, probedAt time.Time) (model.Target, error) {
+	if len(quota) == 0 {
+		quota = json.RawMessage(`{}`)
+	}
+	row := p.pool.QueryRow(ctx, `
+		UPDATE k3s_target
+		SET status = $3, quota_snapshot = $4, last_probed_at = $5
+		WHERE space_id = $1 AND id = $2
+		RETURNING `+targetColumns, spaceID, targetID, status, quota, probedAt)
+	return scanTarget(row)
+}
+
+func (p *Postgres) InsertAuditEvent(ctx context.Context, e model.AuditEvent) error {
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO audit_event (space_id, actor_id, action, resource_type, resource_id, result, request_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		e.SpaceID, e.ActorID, e.Action, e.ResourceType, e.ResourceID, e.Result, e.RequestID)
+	return mapErr(err)
+}
+
+func (p *Postgres) ListAuditEvents(ctx context.Context, spaceID uuid.UUID, limit int) ([]model.AuditEvent, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, space_id, actor_id, action, resource_type, resource_id, result, request_id, created_at
+		FROM audit_event WHERE space_id = $1 ORDER BY created_at DESC LIMIT $2`, spaceID, limit)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+
+	out := []model.AuditEvent{}
+	for rows.Next() {
+		var e model.AuditEvent
+		if err := rows.Scan(&e.ID, &e.SpaceID, &e.ActorID, &e.Action, &e.ResourceType, &e.ResourceID, &e.Result, &e.RequestID, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) InsertStateTransition(ctx context.Context, t model.StateTransition) error {
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO state_transition (space_id, resource_type, resource_id, from_state, to_state, actor_id)
+		VALUES ($1, $2, $3, $4, $5, $6)`,
+		t.SpaceID, t.ResourceType, t.ResourceID, t.FromState, t.ToState, t.ActorID)
+	return mapErr(err)
+}
+
+func (p *Postgres) ListStateTransitions(ctx context.Context, resourceType string, resourceID uuid.UUID) ([]model.StateTransition, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, space_id, resource_type, resource_id, from_state, to_state, actor_id, created_at
+		FROM state_transition WHERE resource_type = $1 AND resource_id = $2
+		ORDER BY created_at`, resourceType, resourceID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.StateTransition{}
+	for rows.Next() {
+		var t model.StateTransition
+		if err := rows.Scan(&t.ID, &t.SpaceID, &t.ResourceType, &t.ResourceID, &t.FromState, &t.ToState, &t.ActorID, &t.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+const projectColumns = `id, space_id, name, source_kind, repo_ref, dockerfile_path, target_id,
+	source_credential_id, registry_credential_id, image_repository, status, created_at, updated_at`
+
+func scanProject(row pgx.Row) (model.Project, error) {
+	var p model.Project
+	err := row.Scan(&p.ID, &p.SpaceID, &p.Name, &p.SourceKind, &p.RepoRef, &p.DockerfilePath,
+		&p.TargetID, &p.SourceCredentialID, &p.RegistryCredentialID, &p.ImageRepository,
+		&p.Status, &p.CreatedAt, &p.UpdatedAt)
+	return p, mapErr(err)
+}
+
+func (p *Postgres) CreateProject(ctx context.Context, project model.Project, sc model.SourceConnection) (model.Project, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return model.Project{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	row := tx.QueryRow(ctx, `
+		INSERT INTO project (id, space_id, name, source_kind, repo_ref, dockerfile_path, target_id,
+			source_credential_id, registry_credential_id, image_repository, status)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+		RETURNING `+projectColumns,
+		project.ID, project.SpaceID, project.Name, project.SourceKind, project.RepoRef,
+		project.DockerfilePath, project.TargetID, project.SourceCredentialID,
+		project.RegistryCredentialID, project.ImageRepository, project.Status)
+	created, err := scanProject(row)
+	if err != nil {
+		return model.Project{}, err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO source_connection (project_id, kind, endpoint, path, default_branch)
+		VALUES ($1,$2,$3,$4,$5)`,
+		project.ID, sc.Kind, sc.Endpoint, sc.Path, sc.DefaultBranch); err != nil {
+		return model.Project{}, mapErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.Project{}, err
+	}
+	return created, nil
+}
+
+func (p *Postgres) GetProject(ctx context.Context, spaceID, projectID uuid.UUID) (model.Project, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+projectColumns+` FROM project WHERE space_id=$1 AND id=$2`, spaceID, projectID)
+	return scanProject(row)
+}
+
+func (p *Postgres) ListProjects(ctx context.Context, spaceID uuid.UUID) ([]model.Project, error) {
+	rows, err := p.pool.Query(ctx, `SELECT `+projectColumns+` FROM project WHERE space_id=$1 ORDER BY created_at DESC`, spaceID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.Project{}
+	for rows.Next() {
+		project, err := scanProject(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, project)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) UpdateProjectValidated(ctx context.Context, projectID uuid.UUID, status string, validatedAt time.Time) (model.Project, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE project SET status=$2, updated_at=now() WHERE id=$1 RETURNING `+projectColumns, projectID, status)
+	project, err := scanProject(row)
+	if err != nil {
+		return model.Project{}, err
+	}
+	if _, err := p.pool.Exec(ctx, `
+		UPDATE source_connection SET last_validated_at=$2, updated_at=now() WHERE project_id=$1`, projectID, validatedAt); err != nil {
+		return model.Project{}, mapErr(err)
+	}
+	return project, nil
+}
+
+func (p *Postgres) GetSourceConnection(ctx context.Context, projectID uuid.UUID) (model.SourceConnection, error) {
+	var sc model.SourceConnection
+	err := p.pool.QueryRow(ctx, `
+		SELECT id, project_id, kind, endpoint, path, default_branch, last_validated_at, created_at, updated_at
+		FROM source_connection WHERE project_id=$1 ORDER BY created_at LIMIT 1`, projectID).
+		Scan(&sc.ID, &sc.ProjectID, &sc.Kind, &sc.Endpoint, &sc.Path, &sc.DefaultBranch, &sc.LastValidatedAt, &sc.CreatedAt, &sc.UpdatedAt)
+	return sc, mapErr(err)
+}
+
+const buildColumns = `id, space_id, project_id, commit_sha, snapshot_hash, ref, idempotency_key,
+	status, error_code, error_detail, config_json, build_args, snapshot_bytes, runner_id,
+	cancel_requested, lease_expires_at, started_at, finished_at, created_at, updated_at`
+
+func scanBuild(row pgx.Row) (model.Build, error) {
+	var b model.Build
+	var config, args []byte
+	err := row.Scan(&b.ID, &b.SpaceID, &b.ProjectID, &b.CommitSHA, &b.SnapshotHash, &b.Ref,
+		&b.IdempotencyKey, &b.Status, &b.ErrorCode, &b.ErrorDetail, &config, &args,
+		&b.SnapshotBytes, &b.RunnerID, &b.CancelRequested, &b.LeaseExpiresAt,
+		&b.StartedAt, &b.FinishedAt, &b.CreatedAt, &b.UpdatedAt)
+	if err != nil {
+		return model.Build{}, mapErr(err)
+	}
+	b.ConfigJSON = config
+	b.BuildArgs = args
+	return b, nil
+}
+
+func (p *Postgres) CreateBuild(ctx context.Context, b model.Build) (model.Build, bool, error) {
+	if len(b.ConfigJSON) == 0 {
+		b.ConfigJSON = json.RawMessage(`{}`)
+	}
+	if len(b.BuildArgs) == 0 {
+		b.BuildArgs = json.RawMessage(`{}`)
+	}
+	row := p.pool.QueryRow(ctx, `
+		INSERT INTO build (id, space_id, project_id, commit_sha, snapshot_hash, ref, idempotency_key,
+			status, config_json, build_args)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		ON CONFLICT (idempotency_key) DO NOTHING
+		RETURNING `+buildColumns,
+		b.ID, b.SpaceID, b.ProjectID, b.CommitSHA, b.SnapshotHash, b.Ref, b.IdempotencyKey,
+		b.Status, b.ConfigJSON, b.BuildArgs)
+	created, err := scanBuild(row)
+	if err == nil {
+		return created, false, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return model.Build{}, false, err
+	}
+	existing, err := p.GetBuildByIdempotencyKey(ctx, b.IdempotencyKey)
+	if err != nil {
+		return model.Build{}, false, err
+	}
+	return existing, true, nil
+}
+
+func (p *Postgres) GetBuild(ctx context.Context, buildID uuid.UUID) (model.Build, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+buildColumns+` FROM build WHERE id=$1`, buildID)
+	return scanBuild(row)
+}
+
+func (p *Postgres) GetBuildByIdempotencyKey(ctx context.Context, key string) (model.Build, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+buildColumns+` FROM build WHERE idempotency_key=$1`, key)
+	return scanBuild(row)
+}
+
+func (p *Postgres) ListBuildsByProject(ctx context.Context, projectID uuid.UUID, limit int) ([]model.Build, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, err := p.pool.Query(ctx, `SELECT `+buildColumns+` FROM build WHERE project_id=$1 ORDER BY created_at DESC LIMIT $2`, projectID, limit)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.Build{}
+	for rows.Next() {
+		b, err := scanBuild(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) ClaimBuild(ctx context.Context, runnerID string, lease time.Duration) (model.Build, bool, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE build
+		SET status='BUILDING', runner_id=$1, lease_expires_at=now() + make_interval(secs => $2),
+			started_at=COALESCE(started_at, now()), updated_at=now()
+		WHERE id = (
+			SELECT id FROM build WHERE status='QUEUED'
+			ORDER BY created_at
+			FOR UPDATE SKIP LOCKED
+			LIMIT 1
+		)
+		RETURNING `+buildColumns, runnerID, int(lease.Seconds()))
+	b, err := scanBuild(row)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return model.Build{}, false, nil
+		}
+		return model.Build{}, false, err
+	}
+	return b, true, nil
+}
+
+func (p *Postgres) UpdateBuildStatus(ctx context.Context, buildID uuid.UUID, from, to, errorCode, errorDetail string, finished bool) (model.Build, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE build SET status=$3, error_code=$4, error_detail=$5,
+			finished_at=CASE WHEN $6 THEN now() ELSE finished_at END,
+			lease_expires_at=CASE WHEN $6 THEN NULL ELSE lease_expires_at END,
+			updated_at=now()
+		WHERE id=$1 AND ($2='' OR status=$2)
+		RETURNING `+buildColumns,
+		buildID, from, to, errorCode, errorDetail, finished)
+	b, err := scanBuild(row)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return model.Build{}, store.ErrConflict
+		}
+		return model.Build{}, err
+	}
+	return b, nil
+}
+
+func (p *Postgres) UpdateBuildStage(ctx context.Context, buildID uuid.UUID, from, to string) (model.Build, error) {
+	return p.UpdateBuildStatus(ctx, buildID, from, to, "", "", false)
+}
+
+func (p *Postgres) UpdateBuildSnapshot(ctx context.Context, buildID uuid.UUID, snapshotHash string, size int64) error {
+	_, err := p.pool.Exec(ctx, `
+		UPDATE build SET snapshot_hash=COALESCE(NULLIF($2,''), snapshot_hash), snapshot_bytes=$3, updated_at=now()
+		WHERE id=$1`, buildID, snapshotHash, size)
+	return mapErr(err)
+}
+
+func (p *Postgres) SetBuildCanceled(ctx context.Context, buildID uuid.UUID) (model.Build, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE build SET cancel_requested=true,
+			status=CASE WHEN status='QUEUED' THEN 'FAILED' ELSE status END,
+			error_code=CASE WHEN status='QUEUED' THEN 'CANCELED' ELSE error_code END,
+			error_detail=CASE WHEN status='QUEUED' THEN 'build canceled before start' ELSE error_detail END,
+			finished_at=CASE WHEN status='QUEUED' THEN now() ELSE finished_at END,
+			updated_at=now()
+		WHERE id=$1
+		RETURNING `+buildColumns, buildID)
+	return scanBuild(row)
+}
+
+func (p *Postgres) HeartbeatBuild(ctx context.Context, buildID uuid.UUID, runnerID string, lease time.Duration) (bool, error) {
+	var cancel bool
+	err := p.pool.QueryRow(ctx, `
+		UPDATE build SET lease_expires_at=now() + make_interval(secs => $3), updated_at=now()
+		WHERE id=$1 AND runner_id=$2 AND status IN ('BUILDING','PUSHING')
+		RETURNING cancel_requested`, buildID, runnerID, int(lease.Seconds())).Scan(&cancel)
+	if err != nil {
+		return false, mapErr(err)
+	}
+	return cancel, nil
+}
+
+func (p *Postgres) AppendBuildLogs(ctx context.Context, buildID uuid.UUID, lines []string) error {
+	if len(lines) == 0 {
+		return nil
+	}
+	batch := &pgx.Batch{}
+	for _, line := range lines {
+		batch.Queue(`INSERT INTO build_log (build_id, line) VALUES ($1,$2)`, buildID, line)
+	}
+	results := p.pool.SendBatch(ctx, batch)
+	defer results.Close()
+	for range lines {
+		if _, err := results.Exec(); err != nil {
+			return mapErr(err)
+		}
+	}
+	return nil
+}
+
+func (p *Postgres) ListBuildLogs(ctx context.Context, buildID uuid.UUID, afterID int64, limit int) ([]model.BuildLog, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, build_id, line, created_at FROM build_log
+		WHERE build_id=$1 AND id>$2 ORDER BY id LIMIT $3`, buildID, afterID, limit)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.BuildLog{}
+	for rows.Next() {
+		var l model.BuildLog
+		if err := rows.Scan(&l.ID, &l.BuildID, &l.Line, &l.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) InsertImageArtifact(ctx context.Context, a model.ImageArtifact) (model.ImageArtifact, error) {
+	if len(a.Tags) == 0 && a.Tag != "" {
+		a.Tags = []string{a.Tag}
+	}
+	err := p.pool.QueryRow(ctx, `
+		INSERT INTO image_artifact (build_id, registry, repository, tag, tags, digest, size)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		RETURNING id, created_at`,
+		a.BuildID, a.Registry, a.Repository, a.Tag, a.Tags, a.Digest, a.Size).
+		Scan(&a.ID, &a.CreatedAt)
+	return a, mapErr(err)
+}
+
+func (p *Postgres) ListArtifactsByBuild(ctx context.Context, buildID uuid.UUID) ([]model.ImageArtifact, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, build_id, registry, repository, tag, tags, digest, size, created_at
+		FROM image_artifact WHERE build_id=$1 ORDER BY created_at DESC`, buildID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.ImageArtifact{}
+	for rows.Next() {
+		var a model.ImageArtifact
+		if err := rows.Scan(&a.ID, &a.BuildID, &a.Registry, &a.Repository, &a.Tag, &a.Tags, &a.Digest, &a.Size, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+var _ store.Store = (*Postgres)(nil)
+
+// ---- M2：AppSpec / DeployPlan ----
+
+const deploymentSpecColumns = `id, space_id, project_id, image_artifact_id, revision, app_spec_json,
+	app_spec_hash, evidence_json, evidence_hash, validation_json, status, ai_provider, ai_model,
+	created_by, created_at, updated_at`
+
+func scanDeploymentSpec(row pgx.Row) (model.DeploymentSpec, error) {
+	var s model.DeploymentSpec
+	var appSpec, evidence, validation []byte
+	err := row.Scan(&s.ID, &s.SpaceID, &s.ProjectID, &s.ImageArtifactID, &s.Revision, &appSpec,
+		&s.AppSpecHash, &evidence, &s.EvidenceHash, &validation, &s.Status, &s.AIProvider, &s.AIModel,
+		&s.CreatedBy, &s.CreatedAt, &s.UpdatedAt)
+	if err != nil {
+		return model.DeploymentSpec{}, mapErr(err)
+	}
+	s.AppSpecJSON = appSpec
+	s.EvidenceJSON = evidence
+	s.ValidationJSON = validation
+	return s, nil
+}
+
+func (p *Postgres) CreateDeploymentSpec(ctx context.Context, spec model.DeploymentSpec) (model.DeploymentSpec, error) {
+	if len(spec.AppSpecJSON) == 0 {
+		spec.AppSpecJSON = json.RawMessage(`{}`)
+	}
+	if len(spec.EvidenceJSON) == 0 {
+		spec.EvidenceJSON = json.RawMessage(`{}`)
+	}
+	if len(spec.ValidationJSON) == 0 {
+		spec.ValidationJSON = json.RawMessage(`{}`)
+	}
+	row := p.pool.QueryRow(ctx, `
+		INSERT INTO deployment_spec (space_id, project_id, image_artifact_id, revision, app_spec_json,
+			app_spec_hash, evidence_json, evidence_hash, validation_json, status, ai_provider, ai_model, created_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		RETURNING `+deploymentSpecColumns,
+		spec.SpaceID, spec.ProjectID, spec.ImageArtifactID, spec.Revision, spec.AppSpecJSON,
+		spec.AppSpecHash, spec.EvidenceJSON, spec.EvidenceHash, spec.ValidationJSON, spec.Status,
+		spec.AIProvider, spec.AIModel, spec.CreatedBy)
+	return scanDeploymentSpec(row)
+}
+
+func (p *Postgres) GetDeploymentSpec(ctx context.Context, specID uuid.UUID) (model.DeploymentSpec, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+deploymentSpecColumns+` FROM deployment_spec WHERE id=$1`, specID)
+	return scanDeploymentSpec(row)
+}
+
+func (p *Postgres) LatestDeploymentSpec(ctx context.Context, projectID uuid.UUID) (model.DeploymentSpec, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+deploymentSpecColumns+`
+		FROM deployment_spec WHERE project_id=$1 ORDER BY revision DESC LIMIT 1`, projectID)
+	return scanDeploymentSpec(row)
+}
+
+func (p *Postgres) UpdateDeploymentSpec(ctx context.Context, spec model.DeploymentSpec) (model.DeploymentSpec, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE deployment_spec
+		SET app_spec_json=$2, app_spec_hash=$3, evidence_json=$4, evidence_hash=$5,
+			validation_json=$6, status=$7, ai_provider=$8, ai_model=$9, updated_at=now()
+		WHERE id=$1
+		RETURNING `+deploymentSpecColumns,
+		spec.ID, spec.AppSpecJSON, spec.AppSpecHash, spec.EvidenceJSON, spec.EvidenceHash,
+		spec.ValidationJSON, spec.Status, spec.AIProvider, spec.AIModel)
+	return scanDeploymentSpec(row)
+}
+
+func (p *Postgres) SupersedeOpenSpecs(ctx context.Context, projectID, keepID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := p.pool.Query(ctx, `
+		UPDATE deployment_spec SET status='SUPERSEDED', updated_at=now()
+		WHERE project_id=$1 AND id<>$2 AND status IN ('DRAFT','NEEDS_INPUT','PENDING_CONFIRM','CONFIRMED')
+		RETURNING id`, projectID, keepID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+const deployPlanColumns = `id, space_id, spec_id, plan_hash, app_spec_hash, image_digest, target_id,
+	namespace, ingress_host, manifest_yaml, manifest_hash, diff_yaml, expires_at, used_at,
+	invalidated_at, invalidated_reason, confirmed_by, created_at`
+
+const deployPlanColumnsQualified = `dp.id, dp.space_id, dp.spec_id, dp.plan_hash, dp.app_spec_hash,
+	dp.image_digest, dp.target_id, dp.namespace, dp.ingress_host, dp.manifest_yaml, dp.manifest_hash,
+	dp.diff_yaml, dp.expires_at, dp.used_at, dp.invalidated_at, dp.invalidated_reason,
+	dp.confirmed_by, dp.created_at`
+
+func scanDeployPlan(row pgx.Row) (model.DeployPlan, error) {
+	var p model.DeployPlan
+	err := row.Scan(&p.ID, &p.SpaceID, &p.SpecID, &p.PlanHash, &p.AppSpecHash, &p.ImageDigest, &p.TargetID,
+		&p.Namespace, &p.IngressHost, &p.ManifestYAML, &p.ManifestHash, &p.DiffYAML, &p.ExpiresAt, &p.UsedAt,
+		&p.InvalidatedAt, &p.InvalidatedReason, &p.ConfirmedBy, &p.CreatedAt)
+	if err != nil {
+		return model.DeployPlan{}, mapErr(err)
+	}
+	return p, nil
+}
+
+func (p *Postgres) CreateDeployPlan(ctx context.Context, plan model.DeployPlan) (model.DeployPlan, error) {
+	row := p.pool.QueryRow(ctx, `
+		INSERT INTO deploy_plan (space_id, spec_id, plan_hash, app_spec_hash, image_digest, target_id,
+			namespace, ingress_host, manifest_yaml, manifest_hash, diff_yaml, expires_at, confirmed_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		RETURNING `+deployPlanColumns,
+		plan.SpaceID, plan.SpecID, plan.PlanHash, plan.AppSpecHash, plan.ImageDigest, plan.TargetID,
+		plan.Namespace, plan.IngressHost, plan.ManifestYAML, plan.ManifestHash, plan.DiffYAML,
+		plan.ExpiresAt, plan.ConfirmedBy)
+	return scanDeployPlan(row)
+}
+
+func (p *Postgres) GetDeployPlanByHash(ctx context.Context, planHash string) (model.DeployPlan, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+deployPlanColumns+` FROM deploy_plan WHERE plan_hash=$1`, planHash)
+	return scanDeployPlan(row)
+}
+
+func (p *Postgres) GetLatestPlanForProject(ctx context.Context, projectID, targetID uuid.UUID, namespace string) (model.DeployPlan, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+deployPlanColumnsQualified+`
+		FROM deploy_plan dp JOIN deployment_spec ds ON ds.id = dp.spec_id
+		WHERE ds.project_id=$1 AND dp.target_id=$2 AND dp.namespace=$3
+		ORDER BY dp.created_at DESC LIMIT 1`, projectID, targetID, namespace)
+	return scanDeployPlan(row)
+}
+
+func (p *Postgres) InvalidateOpenPlansForSpec(ctx context.Context, specID uuid.UUID, reason string) (int, error) {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE deploy_plan
+		SET invalidated_at=now(), invalidated_reason=$2
+		WHERE spec_id=$1 AND invalidated_at IS NULL AND used_at IS NULL`, specID, reason)
+	if err != nil {
+		return 0, mapErr(err)
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+func (p *Postgres) ListPlanHosts(ctx context.Context, spaceID, targetID uuid.UUID, namespace string, excludeProjectID uuid.UUID) ([]string, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT DISTINCT dp.ingress_host
+		FROM deploy_plan dp JOIN deployment_spec ds ON ds.id = dp.spec_id
+		WHERE dp.space_id=$1 AND dp.target_id=$2 AND dp.namespace=$3
+			AND dp.ingress_host <> '' AND dp.invalidated_at IS NULL AND ds.project_id <> $4
+		ORDER BY dp.ingress_host`, spaceID, targetID, namespace, excludeProjectID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var host string
+		if err := rows.Scan(&host); err != nil {
+			return nil, err
+		}
+		out = append(out, host)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) GetImageArtifact(ctx context.Context, artifactID uuid.UUID) (model.ImageArtifact, error) {
+	var a model.ImageArtifact
+	err := p.pool.QueryRow(ctx, `
+		SELECT id, build_id, registry, repository, tag, tags, digest, size, created_at
+		FROM image_artifact WHERE id=$1`, artifactID).
+		Scan(&a.ID, &a.BuildID, &a.Registry, &a.Repository, &a.Tag, &a.Tags, &a.Digest, &a.Size, &a.CreatedAt)
+	return a, mapErr(err)
+}
+
+func (p *Postgres) LatestSucceededBuild(ctx context.Context, projectID uuid.UUID) (model.Build, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+buildColumns+`
+		FROM build WHERE project_id=$1 AND status='SUCCEEDED'
+		ORDER BY created_at DESC LIMIT 1`, projectID)
+	return scanBuild(row)
+}
+
+// ---- M3：Deployment / DeploymentEvent ----
+
+func (p *Postgres) UseDeployPlan(ctx context.Context, planID uuid.UUID) (bool, error) {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE deploy_plan SET used_at = now()
+		WHERE id = $1 AND used_at IS NULL`, planID)
+	if err != nil {
+		return false, mapErr(err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+const deploymentColumns = `id, space_id, project_id, spec_id, plan_id, plan_hash, target_id,
+	namespace, app_name, revision, image_digest, status, error_code, error_detail,
+	app_spec_json, manifest_yaml, health_result, log_ref, rollback_of, started_at,
+	finished_at, created_at, updated_at`
+
+func scanDeployment(row pgx.Row) (model.Deployment, error) {
+	var d model.Deployment
+	var appSpec, health []byte
+	err := row.Scan(&d.ID, &d.SpaceID, &d.ProjectID, &d.SpecID, &d.PlanID, &d.PlanHash, &d.TargetID,
+		&d.Namespace, &d.AppName, &d.Revision, &d.ImageDigest, &d.Status, &d.ErrorCode, &d.ErrorDetail,
+		&appSpec, &d.ManifestYAML, &health, &d.LogRef, &d.RollbackOf, &d.StartedAt, &d.FinishedAt,
+		&d.CreatedAt, &d.UpdatedAt)
+	if err != nil {
+		return model.Deployment{}, mapErr(err)
+	}
+	d.AppSpecJSON = appSpec
+	d.HealthResult = health
+	return d, nil
+}
+
+func (p *Postgres) CreateDeployment(ctx context.Context, d model.Deployment) (model.Deployment, error) {
+	if len(d.AppSpecJSON) == 0 {
+		d.AppSpecJSON = json.RawMessage(`{}`)
+	}
+	if len(d.HealthResult) == 0 {
+		d.HealthResult = json.RawMessage(`{}`)
+	}
+	row := p.pool.QueryRow(ctx, `
+		INSERT INTO deployment (space_id, project_id, spec_id, plan_id, plan_hash, target_id,
+			namespace, app_name, revision, image_digest, status, error_code, error_detail,
+			app_spec_json, manifest_yaml, health_result, log_ref, rollback_of)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+		RETURNING `+deploymentColumns,
+		d.SpaceID, d.ProjectID, d.SpecID, d.PlanID, d.PlanHash, d.TargetID, d.Namespace, d.AppName,
+		d.Revision, d.ImageDigest, d.Status, d.ErrorCode, d.ErrorDetail, d.AppSpecJSON, d.ManifestYAML,
+		d.HealthResult, d.LogRef, d.RollbackOf)
+	return scanDeployment(row)
+}
+
+func (p *Postgres) GetDeployment(ctx context.Context, deploymentID uuid.UUID) (model.Deployment, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+deploymentColumns+` FROM deployment WHERE id = $1`, deploymentID)
+	return scanDeployment(row)
+}
+
+func (p *Postgres) ListDeploymentsByProject(ctx context.Context, projectID uuid.UUID, limit int) ([]model.Deployment, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := p.pool.Query(ctx, `SELECT `+deploymentColumns+`
+		FROM deployment WHERE project_id = $1 ORDER BY created_at DESC LIMIT $2`, projectID, limit)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.Deployment{}
+	for rows.Next() {
+		item, err := scanDeployment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) NextRevision(ctx context.Context, targetID uuid.UUID, namespace, appName string) (int, error) {
+	var revision int
+	err := p.pool.QueryRow(ctx, `
+		SELECT COALESCE(MAX(revision), 0) + 1 FROM deployment
+		WHERE target_id = $1 AND namespace = $2 AND app_name = $3`, targetID, namespace, appName).Scan(&revision)
+	return revision, mapErr(err)
+}
+
+func (p *Postgres) UpdateDeploymentStatus(ctx context.Context, deploymentID uuid.UUID, from, to, errorCode, errorDetail string, health json.RawMessage, started, finished bool) (model.Deployment, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE deployment
+		SET status = $3,
+			error_code = $4,
+			error_detail = $5,
+			health_result = COALESCE($6, health_result),
+			started_at = CASE WHEN $7 THEN now() ELSE started_at END,
+			finished_at = CASE WHEN $8 THEN now() ELSE finished_at END,
+			updated_at = now()
+		WHERE id = $1 AND status = $2
+		RETURNING `+deploymentColumns,
+		deploymentID, from, to, errorCode, errorDetail, health, started, finished)
+	return scanDeployment(row)
+}
+
+func (p *Postgres) LatestSuccessfulDeployment(ctx context.Context, targetID uuid.UUID, namespace, appName string, beforeRevision int) (model.Deployment, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+deploymentColumns+`
+		FROM deployment
+		WHERE target_id = $1 AND namespace = $2 AND app_name = $3
+			AND status = 'SUCCEEDED' AND revision < $4
+		ORDER BY revision DESC LIMIT 1`, targetID, namespace, appName, beforeRevision)
+	return scanDeployment(row)
+}
+
+func (p *Postgres) AppendDeploymentEvent(ctx context.Context, event model.DeploymentEvent) (model.DeploymentEvent, error) {
+	row := p.pool.QueryRow(ctx, `
+		INSERT INTO deployment_event (deployment_id, phase, message)
+		VALUES ($1, $2, $3)
+		RETURNING id, deployment_id, phase, message, created_at`,
+		event.DeploymentID, event.Phase, event.Message)
+	var out model.DeploymentEvent
+	err := row.Scan(&out.ID, &out.DeploymentID, &out.Phase, &out.Message, &out.CreatedAt)
+	return out, mapErr(err)
+}
+
+func (p *Postgres) ListDeploymentEvents(ctx context.Context, deploymentID uuid.UUID, afterID int64, limit int) ([]model.DeploymentEvent, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, deployment_id, phase, message, created_at
+		FROM deployment_event WHERE deployment_id = $1 AND id > $2
+		ORDER BY id LIMIT $3`, deploymentID, afterID, limit)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.DeploymentEvent{}
+	for rows.Next() {
+		var event model.DeploymentEvent
+		if err := rows.Scan(&event.ID, &event.DeploymentID, &event.Phase, &event.Message, &event.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, event)
+	}
+	return out, rows.Err()
+}

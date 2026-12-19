@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package source
+
+import (
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+type gitlabPayload struct {
+	Token string `json:"token"`
+}
+
+type gitlabProvider struct {
+	apiBase string
+	repo    string
+	token   string
+	client  *http.Client
+}
+
+func newGitLab(cfg Config) (Provider, error) {
+	endpoint := trimEndpoint(cfg.Endpoint, "")
+	if endpoint == "" {
+		return nil, NewError(CodeInvalidConfig, "自建 GitLab 必须提供 endpoint")
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		return nil, NewError(CodeInvalidConfig, "GitLab endpoint 不是合法 URL")
+	}
+	// 凭证经控制面转发，除本机调试外必须使用 HTTPS。
+	if u.Scheme != "https" && !isLoopbackHost(u.Hostname()) {
+		return nil, NewError(CodeInvalidConfig, "GitLab endpoint 必须使用 HTTPS（本机调试除外）")
+	}
+	var p gitlabPayload
+	if len(cfg.Credential) > 0 {
+		if err := json.Unmarshal(cfg.Credential, &p); err != nil {
+			return nil, NewError(CodeInvalidConfig, "GitLab 凭证不是合法 JSON")
+		}
+	}
+	if strings.TrimSpace(p.Token) == "" {
+		return nil, NewError(CodeInvalidConfig, "GitLab 凭证缺少 token")
+	}
+	repo := strings.TrimSpace(cfg.RepoRef)
+	if u, err := url.Parse(repo); err == nil && u.Host != "" {
+		repo = strings.TrimPrefix(u.Path, "/")
+	}
+	repo = strings.TrimSuffix(strings.Trim(repo, "/"), ".git")
+	if repo == "" {
+		return nil, NewError(CodeInvalidConfig, "GitLab repo_ref 不能为空")
+	}
+	return &gitlabProvider{
+		apiBase: endpoint + "/api/v4",
+		repo:    url.PathEscape(repo),
+		token:   p.Token,
+		client:  &http.Client{Timeout: 90 * time.Second},
+	}, nil
+}
+
+func (g *gitlabProvider) Close() error { return nil }
+
+func (g *gitlabProvider) do(ctx context.Context, path string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.apiBase+path, nil)
+	if err != nil {
+		return nil, NewError(CodeInvalidConfig, err.Error())
+	}
+	req.Header.Set("PRIVATE-TOKEN", g.token)
+	req.Header.Set("Accept", "application/json")
+	resp, err := g.client.Do(req)
+	if err != nil {
+		return nil, NewError(CodeUnreachable, "GitLab API 不可达: "+err.Error())
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return resp, nil
+	}
+	resp.Body.Close()
+	return nil, gitlabStatusError(resp.StatusCode, "GitLab API")
+}
+
+func gitlabStatusError(status int, action string) error {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return NewError(CodeAuthFailed, action+"失败：PAT 无效或无权限")
+	case http.StatusNotFound:
+		return NewError(CodePathNotFound, action+"失败：项目或路径不存在")
+	default:
+		return NewError(CodeUnreachable, fmt.Sprintf("%s失败：HTTP %d", action, status))
+	}
+}
+
+func (g *gitlabProvider) ListRefs(ctx context.Context) ([]string, error) {
+	resp, err := g.do(ctx, "/projects/"+g.repo+"/repository/branches?per_page=100")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var branches []struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&branches); err != nil {
+		return nil, NewError(CodeUnreachable, "解析 GitLab 分支失败")
+	}
+	refs := make([]string, 0, len(branches))
+	for _, b := range branches {
+		refs = append(refs, b.Name)
+	}
+	return refs, nil
+}
+
+func (g *gitlabProvider) ResolveRef(ctx context.Context, ref string) (string, error) {
+	resp, err := g.do(ctx, "/projects/"+g.repo+"/repository/commits/"+url.PathEscape(ref))
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var commit struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&commit); err != nil || commit.ID == "" {
+		return "", NewError(CodeUnreachable, "解析 GitLab commit 失败")
+	}
+	return commit.ID, nil
+}
+
+func (g *gitlabProvider) DetectDockerfile(ctx context.Context, ref, dockerfilePath string) (bool, error) {
+	path := "/projects/" + g.repo + "/repository/files/" + url.PathEscape(strings.TrimPrefix(dockerfilePath, "/")) +
+		"?ref=" + url.QueryEscape(ref)
+	resp, err := g.do(ctx, path)
+	if err != nil {
+		if e := AsError(err); e.Code == CodePathNotFound {
+			return false, nil
+		}
+		return false, err
+	}
+	resp.Body.Close()
+	return true, nil
+}
+
+func (g *gitlabProvider) OpenSnapshot(ctx context.Context, commit string) (io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		g.apiBase+"/projects/"+g.repo+"/repository/archive.tar.gz?sha="+url.QueryEscape(commit), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("PRIVATE-TOKEN", g.token)
+	resp, err := g.client.Do(req)
+	if err != nil {
+		return nil, NewError(CodeUnreachable, "下载 GitLab 快照失败: "+err.Error())
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		resp.Body.Close()
+		return nil, gitlabStatusError(resp.StatusCode, "下载 GitLab 快照")
+	}
+	zr, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		resp.Body.Close()
+		return nil, NewError(CodeUnreachable, "GitLab 快照不是 gzip")
+	}
+	return &gzipReadCloser{Reader: zr, closers: []io.Closer{zr, resp.Body}}, nil
+}
