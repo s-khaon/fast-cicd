@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# 外部托管 PostgreSQL 示例：不部署内置数据库。
+# 密码通过外部 Secret 或 helm --set 注入，禁止写入版本库。
+
+postgres:
+  enabled: false
+
+externalDatabase:
+  url: "postgres://fastcicd:<CHANGE_ME_DB_PASSWORD>@db.example.com:5432/fastcicd?sslmode=require"
+
+secrets:
+  existingSecret: fast-cicd-app
+
+image:
+  repository: registry.example.com/fast-cicd/fast-cicd
+  tag: "0.1.0"
+
+runner:
+  mode: internal
+  image:
+    repository: registry.example.com/fast-cicd/fast-cicd-runner
+    tag: "0.1.0"
+
+ingress:
+  enabled: true
+  className: traefik
+  host: fast-cicd.example.com

@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# 最小可用安装：内置 PostgreSQL + 内置 Runner + Traefik Ingress。
+# 使用前替换 image.repository 为你的镜像仓库；host 必须是保留域名或你的真实域名。
+
+image:
+  repository: registry.example.com/fast-cicd/fast-cicd
+  tag: "0.1.0"
+
+runner:
+  mode: internal
+  image:
+    repository: registry.example.com/fast-cicd/fast-cicd-runner
+    tag: "0.1.0"
+
+config:
+  addr: ":8080"
+  cookieSecure: true
+  bootstrapEmail: admin@example.com
+  # 演示环境可设为 true；生产必须为 false。
+  deployDryRun: false
+
+postgres:
+  enabled: true
+  storage: 8Gi
+  storageClassName: local-path
+
+ingress:
+  enabled: true
+  className: traefik
+  host: fast-cicd.example.com

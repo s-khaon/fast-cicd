@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+# 离线/受限网络示例：镜像与依赖走内网镜像源与代理。
+# 地址均为保留域名/文档网段，使用前替换为你的真实地址。
+
+image:
+  repository: registry.example.com/fast-cicd/fast-cicd
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+runner:
+  mode: internal
+  image:
+    repository: registry.example.com/fast-cicd/fast-cicd-runner
+    tag: "0.1.0"
+  env:
+    httpProxy: http://proxy.example.com:3128
+    httpsProxy: http://proxy.example.com:3128
+    noProxy: localhost,127.0.0.1,.svc,.cluster.local,registry.example.com
+  mirrors:
+    docker.io:
+      - https://mirror.example.com
+    ghcr.io:
+      - https://mirror.example.com
+
+postgres:
+  enabled: true
+  storage: 8Gi
+  storageClassName: local-path
+
+ingress:
+  enabled: true
+  className: traefik
+  host: fast-cicd.example.com

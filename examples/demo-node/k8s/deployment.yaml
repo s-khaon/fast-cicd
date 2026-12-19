@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0
+# 演示用「残缺」清单：image 只有 tag、没有 digest，缺少 requests/limits、readiness/liveness
+# 与部分环境变量值。fast-cicd 会从 Dockerfile 与 .env.example 抽取证据并让用户确认补全。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-node
+  labels:
+    app: demo-node
+spec:
+  selector:
+    matchLabels:
+      app: demo-node
+  template:
+    metadata:
+      labels:
+        app: demo-node
+    spec:
+      containers:
+        - name: app
+          image: demo-node:latest
+          ports:
+            - containerPort: 3000
+          env:
+            - name: APP_VERSION
+              value: ""
+            - name: GREETING
+              value: ""

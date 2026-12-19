@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+
+	"github.com/google/uuid"
+
+	"github.com/fast-cicd/fast-cicd/internal/crypto"
+	"github.com/fast-cicd/fast-cicd/internal/kube"
+	"github.com/fast-cicd/fast-cicd/internal/model"
+)
+
+type createCredentialRequest struct {
+	Type        string          `json:"type"`
+	Visibility  string          `json:"visibility"`
+	AllowedUses []string        `json:"allowed_uses"`
+	Payload     json.RawMessage `json:"payload"`
+}
+
+var allowedCredentialTypes = map[string]bool{
+	model.CredentialKubeconfig:  true,
+	model.CredentialSAToken:     true,
+	model.CredentialGit:         true,
+	model.CredentialGitLab:      true,
+	model.CredentialSSH:         true,
+	model.CredentialRegistry:    true,
+	model.CredentialBuildSecret: true,
+}
+
+var credentialDefaultUses = map[string][]string{
+	model.CredentialGit:         {"git_read"},
+	model.CredentialGitLab:      {"git_read"},
+	model.CredentialSSH:         {"ssh_read"},
+	model.CredentialRegistry:    {"registry_push"},
+	model.CredentialKubeconfig:  {"kube_deploy"},
+	model.CredentialSAToken:     {"kube_deploy"},
+	model.CredentialBuildSecret: {"build_secret"},
+}
+
+func allowedUsesFor(credType string) map[string]bool {
+	out := map[string]bool{}
+	for _, use := range credentialDefaultUses[credType] {
+		out[use] = true
+	}
+	return out
+}
+
+func credentialAAD(spaceID, credentialID uuid.UUID) string {
+	return spaceID.String() + ":" + credentialID.String()
+}
+
+func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) {
+	sid, ok := pathUUID(w, r, "sid", "资源不存在")
+	if !ok {
+		return
+	}
+	var req createCredentialRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if len(req.Payload) == 0 {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "payload 不能为空")
+		return
+	}
+
+	credType := strings.TrimSpace(req.Type)
+	if credType == model.CredentialKubeconfig || credType == model.CredentialSAToken || credType == "" {
+		payload, err := kube.ParseAuthPayload(req.Payload)
+		if err != nil {
+			s.writeKubeError(w, r, err)
+			return
+		}
+		if credType == "" {
+			credType = payload.AuthType
+		}
+		if credType != payload.AuthType {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "type 与 payload.auth_type 不一致")
+			return
+		}
+	}
+	if !allowedCredentialTypes[credType] {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "不支持的凭证类型")
+		return
+	}
+	visibility := req.Visibility
+	if visibility == "" {
+		visibility = "space"
+	}
+	if visibility != "space" && visibility != "private" {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "visibility 必须是 space 或 private")
+		return
+	}
+	allowedUses := req.AllowedUses
+	if len(allowedUses) == 0 {
+		allowedUses = credentialDefaultUses[credType]
+	}
+	permitted := allowedUsesFor(credType)
+	for _, use := range allowedUses {
+		if !permitted[use] {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "凭证类型不允许用途: "+use)
+			return
+		}
+	}
+	if credType == model.CredentialBuildSecret {
+		var p struct {
+			Value string `json:"value"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil || p.Value == "" {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "build_secret 凭证 payload 需要非空 value")
+			return
+		}
+	}
+
+	user := userFrom(r.Context())
+	credID := uuid.New()
+	enc, err := s.enc.Encrypt(req.Payload, credentialAAD(sid, credID))
+	if err != nil {
+		s.log.Error("encrypt credential failed", "error", err)
+		writeError(w, r, http.StatusInternalServerError, CodeInternal, "凭证加密失败")
+		return
+	}
+
+	cred, err := s.store.CreateCredential(r.Context(), model.Credential{
+		ID:          credID,
+		SpaceID:     sid,
+		OwnerUserID: user.ID,
+		Visibility:  visibility,
+		Type:        credType,
+		AllowedUses: allowedUses,
+		PayloadEnc:  enc,
+		Fingerprint: crypto.Fingerprint(req.Payload),
+	})
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	s.audit(r, &sid, "credential.create", "credential", cred.ID.String(), "SUCCESS")
+	writeJSON(w, http.StatusCreated, cred)
+}
+
+func (s *Server) handleListCredentials(w http.ResponseWriter, r *http.Request) {
+	sid, ok := pathUUID(w, r, "sid", "资源不存在")
+	if !ok {
+		return
+	}
+	items, err := s.store.ListCredentials(r.Context(), sid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	user := userFrom(r.Context())
+	filtered := make([]model.Credential, 0, len(items))
+	for _, item := range items {
+		// private 凭证只对创建者可见。
+		if item.Visibility == "private" && item.OwnerUserID != user.ID {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": filtered})
+}
+
+func (s *Server) handleRevokeCredential(w http.ResponseWriter, r *http.Request) {
+	sid, ok := pathUUID(w, r, "sid", "资源不存在")
+	if !ok {
+		return
+	}
+	cid, ok := pathUUID(w, r, "cid", "资源不存在")
+	if !ok {
+		return
+	}
+	if err := s.store.RevokeCredential(r.Context(), sid, cid); err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	s.audit(r, &sid, "credential.revoke", "credential", cid.String(), "SUCCESS")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
+}
