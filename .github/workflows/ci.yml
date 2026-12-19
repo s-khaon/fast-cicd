@@ -86,7 +86,10 @@ jobs:
       - name: kustomize build
         run: kubectl kustomize deploy/kustomize >/dev/null
 
+  # 仅在 PR 上做 Dockerfile 冒烟构建；普通分支 push 不再编译镜像，
+  # 镜像的编译与推送统一由 release.yml（仅 tag 触发）负责。
   image:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
