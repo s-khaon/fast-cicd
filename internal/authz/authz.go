@@ -140,7 +140,7 @@ var Catalog = []Group{
 		{RunnerManage, "管理 runner", ""},
 	}},
 	{Key: "audit", Label: "审计", Permissions: []PermissionDef{
-		{AuditRead, "查看审计事件", ""},
+		{AuditRead, "查看/导出审计事件", "查看审计事件并按时间范围导出 CSV"},
 	}},
 }
 

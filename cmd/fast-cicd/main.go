@@ -25,7 +25,9 @@ import (
 	"github.com/fast-cicd/fast-cicd/internal/deploy"
 	"github.com/fast-cicd/fast-cicd/internal/kube"
 	"github.com/fast-cicd/fast-cicd/internal/model"
+	"github.com/fast-cicd/fast-cicd/internal/retention"
 	"github.com/fast-cicd/fast-cicd/internal/selfmanage/lite"
+	"github.com/fast-cicd/fast-cicd/internal/settings"
 	"github.com/fast-cicd/fast-cicd/internal/store"
 	"github.com/fast-cicd/fast-cicd/internal/store/postgres"
 )
@@ -68,8 +70,13 @@ func main() {
 		if code != 0 {
 			os.Exit(code)
 		}
+	case "maintenance":
+		if err := runMaintenance(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "fast-cicd maintenance:", err)
+			os.Exit(1)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "usage: fast-cicd [serve|migrate|version|deploy-check|self-upgrade]\n")
+		fmt.Fprintf(os.Stderr, "usage: fast-cicd [serve|migrate|version|deploy-check|self-upgrade|maintenance]\n")
 		os.Exit(2)
 	}
 }
@@ -132,6 +139,215 @@ func runDeployCheck(args []string) error {
 	body, _ := json.MarshalIndent(result, "", "  ")
 	fmt.Println(string(body))
 	return nil
+}
+
+// maintenanceStage 描述一类数据的保留期清理结果。
+type maintenanceStage struct {
+	Days    int    `json:"days"`
+	Cutoff  string `json:"cutoff,omitempty"`
+	Matched int64  `json:"matched,omitempty"`
+	Deleted int64  `json:"deleted"`
+	Oldest  string `json:"oldest,omitempty"`
+	Newest  string `json:"newest,omitempty"`
+}
+
+type maintenanceReport struct {
+	DryRun   bool             `json:"dry_run"`
+	Actor    string           `json:"actor"`
+	Audit    maintenanceStage `json:"audit"`
+	BuildLog maintenanceStage `json:"build_log"`
+}
+
+type retentionPurgeDetail struct {
+	Deleted int64  `json:"deleted"`
+	Oldest  string `json:"oldest"`
+	Newest  string `json:"newest"`
+	Before  string `json:"before"`
+	Days    int    `json:"days"`
+	Actor   string `json:"actor"`
+}
+
+// runMaintenance 按系统配置的保留期清理 audit_event 与 build_log。
+// 审计清理在删除的同一事务内写入审计留痕；0 天表示不清理。
+func runMaintenance(args []string) error {
+	fs := flag.NewFlagSet("maintenance", flag.ContinueOnError)
+	dbURL := fs.String("database-url", os.Getenv("FAST_CICD_DATABASE_URL"), "数据库连接串")
+	auditDays := fs.Int("audit-days", -1, "覆盖 retention.audit_days；0 表示不清理")
+	buildLogDays := fs.Int("build-log-days", -1, "覆盖 retention.build_log_days；0 表示不清理")
+	dryRun := fs.Bool("dry-run", false, "只统计将清理的行数，不删除")
+	actorFlag := fs.String("actor", "", "执行者标识，默认 cli:<当前系统用户>")
+	actorEmail := fs.String("actor-email", "", "可选：关联平台用户邮箱，作为审计 actor_id")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *dbURL == "" {
+		return errors.New("FAST_CICD_DATABASE_URL 或 --database-url 未配置")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	st, err := postgres.New(ctx, *dbURL)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	// 维护命令只读取非 secret 的 retention.* 设置，因此不需要加密器。
+	settingSvc := settings.New(st, nil, nil)
+	if *auditDays < 0 {
+		*auditDays, err = settingSvc.Int(ctx, settings.KeyRetentionAuditDays)
+		if err != nil {
+			return fmt.Errorf("读取 %s 失败: %w", settings.KeyRetentionAuditDays, err)
+		}
+	}
+	if *buildLogDays < 0 {
+		*buildLogDays, err = settingSvc.Int(ctx, settings.KeyRetentionBuildLogDays)
+		if err != nil {
+			return fmt.Errorf("读取 %s 失败: %w", settings.KeyRetentionBuildLogDays, err)
+		}
+	}
+	if err := retention.ValidateDays(*auditDays); err != nil {
+		return fmt.Errorf("审计保留期: %w", err)
+	}
+	if err := retention.ValidateDays(*buildLogDays); err != nil {
+		return fmt.Errorf("构建日志保留期: %w", err)
+	}
+
+	actor := strings.TrimSpace(*actorFlag)
+	if actor == "" {
+		actor = "cli:" + defaultOSUser()
+	}
+	if len(actor) > 200 {
+		actor = actor[:200]
+	}
+	var actorID *uuid.UUID
+	if email := strings.ToLower(strings.TrimSpace(*actorEmail)); email != "" {
+		user, err := st.GetUserByEmail(ctx, email)
+		if err != nil {
+			return fmt.Errorf("关联审计执行者失败: %w", err)
+		}
+		actorID = &user.ID
+		actor = user.Email
+	}
+
+	now := time.Now().UTC()
+	auditCutoff, auditOn := retention.Cutoff(now, *auditDays)
+	buildCutoff, buildOn := retention.Cutoff(now, *buildLogDays)
+	report := maintenanceReport{
+		DryRun: *dryRun,
+		Actor:  actor,
+		Audit:  maintenanceStage{Days: *auditDays},
+		BuildLog: maintenanceStage{
+			Days: *buildLogDays,
+		},
+	}
+	if auditOn {
+		report.Audit.Cutoff = auditCutoff.Format(time.RFC3339)
+	}
+	if buildOn {
+		report.BuildLog.Cutoff = buildCutoff.Format(time.RFC3339)
+	}
+
+	if *dryRun {
+		if auditOn {
+			n, err := st.CountAuditEventsBefore(ctx, auditCutoff)
+			if err != nil {
+				return fmt.Errorf("统计审计事件失败: %w", err)
+			}
+			report.Audit.Matched = n
+		}
+		if buildOn {
+			n, err := st.CountBuildLogsBefore(ctx, buildCutoff)
+			if err != nil {
+				return fmt.Errorf("统计构建日志失败: %w", err)
+			}
+			report.BuildLog.Matched = n
+		}
+		return printMaintenanceReport(report)
+	}
+
+	if auditOn {
+		stats, err := st.PurgeAuditEventsBefore(ctx, auditCutoff, func(stats store.PurgeStats) model.AuditEvent {
+			detail := retentionPurgeDetail{
+				Deleted: stats.Deleted,
+				Oldest:  stats.Oldest.UTC().Format(time.RFC3339),
+				Newest:  stats.Newest.UTC().Format(time.RFC3339),
+				Before:  auditCutoff.Format(time.RFC3339),
+				Days:    *auditDays,
+				Actor:   actor,
+			}
+			raw, _ := json.Marshal(detail)
+			return model.AuditEvent{
+				ActorID:      actorID,
+				Action:       "audit.retention.purge",
+				ResourceType: "audit_event",
+				ResourceID:   string(raw),
+				Result:       "SUCCESS",
+			}
+		})
+		if err != nil {
+			return fmt.Errorf("清理审计事件失败: %w", err)
+		}
+		report.Audit.Deleted = stats.Deleted
+		report.Audit.Oldest = optionalTime(stats.Oldest)
+		report.Audit.Newest = optionalTime(stats.Newest)
+	}
+
+	if buildOn {
+		stats, err := st.PurgeBuildLogsBefore(ctx, buildCutoff)
+		if err != nil {
+			return fmt.Errorf("清理构建日志失败: %w", err)
+		}
+		report.BuildLog.Deleted = stats.Deleted
+		report.BuildLog.Oldest = optionalTime(stats.Oldest)
+		report.BuildLog.Newest = optionalTime(stats.Newest)
+		if stats.Deleted > 0 {
+			detail := retentionPurgeDetail{
+				Deleted: stats.Deleted,
+				Oldest:  stats.Oldest.UTC().Format(time.RFC3339),
+				Newest:  stats.Newest.UTC().Format(time.RFC3339),
+				Before:  buildCutoff.Format(time.RFC3339),
+				Days:    *buildLogDays,
+				Actor:   actor,
+			}
+			raw, _ := json.Marshal(detail)
+			if err := st.InsertAuditEvent(ctx, model.AuditEvent{
+				ActorID:      actorID,
+				Action:       "build_log.retention.purge",
+				ResourceType: "build_log",
+				ResourceID:   string(raw),
+				Result:       "SUCCESS",
+			}); err != nil {
+				return fmt.Errorf("写入构建日志清理审计失败: %w", err)
+			}
+		}
+	}
+	return printMaintenanceReport(report)
+}
+
+func printMaintenanceReport(report maintenanceReport) error {
+	body, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(body))
+	return nil
+}
+
+func optionalTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func defaultOSUser() string {
+	for _, key := range []string{"USER", "LOGNAME"} {
+		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+			return value
+		}
+	}
+	return "unknown"
 }
 
 func newLogger(level slog.Level) *slog.Logger {

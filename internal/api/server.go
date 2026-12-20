@@ -337,6 +337,7 @@ func (s *Server) Handler() http.Handler {
 				r.With(s.requirePermission(authz.ProjectBuild, "spec.generate")).Post("/projects/{pid}/specs/generate", s.handleGenerateSpec)
 
 				r.With(s.requirePermission(authz.AuditRead, "audit.list")).Get("/audit-events", s.handleListAuditEvents)
+				r.With(s.requirePermission(authz.AuditRead, "audit.export")).Get("/audit/export", s.handleExportAuditEvents)
 			})
 
 			r.Get("/builds/{bid}", s.handleGetBuild)

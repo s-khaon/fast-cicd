@@ -857,6 +857,125 @@ func (p *Postgres) ListAuditEvents(ctx context.Context, spaceID uuid.UUID, limit
 	return out, rows.Err()
 }
 
+func (p *Postgres) ListAuditEventsForExport(ctx context.Context, spaceID uuid.UUID, from, to time.Time, limit int) ([]model.AuditEvent, error) {
+	if limit <= 0 || limit > 50000 {
+		limit = 10000
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, space_id, actor_id, action, resource_type, resource_id, result, request_id, created_at
+		FROM audit_event
+		WHERE space_id = $1 AND created_at >= $2 AND created_at < $3
+		ORDER BY created_at ASC, id ASC
+		LIMIT $4`, spaceID, from, to, limit)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+
+	out := []model.AuditEvent{}
+	for rows.Next() {
+		var e model.AuditEvent
+		if err := rows.Scan(&e.ID, &e.SpaceID, &e.ActorID, &e.Action, &e.ResourceType, &e.ResourceID, &e.Result, &e.RequestID, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) CountAuditEventsBefore(ctx context.Context, before time.Time) (int64, error) {
+	var n int64
+	err := p.pool.QueryRow(ctx, `SELECT count(*) FROM audit_event WHERE created_at < $1`, before).Scan(&n)
+	return n, mapErr(err)
+}
+
+func (p *Postgres) CountBuildLogsBefore(ctx context.Context, before time.Time) (int64, error) {
+	var n int64
+	err := p.pool.QueryRow(ctx, `SELECT count(*) FROM build_log WHERE created_at < $1`, before).Scan(&n)
+	return n, mapErr(err)
+}
+
+// PurgeAuditEventsBefore 删除早于 before 的审计事件，并在同一事务内写入 summary 生成的留痕事件。
+// audit_event 的 append-only 触发器只对本维护事务临时关闭；删除或留痕任一失败都会回滚，
+// 因此不会出现“已删除但没有审计记录”的静默清理。
+func (p *Postgres) PurgeAuditEventsBefore(ctx context.Context, before time.Time, summary func(store.PurgeStats) model.AuditEvent) (store.PurgeStats, error) {
+	if summary == nil {
+		return store.PurgeStats{}, fmt.Errorf("审计清理必须提供留痕事件")
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return store.PurgeStats{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('fast_cicd_retention'))`); err != nil {
+		return store.PurgeStats{}, err
+	}
+	var stats store.PurgeStats
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*), COALESCE(min(created_at), 'epoch'::timestamptz), COALESCE(max(created_at), 'epoch'::timestamptz)
+		FROM audit_event WHERE created_at < $1`, before).Scan(&stats.Deleted, &stats.Oldest, &stats.Newest); err != nil {
+		return store.PurgeStats{}, mapErr(err)
+	}
+	if stats.Deleted == 0 {
+		stats.Oldest = time.Time{}
+		stats.Newest = time.Time{}
+		return stats, tx.Commit(ctx)
+	}
+
+	if _, err := tx.Exec(ctx, `ALTER TABLE audit_event DISABLE TRIGGER trg_audit_event_immutable`); err != nil {
+		return store.PurgeStats{}, fmt.Errorf("临时关闭审计触发器失败: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM audit_event WHERE created_at < $1`, before); err != nil {
+		return store.PurgeStats{}, mapErr(err)
+	}
+	if _, err := tx.Exec(ctx, `ALTER TABLE audit_event ENABLE TRIGGER trg_audit_event_immutable`); err != nil {
+		return store.PurgeStats{}, fmt.Errorf("恢复审计触发器失败: %w", err)
+	}
+	event := summary(stats)
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO audit_event (space_id, actor_id, action, resource_type, resource_id, result, request_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		event.SpaceID, event.ActorID, event.Action, event.ResourceType, event.ResourceID, event.Result, event.RequestID); err != nil {
+		return store.PurgeStats{}, mapErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return store.PurgeStats{}, err
+	}
+	return stats, nil
+}
+
+// PurgeBuildLogsBefore 删除早于 before 的构建日志行，返回时间范围与实际删除数。
+func (p *Postgres) PurgeBuildLogsBefore(ctx context.Context, before time.Time) (store.PurgeStats, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return store.PurgeStats{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('fast_cicd_retention'))`); err != nil {
+		return store.PurgeStats{}, err
+	}
+	var stats store.PurgeStats
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*), COALESCE(min(created_at), 'epoch'::timestamptz), COALESCE(max(created_at), 'epoch'::timestamptz)
+		FROM build_log WHERE created_at < $1`, before).Scan(&stats.Deleted, &stats.Oldest, &stats.Newest); err != nil {
+		return store.PurgeStats{}, mapErr(err)
+	}
+	if stats.Deleted == 0 {
+		stats.Oldest = time.Time{}
+		stats.Newest = time.Time{}
+		return stats, tx.Commit(ctx)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM build_log WHERE created_at < $1`, before); err != nil {
+		return store.PurgeStats{}, mapErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return store.PurgeStats{}, err
+	}
+	return stats, nil
+}
+
 func (p *Postgres) ListSystemSettings(ctx context.Context) ([]model.SystemSetting, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT key, value, is_secret, updated_by, updated_at, version

@@ -1,6 +1,6 @@
 # 系统配置
 
-平台管理员可在控制台「设置与审计 → 系统配置」（`#/settings/system`）修改 `publicURL`、SMTP 邮件、AI 网关与运行限制，保存后立即生效，不需要重启控制面，也不需要修改 Helm values。
+平台管理员可在控制台「设置与审计 → 系统配置」（`#/settings/system`）修改 `publicURL`、SMTP 邮件、AI 网关、运行限制与数据保留，保存后立即生效，不需要重启控制面，也不需要修改 Helm values。
 
 ## 权限
 
@@ -42,8 +42,31 @@
 | `runtime.plan_ttl` | 运行限制 | 时长 | `30m` | `FAST_CICD_PLAN_TTL` | DeployPlan 有效期，5m–24h |
 | `runtime.build_timeout` | 运行限制 | 时长 | `20m` | `FAST_CICD_BUILD_TIMEOUT` | 构建默认超时，1m–2h |
 | `runtime.deploy_timeout` | 运行限制 | 时长 | `5m` | `FAST_CICD_DEPLOY_TIMEOUT` | 部署等待上限，30s–15m |
+| `retention.audit_days` | 数据保留 | 整数 | `365` | `FAST_CICD_RETENTION_AUDIT_DAYS` | `fast-cicd maintenance` 清理审计事件的天数；`0` 不清理 |
+| `retention.build_log_days` | 数据保留 | 整数 | `30` | `FAST_CICD_RETENTION_BUILD_LOG_DAYS` | 清理 `build_log` 的天数；`0` 不清理 |
 
 运行限制在每次创建构建、生成计划或执行部署时读取并校验；已有进行中的任务不会被追溯修改。
+
+## 数据保留与审计导出
+
+- 「数据保留」分组的两个 `retention.*` 都是非 secret，只有平台管理员可改；空间 owner 不能修改，但具备
+  `audit.read` 的角色可以导出本空间审计。
+- 清理是显式运维动作，不在控制面后台静默执行：
+
+  ```bash
+  kubectl -n fast-cicd exec deploy/fast-cicd -c control-plane -- \
+    /fast-cicd maintenance --dry-run
+  kubectl -n fast-cicd exec deploy/fast-cicd -c control-plane -- \
+    /fast-cicd maintenance --actor-email admin@example.com
+  ```
+
+  `maintenance` 读取 `retention.audit_days` / `retention.build_log_days`，也可用
+  `--audit-days` / `--build-log-days` 临时覆盖；`--dry-run` 只统计不删除。
+  审计清理与“删除条数、时间范围、执行者”留痕在同一个数据库事务内完成，失败整体回滚；
+  普通 API 对 `audit_event` 仍是 append-only。
+- `GET /api/v1/spaces/{sid}/audit/export?from=<RFC3339>&to=<RFC3339>&limit=<1-50000>`：
+  需要 `audit.read`，导出固定字段 CSV；默认最近 30 天、10000 行，单次最多 90 天、50000 行。
+  CSV 使用 RFC 4180 转义，并对以 `= + - @` 开头的单元格前置单引号防公式注入；不包含 secret 明文。
 
 ## 安全设置
 
@@ -114,6 +137,7 @@ Helm 中的 `config.publicURL`、`config.smtp.*`、`config.ai*` 仍然渲染为�
 | SMTP host/port/username/password/from/TLS/启用 | 页面 | 运行期读取；密码加密入库 |
 | `ai.endpoint/model/api_key/timeout` | 页面 | 运行期读取；API Key 加密入库 |
 | `planTTL`、`buildTimeout`、`deployTimeout` | 页面 | 每次操作读取并校验范围 |
+| `retention.audit_days`、`retention.build_log_days` | 页面 | 非 secret；由显式 `maintenance` 命令读取，`0` 表示不清理 |
 | master key、session secret、runner token、bootstrap 密码 | Helm/Secret | 启动时用于解密、签名、准入与首次引导；页面存储会形成自举/提权风险 |
 | 数据库连接串 | Helm/Secret | 启动前必须存在，无法存数据库 |
 | Ingress / TLS 证书 / Service | Helm | 属于集群入口与证书生命周期，需 GitOps/证书管理器 |

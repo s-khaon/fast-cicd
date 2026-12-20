@@ -2464,6 +2464,7 @@ function renderSystemGroup(group) {
     mail: ["邮件", "SMTP 邀请邮件与测试邮件"],
     ai: ["AI", "AppSpec 补全网关；留空使用内置规则 Provider"],
     runtime: ["运行限制", "每次操作读取并校验范围"],
+    retention: ["数据保留", "maintenance 清理审计与构建日志；0 表示不清理"],
   }[group.id] || [group.label, ""];
   let status = "";
   if (group.id === "mail") {

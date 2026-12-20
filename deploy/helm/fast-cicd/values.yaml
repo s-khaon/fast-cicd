@@ -102,6 +102,44 @@ postgres:
       cpu: "1"
       memory: 1Gi
 
+# 数据备份（可选，默认关闭）：pg_dump 到独立 PVC，文件名带 UTC 时间戳并生成 sha256，
+# 用 pg_restore --list 校验可恢复性。内置 PG 与 externalDatabase.url 共用 database-url Secret。
+# 生产建议同时开启 backup.enabled 与 backup.preUpgrade.enabled（见 docs/upgrade-rollback.md）。
+backup:
+  enabled: false
+  image: postgres:16-alpine
+  # UTC cron（5 段）；默认每天 02:00。
+  schedule: "0 2 * * *"
+  suspend: false
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  backoffLimit: 1
+  activeDeadlineSeconds: 3600
+  # 保留最近 N 天的 dump 与 checksum；0 表示不自动清理。
+  retentionDays: 7
+  storage:
+    # 默认只创建 5Gi 独立 PVC；不要与业务数据共用。
+    size: 5Gi
+    storageClassName: ""
+    accessMode: ReadWriteOnce
+    # 使用已存在的 PVC（external PG / RWX / 由备份系统管理）时填写；填写后不再创建 PVC。
+    existingClaim: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  # Helm pre-upgrade hook：升级前先备份；Job 失败会阻断本次 helm upgrade。
+  # 默认关闭；生产建议开启。首次启用时的 PVC 创建顺序见 docs/upgrade-rollback.md。
+  preUpgrade:
+    enabled: false
+    backoffLimit: 0
+    activeDeadlineSeconds: 900
+
 externalDatabase:
   # 例：postgres://user:pass@pg.example.com:5432/fastcicd?sslmode=require
   url: ""

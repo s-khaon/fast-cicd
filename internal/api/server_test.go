@@ -613,6 +613,23 @@ func (f *fakeStore) ListAuditEvents(_ context.Context, _ uuid.UUID, limit int) (
 	return out, nil
 }
 
+func (f *fakeStore) ListAuditEventsForExport(_ context.Context, spaceID uuid.UUID, from, to time.Time, limit int) ([]model.AuditEvent, error) {
+	out := []model.AuditEvent{}
+	for _, event := range f.auditEvents {
+		if event.SpaceID != nil && *event.SpaceID != spaceID {
+			continue
+		}
+		if event.CreatedAt.Before(from) || !event.CreatedAt.Before(to) {
+			continue
+		}
+		out = append(out, event)
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
 func (f *fakeStore) ListSpacesForUser(_ context.Context, userID uuid.UUID) ([]model.SpaceWithRole, error) {
 	out := []model.SpaceWithRole{}
 	all := []model.Membership{}

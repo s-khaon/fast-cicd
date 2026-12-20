@@ -212,6 +212,39 @@ if command -v helm >/dev/null 2>&1; then
     err "不含 selfManagement 的旧 values 文件渲染失败"
   fi
   rm -f "${legacy_values}"
+
+  # 数据备份：默认零对象；开启时创建独立 PVC+CronJob；preUpgrade 复用同一脚本并渲染 hook Job。
+  backup_off="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0)"
+  if printf '%s' "${backup_off}" | grep -q 'app.kubernetes.io/component: backup'; then
+    err "backup 默认关闭时仍渲染了备份对象"
+  else
+    info "backup 默认关闭时无备份对象"
+  fi
+  backup_on="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0 \
+    --set backup.enabled=true)"
+  if printf '%s' "${backup_on}" | grep -q 'kind: CronJob' \
+    && printf '%s' "${backup_on}" | grep -q 'kind: PersistentVolumeClaim' \
+    && printf '%s' "${backup_on}" | grep -q 'pg_restore --list'; then
+    info "backup.enabled=true 渲染 PVC/CronJob 且包含可恢复性校验"
+  else
+    err "backup.enabled=true 渲染不完整"
+  fi
+  backup_pre="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0 \
+    --set backup.enabled=true --set backup.preUpgrade.enabled=true)"
+  if printf '%s' "${backup_pre}" | grep -q '"helm.sh/hook": pre-upgrade' \
+    && printf '%s' "${backup_pre}" | grep -q 'name: fast-cicd-pre-upgrade'; then
+    info "backup.preUpgrade.enabled=true 渲染 pre-upgrade hook Job"
+  else
+    err "backup.preUpgrade.enabled=true 缺少 hook Job"
+  fi
+  backup_pre_only="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0 \
+    --set backup.preUpgrade.enabled=true)"
+  if printf '%s' "${backup_pre_only}" | grep -q 'kind: PersistentVolumeClaim' \
+    && printf '%s' "${backup_pre_only}" | grep -q '"helm.sh/hook": pre-upgrade'; then
+    info "仅开启 preUpgrade 时仍创建 PVC 与 hook Job"
+  else
+    err "仅开启 preUpgrade 时缺少 PVC 或 hook Job"
+  fi
 else
   warn "未安装 helm，跳过 chart 校验"
 fi

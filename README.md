@@ -159,9 +159,11 @@ helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
 
 - 数据库迁移由控制面 Deployment 的 initContainer 自动执行。
 - 升级通过 `lookup` 复用已有 Secret，不会轮换主密钥、会话密钥或数据库密码。
-- `--reuse-values` 不会合并 chart 新增的默认值；当前 chart 已为 `selfManagement.*` 提供分层默认值，
-  旧 release 缺少该 key 也能正常升级（详见 [docs/quickstart.md](docs/quickstart.md#升级)）。
-- 升级前建议备份 PostgreSQL 与 `fast-cicd-app` Secret。
+- `--reuse-values` 不会合并 chart 新增的默认值；当前 chart 已为 `selfManagement.*` 与 `backup.*` 提供分层默认值，
+  旧 release 缺少这些 key 也能正常升级（详见 [docs/quickstart.md](docs/quickstart.md#升级)）。
+- **升级前必须备份并校验**。chart 提供可选备份 CronJob 与 `pre-upgrade` 备份 hook（默认关闭），
+  完整步骤、owner/0011 数据修复检查与失败恢复见 [docs/upgrade-rollback.md](docs/upgrade-rollback.md)。
+  Helm 回滚不会回滚数据库，数据库只能从备份恢复。
 
 ### 平台镜像自升级（P1-lite，可选）
 
@@ -369,6 +371,7 @@ cluster-admin、具备节点权限或 namespace 写权限的凭证会被拒绝�
 | POST | `/api/v1/deployments/{did}/rollback` | member |
 | GET | `/api/v1/spaces/{sid}/projects/{pid}/deployments` | viewer |
 | GET | `/api/v1/spaces/{sid}/audit-events` | owner |
+| GET | `/api/v1/spaces/{sid}/audit/export`（CSV，`from`/`to`/`limit`） | `audit.read` |
 
 Runner 内部 API（`X-Runner-Token`，与控制面 `FAST_CICD_RUNNER_TOKEN` 比较）：
 
@@ -411,7 +414,7 @@ Runner 内部 API（`X-Runner-Token`，与控制面 `FAST_CICD_RUNNER_TOKEN` 比
 - Runner 每个任务启动独立 `buildkitd`，不复用跨任务构建缓存；高并发建议横向扩容副本。
 - Runner 崩溃后构建会停留在 BUILDING，直到租约到期；未实现自动回收。
 - 未内置限流与账号锁定；生产建议在 Ingress/网关层限制登录频率。
-- 内置 PostgreSQL 适合试用；生产建议外部托管 PG 并配置备份。
+- 内置 PostgreSQL 适合试用；生产建议外部托管 PG，并开启 chart 备份（`backup.enabled`/`backup.preUpgrade.enabled`）或使用托管备份/PITR。
 - 审计写入失败只记录错误日志，不阻断主流程。
 
 ## FAQ
@@ -435,7 +438,8 @@ A：可以。默认内置规则 Provider 完全离线；只有显式配置 `FAST
 A：可以。`config.deployDryRun=true` 会跳过集群访问，仍能看到 revision、状态与回滚流程。
 
 **Q：升级会轮换密钥或丢数据吗？**
-A：不会。Helm 通过 `lookup` 复用已有 Secret；升级前仍建议备份数据库与 Secret。
+A：不会。Helm 通过 `lookup` 复用已有 Secret；但迁移与数据修复不可逆，升级前仍必须备份并按
+[升级与回滚 runbook](docs/upgrade-rollback.md) 校验恢复路径。
 
 **Q：回滚会重新构建镜像吗？**
 A：不会。回滚使用上一成功 revision 的历史 digest 重新渲染并 apply。
@@ -452,6 +456,7 @@ A：不会。回滚使用上一成功 revision 的历史 digest 重新渲染并 
 - [Quickstart](docs/quickstart.md)
 - [15 分钟演示](docs/demo.md)
 - [K3s 安装说明](docs/install-k3s.md)
+- [升级与回滚 runbook（备份/恢复/0011 数据修复）](docs/upgrade-rollback.md)
 - [开发说明](docs/development.md)
 - [AppSpec 与确认闸门](docs/ai-spec.md)
 - [部署与回滚](docs/deploy.md)

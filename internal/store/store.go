@@ -47,6 +47,14 @@ var (
 	ErrPlanAlreadyUsed = fmt.Errorf("plan 已被使用: %w", ErrConflict)
 )
 
+// PurgeStats 描述一次保留期清理的范围与实际删除行数。
+// Oldest/Newest 是被删除数据的时间边界；Deleted=0 时为零值。
+type PurgeStats struct {
+	Deleted int64
+	Oldest  time.Time
+	Newest  time.Time
+}
+
 // CreateUserParams 描述新建用户所需字段。
 type CreateUserParams struct {
 	Email        string
@@ -123,6 +131,13 @@ type Store interface {
 
 	InsertAuditEvent(ctx context.Context, e model.AuditEvent) error
 	ListAuditEvents(ctx context.Context, spaceID uuid.UUID, limit int) ([]model.AuditEvent, error)
+	// ListAuditEventsForExport 按时间范围导出空间审计事件（时间升序，最多 limit 条）。
+	ListAuditEventsForExport(ctx context.Context, spaceID uuid.UUID, from, to time.Time, limit int) ([]model.AuditEvent, error)
+	// 数据保留维护：普通 API 不调用；audit_event 的清理在同一事务内写审计留痕。
+	CountAuditEventsBefore(ctx context.Context, before time.Time) (int64, error)
+	CountBuildLogsBefore(ctx context.Context, before time.Time) (int64, error)
+	PurgeAuditEventsBefore(ctx context.Context, before time.Time, summary func(PurgeStats) model.AuditEvent) (PurgeStats, error)
+	PurgeBuildLogsBefore(ctx context.Context, before time.Time) (PurgeStats, error)
 
 	// 平台系统设置（key 级 upsert；secret 值由 API 层加密后传入）。
 	ListSystemSettings(ctx context.Context) ([]model.SystemSetting, error)

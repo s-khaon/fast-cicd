@@ -111,3 +111,46 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- printf "%s-app" (include "fast-cicd.fullname" .) -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "fast-cicd.backupPVCName" -}}
+{{- printf "%s-backup" (include "fast-cicd.fullname" . | trunc 55 | trimSuffix "-") -}}
+{{- end -}}
+
+{{- define "fast-cicd.backupCronJobName" -}}
+{{- printf "%s-backup" (include "fast-cicd.fullname" . | trunc 55 | trimSuffix "-") -}}
+{{- end -}}
+
+{{- define "fast-cicd.preUpgradeJobName" -}}
+{{- printf "%s-pre-upgrade" (include "fast-cicd.fullname" . | trunc 50 | trimSuffix "-") -}}
+{{- end -}}
+
+{{/* 备份脚本被 CronJob 与 pre-upgrade hook 复用；连接串只从 database-url Secret 注入，不写入 values/日志。 */}}
+{{- define "fast-cicd.backupScript" -}}
+set -eu
+: "${DATABASE_URL:?DATABASE_URL 未配置}"
+retention_days="${BACKUP_RETENTION_DAYS:-7}"
+backup_dir="${BACKUP_DIR:-/backup}"
+umask 077
+mkdir -p "$backup_dir"
+stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+file="$backup_dir/fast-cicd-$stamp.dump"
+export PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-15}"
+echo "backup_start file=$(basename "$file") utc=$stamp"
+if ! pg_dump --dbname="$DATABASE_URL" --format=custom --no-owner --no-privileges --file="$file"; then
+  rm -f "$file"
+  echo "backup_failed stage=pg_dump" >&2
+  exit 1
+fi
+if ! pg_restore --list "$file" >/dev/null; then
+  rm -f "$file"
+  echo "backup_failed stage=pg_restore_list" >&2
+  exit 1
+fi
+( cd "$backup_dir" && sha256sum "$(basename "$file")" > "$(basename "$file").sha256" )
+echo "backup_ok file=$(basename "$file") bytes=$(wc -c < "$file")"
+cat "$file.sha256"
+if [ "$retention_days" -gt 0 ]; then
+  find "$backup_dir" -maxdepth 1 -type f -name 'fast-cicd-*.dump' -mtime +"$retention_days" -exec rm -f {} \;
+  find "$backup_dir" -maxdepth 1 -type f -name 'fast-cicd-*.dump.sha256' -mtime +"$retention_days" -exec rm -f {} \;
+fi
+{{- end -}}

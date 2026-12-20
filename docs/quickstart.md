@@ -135,7 +135,27 @@ helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd \
 已发布的旧 chart 包（0.1.6 及更早）没有该保护；如果升级时报 `nil pointer evaluating interface {}.lite`，
 可显式追加 `--set selfManagement.lite.enabled=false`，或按下面的自升级小节传完整显式参数。
 
-迁移由控制面 Deployment 的 initContainer 自动执行；升级前建议备份数据库与 `fast-cicd-app` Secret。
+迁移由控制面 Deployment 的 initContainer 自动执行；升级前必须备份并校验，且 Helm 回滚不会回滚数据库。
+chart 可选开启备份 CronJob 与升级前备份 hook：
+
+```bash
+# 第一步：创建独立备份 PVC 与 CronJob（旧 release 先完成这一步）
+helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
+  --version 0.1.9 -n fast-cicd --reuse-values \
+  --set backup.enabled=true \
+  --set backup.retentionDays=14 \
+  --set backup.storage.size=20Gi
+
+# 第二步：确认 PVC 与手动/定时备份成功后，开启升级前备份 hook
+helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
+  --version 0.1.9 -n fast-cicd --reuse-values \
+  --set backup.enabled=true \
+  --set backup.preUpgrade.enabled=true
+```
+
+生产建议开启 `backup.enabled` 与 `backup.preUpgrade.enabled`；`0.1.6→0.1.9` 的 owner 唯一检查、
+`0011` 数据修复说明、外部 PG 恢复与失败回滚顺序见 [升级与回滚 runbook](upgrade-rollback.md)。
+首次在旧 release 上同时开启两者时，`pre-upgrade` hook 可能因 PVC 尚未创建而 Pending，因此按上面的两步执行。
 
 ## 平台镜像自升级（P1-lite）
 
@@ -176,6 +196,7 @@ kubectl -n fast-cicd delete pvc -l app.kubernetes.io/name=fast-cicd
 
 - [15 分钟演示](demo.md)
 - [K3s 安装说明](install-k3s.md)
+- [升级与回滚 runbook](upgrade-rollback.md)
 - [部署与回滚](deploy.md)
 - [存储卷（有状态应用请先建 PVC）](storage.md)
 - [安全模型与最小权限](security.md)

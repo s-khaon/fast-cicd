@@ -56,6 +56,10 @@ const (
 	KeyPlanTTL       = "runtime.plan_ttl"
 	KeyBuildTimeout  = "runtime.build_timeout"
 	KeyDeployTimeout = "runtime.deploy_timeout"
+
+	// 数据保留：非 secret；0 表示不清理。由 fast-cicd maintenance 读取并执行。
+	KeyRetentionAuditDays    = "retention.audit_days"
+	KeyRetentionBuildLogDays = "retention.build_log_days"
 )
 
 // 取值来源。
@@ -319,6 +323,16 @@ var Definitions = []Definition{
 		Default: "5m", EnvVar: "FAST_CICD_DEPLOY_TIMEOUT", validate: durationValue(30*time.Second, 15*time.Minute),
 		Description: "每次部署/清单渲染时读取；范围 30s-15m。",
 	},
+	{
+		Key: KeyRetentionAuditDays, Group: "retention", Label: "审计保留天数", Type: "number",
+		Default: "365", EnvVar: "FAST_CICD_RETENTION_AUDIT_DAYS", validate: intValue(0, 3650),
+		Description: "fast-cicd maintenance 清理早于该天数的审计事件；0 表示不清理。清理本身会留审计记录。",
+	},
+	{
+		Key: KeyRetentionBuildLogDays, Group: "retention", Label: "构建日志保留天数", Type: "number",
+		Default: "30", EnvVar: "FAST_CICD_RETENTION_BUILD_LOG_DAYS", validate: intValue(0, 3650),
+		Description: "fast-cicd maintenance 清理早于该天数的 build_log；0 表示不清理。",
+	},
 }
 
 var definitionIndex = func() map[string]Definition {
@@ -390,6 +404,7 @@ var groupLabels = []struct {
 	{"mail", "邮件"},
 	{"ai", "AI"},
 	{"runtime", "运行限制"},
+	{"retention", "数据保留"},
 }
 
 func (s *Service) list(ctx context.Context) (map[string]model.SystemSetting, error) {
@@ -408,6 +423,9 @@ func (s *Service) resolve(def Definition, rows map[string]model.SystemSetting) (
 	if row, ok := rows[def.Key]; ok {
 		value := row.Value
 		if def.Secret {
+			if s.enc == nil {
+				return Resolved{Key: def.Key, Source: SourceDB, Setting: &row}, fmt.Errorf("设置 %s 需要加密器", def.Key)
+			}
 			plaintext, err := s.enc.Decrypt(row.Value, secretAADPrefix+def.Key)
 			if err != nil {
 				return Resolved{Key: def.Key, Source: SourceDB, Setting: &row}, fmt.Errorf("设置 %s 无法解密", def.Key)

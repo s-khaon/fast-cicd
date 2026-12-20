@@ -65,8 +65,12 @@ helm install fast-cicd ./deploy/helm/fast-cicd \
 | `config.bootstrapEmail` | `admin@example.com` | 初始管理员邮箱 |
 | `secrets.bootstrapPassword` | 自动生成 | 也可显式提供（≥12 字符） |
 | `postgres.enabled` | `true` | 使用内置 PostgreSQL |
-| `postgres.storage` | `8Gi` | PVC 大小 |
+| `postgres.storage` | `8Gi` | 内置 PG 的 PVC 大小 |
 | `externalDatabase.url` | 空 | 设置后忽略内置 PostgreSQL |
+| `backup.enabled` | `false` | 创建独立备份 PVC 与 `pg_dump` CronJob；生产建议开启 |
+| `backup.schedule` / `retentionDays` | `0 2 * * *` / `7` | 备份计划（UTC）与 dump/checksum 保留天数 |
+| `backup.storage.size` | `5Gi` | 独立备份 PVC 大小；external 场景也可用 `backup.storage.existingClaim` |
+| `backup.preUpgrade.enabled` | `false` | Helm 升级前备份 hook；失败会阻断 upgrade，生产建议开启 |
 | `runner.mode` | `internal` | `internal` 部署 Runner；`external` 使用集群外 Runner；`disabled` 不部署 |
 | `runner.image.repository` | `ghcr.io/s-khaon/fast-cicd-runner` | 内网/CCR 时覆盖为镜像仓库地址 |
 | `runner.env.httpProxy` / `httpsProxy` | 空 | 拉取基础镜像与依赖使用的代理 |
@@ -131,6 +135,9 @@ helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd --reuse-values
 `--set selfManagement.lite.enabled=false` 或改用完整显式参数。
 
 升级会复用已有 Secret，不会轮换主密钥、Runner 令牌与初始密码；initContainer 自动执行全部迁移。
+**升级前必须备份并校验**：可开启 chart 的 `backup.enabled` 与 `backup.preUpgrade.enabled`，
+完整步骤、owner/`0011` 检查与失败恢复见 [升级与回滚 runbook](upgrade-rollback.md)。
+Helm 回滚不会回滚数据库。
 
 平台镜像自升级（P1-lite）是可选能力：`--set selfManagement.lite.enabled=true`，`repository` 可留空（从当前 `control-plane` 镜像推导）或显式设为同源仓库（跨仓库会被拒绝）。私有仓库需配置 `imagePullSecrets`，chart 会挂到 upgrader SA。它只换 `migrate` 与 `control-plane` 的 image，不改结构；**0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.9；0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。注意 **Helm 升级会覆盖镜像**，升级后需重新应用期望 digest。详见 [quickstart](quickstart.md#平台镜像自升级p1-lite)。
 
