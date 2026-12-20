@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# fast-cicd v0.1.5 默认 values。所有密钥为空时由 Helm 首次安装生成并复用。
+# fast-cicd v0.1.6 默认 values。所有密钥为空时由 Helm 首次安装生成并复用。
 
 image:
   repository: ghcr.io/fast-cicd/fast-cicd

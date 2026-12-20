@@ -1,4 +1,4 @@
-# 在 K3s 上安装 fast-cicd（v0.1.5）
+# 在 K3s 上安装 fast-cicd（v0.1.6）
 
 ## 前置条件
 
@@ -21,10 +21,10 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 当前仓库未发布公共镜像。请先构建并推送控制面与 Runner（构建镜像可使用 Docker/BuildKit，安装本身不需要 Docker）：
 
 ```bash
-docker build -t registry.example.com/fast-cicd/fast-cicd:0.1.5 .
-docker push registry.example.com/fast-cicd/fast-cicd:0.1.5
-docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:0.1.5 .
-docker push registry.example.com/fast-cicd/fast-cicd-runner:0.1.5
+docker build -t registry.example.com/fast-cicd/fast-cicd:0.1.6 .
+docker push registry.example.com/fast-cicd/fast-cicd:0.1.6
+docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:0.1.6 .
+docker push registry.example.com/fast-cicd/fast-cicd-runner:0.1.6
 ```
 
 内网环境可提前在节点 `crictl pull`，或在 K3s 配置 registry mirror。
@@ -111,7 +111,7 @@ helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd \
 
 升级会复用已有 Secret，不会轮换主密钥、Runner 令牌与初始密码；initContainer 自动执行全部迁移。
 
-平台镜像自升级（P1-lite）是可选能力：`--set selfManagement.lite.enabled=true`，`repository` 可留空（从当前 `control-plane` 镜像推导）或显式设为同源仓库（跨仓库会被拒绝）。私有仓库需配置 `imagePullSecrets`，chart 会挂到 upgrader SA。它只换 `migrate` 与 `control-plane` 的 image，不改结构；**0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.5；0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。注意 **Helm 升级会覆盖镜像**，升级后需重新应用期望 digest。详见 [quickstart](quickstart.md#平台镜像自升级p1-lite)。
+平台镜像自升级（P1-lite）是可选能力：`--set selfManagement.lite.enabled=true`，`repository` 可留空（从当前 `control-plane` 镜像推导）或显式设为同源仓库（跨仓库会被拒绝）。私有仓库需配置 `imagePullSecrets`，chart 会挂到 upgrader SA。它只换 `migrate` 与 `control-plane` 的 image，不改结构；**0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.6；0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。注意 **Helm 升级会覆盖镜像**，升级后需重新应用期望 digest。详见 [quickstart](quickstart.md#平台镜像自升级p1-lite)。
 
 ### 卸载
 
@@ -152,7 +152,7 @@ docker run --rm --security-opt seccomp=unconfined \
   -e FAST_CICD_CONTROL_PLANE_URL -e FAST_CICD_RUNNER_TOKEN -e FAST_CICD_RUNNER_ID \
   -e HTTPS_PROXY -e NO_PROXY \
   -v /var/lib/fast-cicd-runner:/tmp/fast-cicd-runner \
-  registry.example.com/fast-cicd/fast-cicd-runner:0.1.5
+  registry.example.com/fast-cicd/fast-cicd-runner:0.1.6
 ```
 
 Runner 只需要能访问控制面与 Harbor；源码由控制面流式推送，不需要访问 GitHub/GitLab（SSH 路径除外）。
