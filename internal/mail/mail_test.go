@@ -3,6 +3,7 @@
 package mail
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -32,5 +33,26 @@ func TestNewDisabledWithoutHostOrFrom(t *testing.T) {
 	}
 	if sender := New(Config{Host: "smtp.example.com", From: "noreply@example.com"}); sender == nil {
 		t.Fatal("sender should be enabled")
+	}
+}
+
+func TestKindOfClassifiesErrors(t *testing.T) {
+	cases := []struct {
+		kind ErrorKind
+		err  error
+	}{
+		{KindAuth, sendError(KindAuth, "认证失败", errors.New("535"))},
+		{KindConnect, sendError(KindConnect, "连接失败", errors.New("refused"))},
+		{KindTLS, sendError(KindTLS, "TLS 失败", errors.New("handshake"))},
+		{KindSend, sendError(KindSend, "发送失败", nil)},
+		{KindSend, errors.New("unknown")},
+	}
+	for _, tc := range cases {
+		if got := KindOf(tc.err); got != tc.kind {
+			t.Fatalf("KindOf(%v) = %s, want %s", tc.err, got, tc.kind)
+		}
+	}
+	if strings.Contains(sendError(KindAuth, "认证失败", errors.New("535")).Error(), "password") {
+		t.Fatal("mail error must not contain credentials")
 	}
 }

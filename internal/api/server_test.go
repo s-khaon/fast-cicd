@@ -32,6 +32,7 @@ type fakeStore struct {
 	targets         []model.Target
 	targetDeleteErr error
 	auditEvents     []model.AuditEvent
+	settings        map[string]model.SystemSetting
 }
 
 func (f *fakeStore) Ping(context.Context) error { return nil }
@@ -319,6 +320,29 @@ func (f *fakeStore) InsertAuditEvent(_ context.Context, e model.AuditEvent) erro
 	return nil
 }
 
+func (f *fakeStore) ListSystemSettings(context.Context) ([]model.SystemSetting, error) {
+	out := make([]model.SystemSetting, 0, len(f.settings))
+	for _, item := range f.settings {
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+func (f *fakeStore) UpsertSystemSetting(_ context.Context, s model.SystemSetting) (model.SystemSetting, error) {
+	if f.settings == nil {
+		f.settings = map[string]model.SystemSetting{}
+	}
+	now := time.Now()
+	if prev, ok := f.settings[s.Key]; ok {
+		s.Version = prev.Version + 1
+	} else {
+		s.Version = 1
+	}
+	s.UpdatedAt = now
+	f.settings[s.Key] = s
+	return s, nil
+}
+
 func (f *fakeStore) ListAuditEvents(_ context.Context, _ uuid.UUID, limit int) ([]model.AuditEvent, error) {
 	out := f.auditEvents
 	if limit > 0 && len(out) > limit {
@@ -353,6 +377,8 @@ func newTestServer(t *testing.T, fs *fakeStore) (*Server, string, uuid.UUID, uui
 		t.Fatalf("New: %v", err)
 	}
 	srv.now = func() time.Time { return time.Unix(1000, 0) }
+	// 测试不读取宿主机环境变量，避免 SMTP/AI/publicURL 种子影响断言。
+	srv.settings.LookupEnv = func(string) string { return "" }
 	spaceA := uuid.New()
 	spaceB := uuid.New()
 	fs.memberships = map[uuid.UUID]model.Membership{
@@ -379,6 +405,7 @@ func newFakeStore() *fakeStore {
 		users:       map[string]model.User{},
 		spaces:      map[uuid.UUID]model.Space{},
 		invitations: map[uuid.UUID]model.Invitation{},
+		settings:    map[string]model.SystemSetting{},
 	}
 }
 

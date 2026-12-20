@@ -27,6 +27,7 @@ import (
 	"github.com/fast-cicd/fast-cicd/internal/kube"
 	"github.com/fast-cicd/fast-cicd/internal/mail"
 	"github.com/fast-cicd/fast-cicd/internal/model"
+	"github.com/fast-cicd/fast-cicd/internal/settings"
 	"github.com/fast-cicd/fast-cicd/internal/source"
 	"github.com/fast-cicd/fast-cicd/internal/store"
 )
@@ -63,15 +64,21 @@ type Server struct {
 	build     BuildInfo
 	now       func() time.Time
 	probe     func(context.Context, kube.AuthPayload, string) (*kube.Result, error)
-	mailer    mail.Sender
 	publicURL string
 	limiter   *ipRateLimiter
+
+	// 系统设置：SMTP/publicURL/AI/运行限制均为运行时读取，保存后立即生效。
+	settings   *settings.Service
+	mailSender func(mail.Config) mail.Sender
+	aiFactory  func(ai.Config) ai.Provider
+	aiTimeout  time.Duration
 
 	sourceFactory func(source.Config) (source.Provider, error)
 	maxSnapshot   int64
 	buildTimeout  time.Duration
 	runnerLease   time.Duration
 
+	// aiProvider 仅用于测试注入；生产从 settings 构造。
 	aiProvider ai.Provider
 	planTTL    time.Duration
 
@@ -125,36 +132,26 @@ func New(cfg config.Config, st store.Store, log *slog.Logger, build BuildInfo) (
 		cfg.DeployPoll = 2 * time.Second
 	}
 	srv := &Server{
-		cfg:       cfg,
-		store:     st,
-		sessions:  sessions,
-		enc:       enc,
-		log:       log,
-		build:     build,
-		now:       time.Now,
-		probe:     kube.Probe,
-		publicURL: cfg.PublicURL,
-		limiter:   newIPRateLimiter(),
-		mailer: mail.New(mail.Config{
-			Host:     cfg.SMTPHost,
-			Port:     cfg.SMTPPort,
-			Username: cfg.SMTPUsername,
-			Password: cfg.SMTPPassword,
-			From:     cfg.SMTPFrom,
-			TLS:      cfg.SMTPTLS,
-		}),
+		cfg:        cfg,
+		store:      st,
+		sessions:   sessions,
+		enc:        enc,
+		log:        log,
+		build:      build,
+		now:        time.Now,
+		probe:      kube.Probe,
+		publicURL:  cfg.PublicURL,
+		limiter:    newIPRateLimiter(),
+		settings:   settings.New(st, enc, log),
+		mailSender: mail.New,
+		aiFactory:  ai.New,
+		aiTimeout:  cfg.AITimeout,
 
 		sourceFactory: source.New,
 		maxSnapshot:   cfg.MaxSnapshotSize,
 		buildTimeout:  cfg.BuildTimeout,
 		runnerLease:   cfg.RunnerLease,
 
-		aiProvider: ai.New(ai.Config{
-			Endpoint: cfg.AIEndpoint,
-			Model:    cfg.AIModel,
-			APIKey:   cfg.AIAPIKey,
-			Timeout:  cfg.AITimeout,
-		}),
 		planTTL: cfg.PlanTTL,
 
 		deployFactory: func(p kube.AuthPayload) (deploy.Cluster, error) { return deploy.NewKubeCluster(p) },
@@ -189,6 +186,33 @@ func (s *Server) enableSelfClient() {
 		return
 	}
 	s.selfKube = cs
+}
+
+// runtimeDuration 读取系统设置中的运行限制；失败时回退到启动配置。
+func (s *Server) runtimeDuration(ctx context.Context, key string, fallback time.Duration) time.Duration {
+	if s.settings == nil {
+		return fallback
+	}
+	d, err := s.settings.Duration(ctx, key)
+	if err != nil || d <= 0 {
+		if err != nil && s.log != nil {
+			s.log.Warn("read runtime setting failed, using startup fallback", "key", key, "error", err)
+		}
+		return fallback
+	}
+	return d
+}
+
+func (s *Server) planTTLFor(ctx context.Context) time.Duration {
+	return s.runtimeDuration(ctx, settings.KeyPlanTTL, s.planTTL)
+}
+
+func (s *Server) buildTimeoutFor(ctx context.Context) time.Duration {
+	return s.runtimeDuration(ctx, settings.KeyBuildTimeout, s.buildTimeout)
+}
+
+func (s *Server) deployTimeoutFor(ctx context.Context) time.Duration {
+	return s.runtimeDuration(ctx, settings.KeyDeployTimeout, s.deployTimeout)
 }
 
 // Handler 返回完整路由。
@@ -270,6 +294,12 @@ func (s *Server) Handler() http.Handler {
 			r.With(s.requirePlatformAdmin).Get("/self/upgrades/{id}", s.handleSelfGet)
 			r.With(s.requirePlatformAdmin).Post("/self/upgrades/{id}/confirm", s.handleSelfConfirm)
 			r.With(s.requirePlatformAdmin).Post("/self/upgrades/{id}/abort", s.handleSelfAbort)
+
+			// 系统设置：仅平台管理员；secret 只写不读。
+			r.With(s.requirePlatformAdmin).Get("/system/settings", s.handleGetSystemSettings)
+			r.With(s.requirePlatformAdmin).Put("/system/settings", s.handleUpdateSystemSettings)
+			r.With(s.requirePlatformAdmin, s.rateLimit("system-test-email", 5, time.Minute)).
+				Post("/system/settings/test-email", s.handleTestSystemEmail)
 
 			r.Get("/specs/{spec_id}", s.handleGetSpec)
 			r.Patch("/specs/{spec_id}", s.handlePatchSpec)

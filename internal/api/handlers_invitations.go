@@ -17,6 +17,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/fast-cicd/fast-cicd/internal/auth"
+	"github.com/fast-cicd/fast-cicd/internal/mail"
 	"github.com/fast-cicd/fast-cicd/internal/model"
 	"github.com/fast-cicd/fast-cicd/internal/store"
 )
@@ -61,6 +62,14 @@ func maskEmail(email string) string {
 
 func (s *Server) inviteURL(r *http.Request, token string) string {
 	base := strings.TrimRight(s.publicURL, "/")
+	if s.settings != nil {
+		value, err := s.settings.PublicURL(r.Context())
+		if err != nil {
+			s.log.Warn("read public url setting failed, using startup fallback", "error", err)
+		} else {
+			base = strings.TrimRight(value, "/")
+		}
+	}
 	if base == "" {
 		scheme := "http"
 		if r.TLS != nil {
@@ -73,8 +82,29 @@ func (s *Server) inviteURL(r *http.Request, token string) string {
 	return base + "/#/invite/" + token
 }
 
+// inviteMailer 从系统设置构造当前 SMTP 发送器；未启用时返回 nil，创建邀请仍返回链接。
+func (s *Server) inviteMailer(ctx context.Context) (mail.Sender, bool) {
+	if s.settings == nil || s.mailSender == nil {
+		return nil, false
+	}
+	cfg, enabled, err := s.settings.MailConfig(ctx)
+	if err != nil {
+		s.log.Warn("read smtp settings failed, invitation email skipped", "error", err)
+		return nil, false
+	}
+	if !enabled {
+		return nil, false
+	}
+	sender := s.mailSender(cfg)
+	if sender == nil {
+		return nil, false
+	}
+	return sender, true
+}
+
 func (s *Server) sendInviteEmail(r *http.Request, inv model.Invitation, inviteURL string) bool {
-	if s.mailer == nil {
+	sender, ok := s.inviteMailer(r.Context())
+	if !ok {
 		return false
 	}
 	spaceName := "fast-cicd 空间"
@@ -92,8 +122,8 @@ func (s *Server) sendInviteEmail(r *http.Request, inv model.Invitation, inviteUR
 		"该链接单次使用，请勿转发。若你并不认识邀请人，请忽略本邮件。\n"
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	if err := s.mailer.Send(ctx, inv.Email, "加入 "+spaceName+" 的邀请", body); err != nil {
-		s.log.Warn("invitation email send failed", "invitation_id", inv.ID, "error", err)
+	if err := sender.Send(ctx, inv.Email, "加入 "+spaceName+" 的邀请", body); err != nil {
+		s.log.Warn("invitation email send failed", "invitation_id", inv.ID, "code", string(mail.KindOf(err)))
 		return false
 	}
 	return true

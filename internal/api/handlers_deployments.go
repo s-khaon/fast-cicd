@@ -167,7 +167,7 @@ func (s *Server) executeDeployment(ctx context.Context, deployment model.Deploym
 				model.DeployFailed, deploy.ErrApplyFailed, "部署执行异常终止", nil, false, true)
 		}
 	}()
-	timeout := s.deployTimeout
+	timeout := s.deployTimeoutFor(ctx)
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
 	}
@@ -578,7 +578,7 @@ func (s *Server) createRollbackPlan(ctx context.Context, project model.Project, 
 		IngressClass:           target.IngressClass,
 		SpecHash:               previousSpec.AppSpecHash,
 		ImagePullSecret:        imagePullSecret,
-		ProgressDeadlineSecond: int(s.deployTimeout.Seconds()),
+		ProgressDeadlineSecond: int(s.deployTimeoutFor(ctx).Seconds()),
 	})
 	if err != nil {
 		return model.DeployPlan{}, err
@@ -608,7 +608,7 @@ func (s *Server) createRollbackPlan(ctx context.Context, project model.Project, 
 		ManifestYAML: string(manifest),
 		ManifestHash: appspec.ManifestHash(manifest),
 		DiffYAML:     appspec.Diff([]byte(previous.ManifestYAML), manifest),
-		ExpiresAt:    now.Add(s.planTTL),
+		ExpiresAt:    now.Add(s.planTTLFor(ctx)),
 		ConfirmedBy:  confirmedBy,
 	})
 }

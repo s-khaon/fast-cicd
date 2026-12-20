@@ -112,7 +112,7 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 	evidence := baseline.Evidence
 	evidence.PromptVersion = specPromptVersion
 
-	provider, providerErr := s.selectAIProvider(req.AIProvider)
+	provider, aiTimeout, providerErr := s.selectAIProvider(r.Context(), req.AIProvider)
 	fallback := false
 	adopted := []string{}
 	switch {
@@ -129,7 +129,7 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 		evidence.Model = provider.Model()
 		missing := ai.MissingFields(spec, evidence)
 		if len(missing) > 0 {
-			ctx, cancel := context.WithTimeout(r.Context(), s.cfg.AITimeout)
+			ctx, cancel := context.WithTimeout(r.Context(), aiTimeout)
 			resp, aiErr := provider.Complete(ctx, ai.Request{Facts: facts, Skeleton: spec, Missing: missing})
 			cancel()
 			if aiErr != nil {
@@ -336,21 +336,40 @@ func (s *Server) existingHosts(ctx context.Context, project model.Project, targe
 	return s.store.ListPlanHosts(ctx, project.SpaceID, target.ID, target.Namespace, project.ID)
 }
 
-func (s *Server) selectAIProvider(choice string) (ai.Provider, error) {
+// selectAIProvider 每次请求从系统设置读取 AI 配置，保存后立即生效。
+func (s *Server) selectAIProvider(ctx context.Context, choice string) (ai.Provider, time.Duration, error) {
+	timeout := s.aiTimeout
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
 	switch strings.ToLower(strings.TrimSpace(choice)) {
-	case "", "auto":
-		return s.aiProvider, nil
-	case "mock", "rules":
-		return &ai.MockProvider{}, nil
-	case "http", "cloud", "openai":
-		if _, ok := s.aiProvider.(*ai.HTTPProvider); !ok {
-			return nil, ai.NewError(ai.CodeNotConfigured, "AI 网关未配置，当前仅支持内置规则 Provider")
+	case "", "auto", "http", "cloud", "openai":
+		if s.aiProvider != nil {
+			return s.aiProvider, timeout, nil
 		}
-		return s.aiProvider, nil
+		cfg, err := s.settings.AIConfig(ctx)
+		if err != nil {
+			return nil, timeout, ai.NewError(ai.CodeNotConfigured, "读取 AI 设置失败")
+		}
+		if cfg.Timeout > 0 {
+			timeout = cfg.Timeout
+		}
+		provider := s.aiFactory(cfg)
+		switch strings.ToLower(strings.TrimSpace(choice)) {
+		case "auto", "":
+			return provider, timeout, nil
+		default:
+			if _, ok := provider.(*ai.MockProvider); ok {
+				return nil, timeout, ai.NewError(ai.CodeNotConfigured, "AI 网关未配置，当前仅支持内置规则 Provider")
+			}
+			return provider, timeout, nil
+		}
+	case "mock", "rules":
+		return &ai.MockProvider{}, timeout, nil
 	case "none", "disabled":
-		return nil, nil
+		return nil, timeout, nil
 	default:
-		return nil, ai.NewError(ai.CodeNotConfigured, "未知的 ai_provider，可选 auto/mock/http/none")
+		return nil, timeout, ai.NewError(ai.CodeNotConfigured, "未知的 ai_provider，可选 auto/mock/http/none")
 	}
 }
 
@@ -567,7 +586,7 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 		IngressClass:           target.IngressClass,
 		SpecHash:               spec.AppSpecHash,
 		ImagePullSecret:        imagePullSecret,
-		ProgressDeadlineSecond: int(s.deployTimeout.Seconds()),
+		ProgressDeadlineSecond: int(s.deployTimeoutFor(r.Context()).Seconds()),
 	})
 	if err != nil {
 		s.log.Error("render manifest failed", "spec_id", spec.ID, "error", err)
@@ -583,7 +602,7 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 	}
 	diff := appspec.Diff([]byte(previous), manifest)
 	now := s.now()
-	expiresAt := now.Add(s.planTTL)
+	expiresAt := now.Add(s.planTTLFor(r.Context()))
 	planHash := appspec.ComputePlanHash(appspec.PlanInput{
 		SpecHash:    spec.AppSpecHash,
 		TargetID:    target.ID.String(),

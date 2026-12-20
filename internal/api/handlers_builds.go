@@ -188,7 +188,7 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 
 	timeoutSeconds := req.TimeoutSeconds
 	if timeoutSeconds == 0 {
-		timeoutSeconds = int(s.buildTimeout.Seconds())
+		timeoutSeconds = int(s.buildTimeoutFor(r.Context()).Seconds())
 	}
 	if timeoutSeconds < 60 || timeoutSeconds > 7200 {
 		writeError(w, r, http.StatusBadRequest, CodeValidation, "timeout_seconds 必须在 60 到 7200 之间")
