@@ -130,3 +130,76 @@ func TestLoadRejectsInvalidRunnerSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestSelfLiteDefaultsDisabled(t *testing.T) {
+	cfg, err := load(validEnv())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SelfLiteEnabled {
+		t.Fatal("默认必须关闭")
+	}
+	if cfg.SelfLiteRepository != "" || cfg.SelfLiteTimeout != 20*time.Minute {
+		t.Fatalf("defaults = %+v", cfg)
+	}
+}
+
+func TestSelfLiteReadyzURLValidation(t *testing.T) {
+	env := validEnv()
+	env["FAST_CICD_SELF_LITE_ENABLED"] = "true"
+	env["FAST_CICD_SELF_LITE_READYZ_URL"] = "http://fast-cicd.fast-cicd.svc:8080/readyz"
+	if _, err := load(env); err != nil {
+		t.Fatalf("合法 readyz URL 应通过: %v", err)
+	}
+	for _, bad := range []string{"fast-cicd.fast-cicd.svc/readyz", "ftp://example.com/readyz"} {
+		env := validEnv()
+		env["FAST_CICD_SELF_LITE_ENABLED"] = "true"
+		env["FAST_CICD_SELF_LITE_READYZ_URL"] = bad
+		if _, err := load(env); err == nil {
+			t.Fatalf("readyz URL %q 应被拒绝", bad)
+		}
+	}
+}
+
+func TestSelfLiteEnabledWithoutRepository(t *testing.T) {
+	env := validEnv()
+	env["FAST_CICD_SELF_LITE_ENABLED"] = "true"
+	cfg, err := load(env)
+	if err != nil {
+		t.Fatalf("空 repository 应合法: %v", err)
+	}
+	if cfg.SelfLiteRepository != "" {
+		t.Fatalf("repository = %q, want empty", cfg.SelfLiteRepository)
+	}
+}
+
+func TestSelfLiteEnabledValidation(t *testing.T) {
+	env := validEnv()
+	env["FAST_CICD_SELF_LITE_ENABLED"] = "true"
+	env["FAST_CICD_SELF_LITE_REPOSITORY"] = "ccr.ccs.tencentyun.com/skhaon/fast-cicd"
+	env["FAST_CICD_SELF_LITE_NAMESPACE"] = "fast-cicd"
+	env["FAST_CICD_SELF_LITE_DEPLOYMENT"] = "fast-cicd"
+	env["FAST_CICD_SELF_LITE_TIMEOUT"] = "15m"
+	cfg, err := load(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.SelfLiteEnabled || cfg.SelfLiteTimeout != 15*time.Minute {
+		t.Fatalf("cfg = %+v", cfg)
+	}
+
+	for _, repo := range []string{"https://ccr.example.com/repo", "ccr.example.com/repo:tag", "ccr.example.com/repo@sha256:abc"} {
+		env := validEnv()
+		env["FAST_CICD_SELF_LITE_ENABLED"] = "true"
+		env["FAST_CICD_SELF_LITE_REPOSITORY"] = repo
+		if _, err := load(env); err == nil {
+			t.Fatalf("repo %q 应被拒绝", repo)
+		}
+	}
+	env = validEnv()
+	env["FAST_CICD_SELF_LITE_ENABLED"] = "true"
+	env["FAST_CICD_SELF_LITE_TIMEOUT"] = "1m"
+	if _, err := load(env); err == nil {
+		t.Fatal("过短 timeout 应被拒绝")
+	}
+}

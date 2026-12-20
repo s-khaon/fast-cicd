@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+{{- include "fast-cicd.validateSelfLite" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -23,8 +24,13 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
+{{- if .Values.selfManagement.lite.enabled }}
+      serviceAccountName: {{ include "fast-cicd.selfDispatchServiceAccountName" . }}
+      automountServiceAccountToken: true
+{{- else }}
       serviceAccountName: {{ include "fast-cicd.serviceAccountName" . }}
       automountServiceAccountToken: false
+{{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

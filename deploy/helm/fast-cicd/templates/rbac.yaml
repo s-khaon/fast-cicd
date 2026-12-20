@@ -23,7 +23,7 @@ metadata:
     {{- include "fast-cicd.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
-    resources: ["configmaps", "secrets", "services", "pods"]
+    resources: ["configmaps", "services", "pods"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["pods/log"]

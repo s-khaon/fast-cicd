@@ -1,4 +1,4 @@
-# 安全模型（v0.1.0）
+# 安全模型（v0.1.6）
 
 ## 信任边界
 
@@ -7,6 +7,23 @@
 - 平台访问用户集群时，只使用用户上传的 namespace 级凭证；凭证经加密后落库。
 - 构建 Runner 与控制面分离，不挂载宿主机 `docker.sock`，不使用 `privileged`/`hostPath`/`hostNetwork`。
 - Runner 只接收「只读快照 + BuildKit 任务 + Harbor 登录信息 + 构建 secret」，**不接收源码凭证**；控制面不把源码写入磁盘。
+
+### P1-lite 平台自升级权限
+
+`selfManagement.lite.enabled=true` 时，控制面 Deployment 的 `serviceAccountName` 切换到 `<deployment>-self-dispatch`，并自动挂载该 SA 的 token：
+
+- dispatcher：`batch/jobs` create/get/list/watch/delete；`apps/deployments` get；`pods` get/list/watch；`pods/log` get。**不能 patch Deployment、不能读 Secret。**
+- upgrader：仅升级 Job Pod 使用，`apps/deployments` get/patch（`resourceNames` 只含配置的 Deployment）、`apps/replicasets` get/list/watch、`pods` get/list/watch、`pods/log` get。**不能读 Secret、不能 delete、不能 cluster-admin。**
+- Job 只 JSON Patch `initContainers[migrate].image` 与 `containers[control-plane].image` 及平台注解，不改副本/资源/Env/探针/Ingress。
+- 关闭开关时保留原有 `fast-cicd` SA/Role，渲染与 v0.1.2 字节级一致。
+- 控制面主 SA 的旧 Role 已移除未使用的 `secrets` 读权限；开启 lite 后该 SA 不再挂载 token。
+
+**风险承认（F4/F7）**：`create jobs` 仍是高权限——能创建 Job 就能在该 namespace 运行任意镜像的 Pod，并引用已有 SA 或 Secret；RBAC 的“不能读 Secret”不等于无法间接取得 Secret。当前实现也没有设计中的“独立 audience projected token”，控制面 Pod 直接使用 dispatcher SA 的默认挂载 token，权限集中在控制面进程。生产环境应叠加：
+
+1. namespace 设置 `pod-security.kubernetes.io/enforce=restricted`；
+2. 使用 Kyverno/Gatekeeper 或 chart 可选的 `selfManagement.lite.jobPolicy.enabled=true`（ValidatingAdmissionPolicy，要求 K8s 1.30+；不支持时保持 false）限制自升级 Job 只能使用 upgrader SA；
+3. NetworkPolicy 限制该 namespace 出站；
+4. 对 `system:serviceaccount:<ns>:<fullname>-self-dispatch` 的 `create jobs` 做审计告警。
 
 ## 凭证用途（allowed_uses）
 

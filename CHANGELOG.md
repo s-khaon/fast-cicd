@@ -5,22 +5,126 @@
 
 ## [Unreleased]
 
-## [0.1.2] - 2026-12-19
+## [0.1.6] - 2026-12-20
+
+合并 `main` 分支上 0.1.1/0.1.2 两个修复（此前只存在于 `main`，从未发布 tag），并统一版本号。
 
 ### Fixed
 
+- Helm chart 的 `master-key` 生成补齐 `Secret.data` 所需的 base64：此前直接把 base64 文本写进 `data`，容器内 `FAST_CICD_MASTER_KEY` 变成二进制，控制面启动即报“不是合法 base64”。现改为对值再编码一次，已有 Secret 中的密钥仍经 `lookup` 原样复用。
 - 「接入 K3s」表单内联创建凭证时未写入 `allowed_uses`，凭证落成空数组：target 自检显示 `VERIFIED`，但部署时被 `CREDENTIAL_USE_NOT_ALLOWED` 拒绝。现在内联创建与 `POST /credentials` 使用同一套默认用途（`sa_token`/`kubeconfig` 为 `kube_deploy`）。
-- 新增数据修复迁移 `0005`，为历史空 `allowed_uses` 的凭证按类型补齐默认用途，升级后已有 target 无需重新接入即可部署。
+- 新增数据修复迁移，为历史空 `allowed_uses` 的凭证按类型补齐默认用途，升级后已有 target 无需重新接入即可部署。
 
 ### Added
 
 - `DELETE /api/v1/spaces/{sid}/targets/{tid}`：删除未被部署计划或部署记录引用的 target，并在控制台「K3s 目标」列表提供删除按钮，用于清理接入失败留下的 `DEGRADED` target；被引用的 target 返回 `409 CONFLICT`。
 
-## [0.1.1] - 2026-12-19
+### Changed
+
+- 数据修复迁移由 `0005_credential_allowed_uses_repair.sql` 重命名为 `0006_credential_allowed_uses_repair.sql`，避免与 `0005_self_upgrade_lite.sql` 重号；迁移按文件名排序执行，0.1.5 及更早的环境升级后会自动补跑该修复。
+- `main` 分支曾把上述两个修复分别记为 0.1.1 与 0.1.2，与已发布的 `feature` 线（控制台视觉重做、控制台 v2）版本号重号且从未打 tag；本版本统一在 0.1.6 记录，不修改任何已发布 tag 或历史提交。
+
+## [0.1.5] - 2026-12-20
+
+按 K3s 运维验证报告加固自升级护栏、超时、readyz 与锁恢复。
 
 ### Fixed
 
-- Helm chart 的 `master-key` 生成补齐 `Secret.data` 所需的 base64：此前直接把 base64 文本写进 `data`，容器内 `FAST_CICD_MASTER_KEY` 变成二进制，控制面启动即报“不是合法 base64”。现改为对值再编码一次，已有 Secret 中的密钥仍经 `lookup` 原样复用。
+- `selfManagement.lite.namespace` 只允许留空或等于安装 namespace，其他值由 chart `fail`；RBAC 统一使用 `selfLiteNamespace`。
+- `selfManagement.lite.deployment` 只允许留空或等于 chart Deployment 名；不再接受导致 404 的自定义目标。
+- 文案明确：0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4。
+- 控制面主 SA Role 移除未使用的 `secrets` 读权限；文档承认 `create jobs` 的提权边界，并提供可选 `jobPolicy` ValidatingAdmissionPolicy。
+- Job `activeDeadlineSeconds = timeout + 5m`（30m–60m），timeout 恢复 5m–45m。
+- 新增 `FAST_CICD_SELF_LITE_READYZ_URL`，chart 注入 `http://<fullname>.<ns>.svc:<service.port>/readyz`；Plan 携带 `readyz_url`。
+- 升级锁新增 `lite-upgrade-lock-until`，过期锁自动忽略，unlock/回滚同时清理两个注解。
+- 幂等成功分支要求两个 image 仍等于目标镜像，避免 Helm 重置后重放旧 Job 误报成功。
+
+### Notes
+
+- 控制面仍使用 dispatcher SA 的默认挂载 token，不是独立 audience 的 projected token；权限集中在控制面进程。
+- ValidatingAdmissionPolicy 需要 K8s 1.30+，K3s 不支持时保持 `selfManagement.lite.jobPolicy.enabled=false`。
+- 真实 K3s 的私有镜像拉取、RBAC、rollout/回滚与锁过期仍需现场验证。
+
+## [0.1.4] - 2026-12-20
+
+修复真实 K3s 上私有镜像与默认仓库的两个问题。
+
+### Fixed
+
+- 自升级 Job 的 `imagePullSecrets`：upgrader ServiceAccount 继承 `.Values.imagePullSecrets`，`BuildJob` 同时复制当前 Deployment 的 `spec.template.spec.imagePullSecrets` 作为双保险。
+- `selfManagement.lite.repository` 与 `FAST_CICD_SELF_LITE_REPOSITORY` 默认改为空；`GET /api/v1/self` 在未配置时从当前 `control-plane` 镜像推导仓库，plan 继续拒绝跨仓库。
+- 新增 Helm 渲染断言：关闭时无自升级对象、开启时 upgrader SA 带 pull secrets、自定义 `deployment` 时 SA 名一致。
+
+## [0.1.3] - 2026-12-20
+
+平台自管理 P1-lite：只做镜像自升级，Helm 继续拥有全部结构。
+
+### Added
+
+- `selfManagement.lite.enabled`（默认 false）与 dispatcher/upgrader 两套最小权限 ServiceAccount/Role。
+- `internal/selfmanage/lite`：plan/digest 校验、确定性 Job、只改两个 image 与 3 个注解的 JSON Patch、rollout/readyz/自动回滚。
+- platform-admin-only API：`GET /api/v1/self`、plan/confirm/get/list/abort；`/me` 返回 `is_platform_admin`。
+- `0005_self_upgrade_lite.sql`：`system_upgrade` 表、唯一 `plan_hash`、活动升级唯一索引、`user.is_platform_admin`。
+- 控制台“设置与审计 → 平台升级”页面；bootstrap 管理员默认授权。
+- `fast-cicd self-upgrade image|grant|revoke` 子命令。
+
+### Notes
+
+- 只替换 `migrate` 与 `control-plane` 的 image，不改副本/资源/Env/探针/Ingress、Service、ConfigMap、SA/RBAC、Secret、PG。
+- 关闭开关时 Helm 渲染与 v0.1.2 字节级一致；旧 `fast-cicd` SA/Role 保留。
+- 首次从 0.1.2 升级到 0.1.3 必须先执行一次 Helm 安装/升级；0.1.2 没有 `self-upgrade` 子命令。
+- **Helm 升级会覆盖镜像**：每次 `helm upgrade` 后需在页面重新应用期望 digest，或直接把 chart `image.tag` 设为期望版本。
+- 真实 K3s 的权限/Helm 覆盖/迁移失败回滚（L-3/L-4/L-5）需在 K3s 环境验证，本次未声称已验证。
+
+## [0.1.2] - 2026-12-20
+
+控制台 v2：常驻侧栏、hash 分区路由、部署确认四步向导与独立滚动内容区。
+
+### Added
+
+- 固定顶栏 + 常驻侧栏三态：≥1280 完整侧栏、900–1279 图标栏、<900 抽屉并带明显菜单按钮。
+- 真 hash 路由：概览、项目（详情二级 Tab：概览/构建/部署/设置）、构建（独立详情页 + SSE 日志）、部署（四步确认 + 详情/回滚）、资源（凭证与仓库/K8s 目标）、设置与审计（成员/执行器/审计/空间设置）；未知路由回落概览，浏览器前进/后退可用。
+- 部署确认拆为 4 步（基础/网络与存储/健康检查/确认），保留 AI 字段来源与置信度、语义校验、危险字段拦截、plan_hash 倒计时/过期/改动失效、manifest 与 diff、确认后才可部署；底部操作条 sticky。
+- 列表分页、搜索、状态筛选与紧凑模式；构建日志与部署事件在容器内滚动。
+
+### Changed
+
+- 移除旧 `#output` 调试面板，错误改用字段错误、提示条与 toast。
+- 移动端表格只保留关键列，操作列保持可见；1440/1024/390 无页面级横向滚动。
+- 新增凭证、K8s 目标与项目创建抽屉，复用现有 API。
+
+### Notes
+
+- 未修改后端 API 契约与业务逻辑；成员邀请、Runner 管理、项目/空间编辑保留入口并标注“未开放”。
+- CSP 保持 `style-src 'self'`、`script-src 'self'`；无 CDN、外部字体、内联脚本/样式，图标为内联 SVG。
+- 版本升级为 `0.1.2`（`VERSION`、二进制、Chart、kustomize、Dockerfile 与文档示例）。
+
+## [0.1.1] - 2026-12-19
+
+控制台视觉重做，对齐交互原型；API 契约、元素 ID 与业务逻辑保持不变。
+
+### Changed
+
+- 新增应用外壳：深色侧栏分区导航、56–58px 顶栏、空间切换、移动端横向导航。
+- 重做登录页：左侧品牌与能力说明、右侧登录卡片，桌面与移动端分别适配。
+- 统一设计语言：卡片、表格、表单、按钮、状态徽章、证据/校验列表、日志与代码块、空状态与错误态。
+- 响应式适配 1440 桌面、平板折叠侧栏与 390 手机，表格横向滚动、表单单列、日志自适应。
+- 部署状态改为语义徽章（成功/失败/回滚/进行中），构建与 AppSpec 状态同步徽章化。
+- 版本升级为 `0.1.1`（`VERSION`、二进制、Chart、kustomize、Dockerfile 与文档示例）。
+
+### Notes
+
+- 未引入 CDN、外部字体或内联脚本/样式，继续满足 `style-src 'self'` 与 `script-src 'self'`。
+- 图标全部为内联 SVG；无新增图片资源。
+- 未修改任何 API、数据模型、迁移或部署/回滚逻辑。
+
+[Unreleased]: https://github.com/s-khaon/fast-cicd/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.6
+[0.1.5]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.5
+[0.1.4]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.4
+[0.1.3]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.3
+[0.1.2]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.2
+[0.1.1]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.1
 
 ## [0.1.0] - 2026-12-18
 
@@ -63,7 +167,4 @@
 - 仓库不含真实密钥、内网地址或 kubeconfig；示例统一使用 `example.com`、`198.51.100.0/24` 与 `<CHANGE_ME_...>`。
 - 全历史 gitleaks 零命中；CI 持续校验。
 
-[Unreleased]: https://github.com/fast-cicd/fast-cicd/compare/v0.1.2...HEAD
-[0.1.2]: https://github.com/fast-cicd/fast-cicd/compare/v0.1.1...v0.1.2
-[0.1.1]: https://github.com/fast-cicd/fast-cicd/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/fast-cicd/fast-cicd/releases/tag/v0.1.0
+[0.1.0]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.0

@@ -41,6 +41,35 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- end -}}
 
+{{- define "fast-cicd.selfDispatchServiceAccountName" -}}
+{{- printf "%s-self-dispatch" (include "fast-cicd.selfLiteDeployment" .) -}}
+{{- end -}}
+
+{{- define "fast-cicd.selfUpgraderServiceAccountName" -}}
+{{- printf "%s-self-upgrader" (include "fast-cicd.selfLiteDeployment" .) -}}
+{{- end -}}
+
+{{- define "fast-cicd.selfLiteNamespace" -}}
+{{- default .Release.Namespace .Values.selfManagement.lite.namespace -}}
+{{- end -}}
+
+{{- define "fast-cicd.validateSelfLite" -}}
+{{- if .Values.selfManagement.lite.enabled -}}
+{{- $ns := .Values.selfManagement.lite.namespace -}}
+{{- if and $ns (ne $ns .Release.Namespace) -}}
+{{- fail (printf "selfManagement.lite.namespace=%s must be empty or equal to the install namespace %s (P1-lite only supports same-namespace)" $ns .Release.Namespace) -}}
+{{- end -}}
+{{- $dep := .Values.selfManagement.lite.deployment -}}
+{{- if and $dep (ne $dep (include "fast-cicd.fullname" .)) -}}
+{{- fail (printf "selfManagement.lite.deployment=%s must be empty or equal to the actual Deployment name %s (P1-lite only supports the chart Deployment)" $dep (include "fast-cicd.fullname" .)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "fast-cicd.selfLiteDeployment" -}}
+{{- default (include "fast-cicd.fullname" .) .Values.selfManagement.lite.deployment -}}
+{{- end -}}
+
 {{- define "fast-cicd.image" -}}
 {{- printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) -}}
 {{- end -}}

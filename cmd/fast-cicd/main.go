@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,12 +25,13 @@ import (
 	"github.com/fast-cicd/fast-cicd/internal/deploy"
 	"github.com/fast-cicd/fast-cicd/internal/kube"
 	"github.com/fast-cicd/fast-cicd/internal/model"
+	"github.com/fast-cicd/fast-cicd/internal/selfmanage/lite"
 	"github.com/fast-cicd/fast-cicd/internal/store"
 	"github.com/fast-cicd/fast-cicd/internal/store/postgres"
 )
 
 var (
-	version = "0.1.2"
+	version = "0.1.6"
 	commit  = "dev"
 )
 
@@ -58,8 +60,16 @@ func main() {
 			fmt.Fprintln(os.Stderr, "fast-cicd deploy-check:", err)
 			os.Exit(1)
 		}
+	case "self-upgrade":
+		code, err := runSelfUpgrade(os.Args[2:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fast-cicd self-upgrade:", err)
+		}
+		if code != 0 {
+			os.Exit(code)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "usage: fast-cicd [serve|migrate|version|deploy-check]\n")
+		fmt.Fprintf(os.Stderr, "usage: fast-cicd [serve|migrate|version|deploy-check|self-upgrade]\n")
 		os.Exit(2)
 	}
 }
@@ -199,6 +209,7 @@ func runServe() error {
 	if err != nil {
 		return err
 	}
+	server.StartSelfReconciler(ctx)
 
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,
@@ -263,6 +274,15 @@ func bootstrapAdmin(ctx context.Context, st store.Store, cfg config.Config, log 
 		}
 	}
 
+	// bootstrap 邮箱始终是平台管理员，避免自升级功能被锁死。
+	if !user.IsPlatformAdmin {
+		user, err = st.SetUserPlatformAdmin(ctx, user.ID, true)
+		if err != nil {
+			return err
+		}
+		log.Info("bootstrap admin granted platform admin", "email", user.Email)
+	}
+
 	spaces, err := st.ListSpacesForUser(ctx, user.ID)
 	if err != nil {
 		return err
@@ -276,4 +296,93 @@ func bootstrapAdmin(ctx context.Context, st store.Store, cfg config.Config, log 
 	}
 	log.Info("personal space created", "space_id", space.ID)
 	return nil
+}
+
+// runSelfUpgrade 是自升级 Job 与平台管理员授权入口。
+// image 子命令只在升级 Job Pod 内执行；Pod 外会因缺少 in-cluster 凭据被明确拒绝。
+func runSelfUpgrade(args []string) (int, error) {
+	if len(args) == 0 {
+		return 2, errors.New("需要子命令 image、grant 或 revoke")
+	}
+	switch args[0] {
+	case "image":
+		return runSelfUpgradeImage()
+	case "grant":
+		return runSelfUpgradeAdmin(args[1:], true)
+	case "revoke":
+		return runSelfUpgradeAdmin(args[1:], false)
+	default:
+		return 2, fmt.Errorf("未知子命令 %q", args[0])
+	}
+}
+
+func runSelfUpgradeImage() (int, error) {
+	raw := os.Getenv(lite.EnvPlan)
+	if raw == "" {
+		return lite.ExitPrecondition, errors.New("FAST_CICD_LITE_PLAN 未配置")
+	}
+	plan, err := lite.ParsePlan(raw)
+	if err != nil {
+		return lite.ExitPrecondition, err
+	}
+	if id := os.Getenv(lite.EnvUpgradeID); id != "" && id != plan.UpgradeID.String() {
+		return lite.ExitPrecondition, errors.New("upgrade id 与计划不一致")
+	}
+	if ns := os.Getenv(lite.EnvNamespace); ns != "" && ns != plan.Namespace {
+		return lite.ExitPrecondition, errors.New("namespace 与计划不一致")
+	}
+	if dep := os.Getenv(lite.EnvDeployment); dep != "" && dep != plan.Deployment {
+		return lite.ExitPrecondition, errors.New("deployment 与计划不一致")
+	}
+	if err := plan.Validate(); err != nil {
+		return lite.ExitPrecondition, err
+	}
+	client, err := kube.InClusterClientset(kube.SelfUpgraderUserAgent)
+	if err != nil {
+		return lite.ExitPrecondition, fmt.Errorf("self-upgrade image 只能在升级 Job Pod 内执行: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), lite.PlanTimeoutOrDefault(plan)+5*time.Minute)
+	defer cancel()
+	res := lite.Run(ctx, lite.RunOptions{Client: client, Plan: plan})
+	if res.ErrorCode != "" {
+		return res.ExitCode, fmt.Errorf("%s: %s", res.ErrorCode, res.Message)
+	}
+	return res.ExitCode, nil
+}
+
+func runSelfUpgradeAdmin(args []string, grant bool) (int, error) {
+	fs := flag.NewFlagSet("self-upgrade admin", flag.ContinueOnError)
+	email := fs.String("email", "", "平台管理员邮箱")
+	dbURL := fs.String("database-url", os.Getenv("FAST_CICD_DATABASE_URL"), "数据库连接串")
+	if err := fs.Parse(args); err != nil {
+		return 2, err
+	}
+	emailValue := strings.ToLower(strings.TrimSpace(*email))
+	if emailValue == "" {
+		return 2, errors.New("--email 必填")
+	}
+	if *dbURL == "" {
+		return 2, errors.New("FAST_CICD_DATABASE_URL 或 --database-url 未配置")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	st, err := postgres.New(ctx, *dbURL)
+	if err != nil {
+		return 1, err
+	}
+	defer st.Close()
+	user, err := st.GetUserByEmail(ctx, emailValue)
+	if err != nil {
+		return 1, err
+	}
+	updated, err := st.SetUserPlatformAdmin(ctx, user.ID, grant)
+	if err != nil {
+		return 1, err
+	}
+	action := "grant"
+	if !grant {
+		action = "revoke"
+	}
+	fmt.Printf("%s is_platform_admin=%t (%s)\n", updated.Email, updated.IsPlatformAdmin, action)
+	return 0, nil
 }
