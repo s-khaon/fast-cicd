@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+{{- $metrics := .Values.metrics | default dict }}
+{{- $sm := $metrics.serviceMonitor | default dict }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -13,6 +15,12 @@ spec:
       port: {{ .Values.service.port }}
       targetPort: http
       protocol: TCP
+{{- if or $metrics.enabled (default false $sm.enabled) }}
+    - name: metrics
+      port: {{ $metrics.port | default 9090 }}
+      targetPort: http
+      protocol: TCP
+{{- end }}
   selector:
     {{- include "fast-cicd.selectorLabels" . | nindent 4 }}
 ---

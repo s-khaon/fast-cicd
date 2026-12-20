@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 {{- include "fast-cicd.validateSelfLite" . }}
+{{- $metrics := .Values.metrics | default dict }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -23,6 +24,9 @@ spec:
         {{- include "fast-cicd.selectorLabels" . | nindent 8 }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with $metrics.annotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
 {{- $lite := include "fast-cicd.selfLite" . | fromYaml }}
 {{- if $lite.enabled }}
@@ -141,10 +145,33 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+{{- if .Values.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- toYaml .Values.affinity | nindent 8 }}
+{{- else if gt (int .Values.replicaCount) 1 }}
+      # 多副本默认软反亲和：优先分散到不同节点，但不阻塞调度。
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "fast-cicd.selectorLabels" . | nindent 20 }}
+{{- end }}
+{{- if .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml .Values.topologySpreadConstraints | nindent 8 }}
+{{- else if gt (int .Values.replicaCount) 1 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "fast-cicd.selectorLabels" . | nindent 14 }}
+{{- end }}
       {{- with .Values.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+{{- $pdb := .Values.podDisruptionBudget | default dict }}
+{{- if and (default false $pdb.enabled) (gt (int .Values.replicaCount) 1) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "fast-cicd.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fast-cicd.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ $pdb.minAvailable | default 1 }}
+  selector:
+    matchLabels:
+      {{- include "fast-cicd.selectorLabels" . | nindent 6 }}
+{{- end }}

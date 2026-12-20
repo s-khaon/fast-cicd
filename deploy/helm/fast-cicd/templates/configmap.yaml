@@ -8,6 +8,17 @@ metadata:
     {{- include "fast-cicd.labels" . | nindent 4 }}
 data:
 {{- $smtp := .Values.config.smtp | default dict }}
+{{- $proxy := .Values.proxy | default dict }}
+{{- $noProxy := $proxy.noProxy }}
+{{- if not $noProxy }}
+{{- $noProxy = printf "localhost,127.0.0.1,.svc,.cluster.local,kubernetes.default.svc,%s,%s-postgres" (include "fast-cicd.fullname" .) (include "fast-cicd.fullname" .) }}
+{{- end }}
+  HTTP_PROXY: {{ $proxy.httpProxy | default "" | quote }}
+  HTTPS_PROXY: {{ $proxy.httpsProxy | default "" | quote }}
+  NO_PROXY: {{ $noProxy | quote }}
+  http_proxy: {{ $proxy.httpProxy | default "" | quote }}
+  https_proxy: {{ $proxy.httpsProxy | default "" | quote }}
+  no_proxy: {{ $noProxy | quote }}
   FAST_CICD_ADDR: {{ .Values.config.addr | quote }}
   FAST_CICD_LOG_LEVEL: {{ .Values.config.logLevel | quote }}
   FAST_CICD_COOKIE_SECURE: {{ .Values.config.cookieSecure | quote }}

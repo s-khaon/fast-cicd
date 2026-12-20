@@ -14,7 +14,18 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
+# 生产建议 2 副本：会话为无状态签名 Cookie，限流为进程内（总量随副本数放大），
+# 部署执行由 DB 租约收敛；详见 docs/operations.md。
 replicaCount: 1
+
+# 2 副本及以上时自动渲染 PDB，保证滚动/节点维护至少保留 1 个可用副本。
+# 单副本默认不渲染，避免 drain 被永久阻塞。
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# 显式覆盖拓扑打散；留空时 2 副本及以上自动使用 hostname 软打散。
+topologySpreadConstraints: []
 
 config:
   addr: ":8080"
@@ -157,6 +168,24 @@ service:
   type: ClusterIP
   port: 80
 
+# Prometheus /metrics：控制面在同一 HTTP 端口暴露文本指标。
+# 默认只增加一个 Service 端口，不安装 Prometheus Operator；serviceMonitor 需集群已有 CRD。
+metrics:
+  enabled: true
+  # Service 上的 metrics 端口（targetPort 仍为 http）。
+  port: 9090
+  # 追加到 Pod 的抓取注解（使用 annotation 抓取方案时填写，例如 prometheus.io/scrape）。
+  annotations: {}
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    path: /metrics
+    # 与 Prometheus 选择器匹配的额外标签。
+    additionalLabels: {}
+    # 留空时与 chart 安装 namespace 一致。
+    namespace: ""
+
 resources:
   requests:
     cpu: 100m
@@ -183,6 +212,15 @@ securityContext:
 nodeSelector: {}
 tolerations: []
 affinity: {}
+
+# 控制面出网代理：只影响控制面访问 GitHub/GitLab/AI/SMTP，与 runner.env 的
+# 构建/拉取代理完全分离。noProxy 留空时自动覆盖集群内 Service、PostgreSQL、
+# K8s API 与回环地址，避免把内部流量送进代理。
+# 代理凭证请通过 existingSecret 或 `--set-file` 注入，不要提交到 values。
+proxy:
+  httpProxy: ""
+  httpsProxy: ""
+  noProxy: ""
 
 # 构建 Runner：rootless BuildKit，不挂 docker.sock，源码只经内部流式快照传输。
 # mode=internal 时由本 chart 部署 Runner；external 表示使用集群外自建 Runner（相同镜像与令牌）；

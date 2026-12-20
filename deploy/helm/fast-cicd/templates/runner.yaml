@@ -43,6 +43,10 @@ spec:
           image: {{ printf "%s:%s" .Values.runner.image.repository (default (include "fast-cicd.imageTag" .) .Values.runner.image.tag) | quote }}
           imagePullPolicy: {{ .Values.runner.image.pullPolicy }}
           command: ["/fast-cicd-runner"]
+          ports:
+            - name: health
+              containerPort: 8081
+              protocol: TCP
           env:
             - name: FAST_CICD_CONTROL_PLANE_URL
               value: {{ $controlPlane | quote }}
@@ -57,6 +61,8 @@ spec:
                   fieldPath: metadata.name
             - name: FAST_CICD_RUNNER_WORKDIR
               value: /tmp/fast-cicd-runner
+            - name: FAST_CICD_RUNNER_HEALTH_ADDR
+              value: ":8081"
             - name: FAST_CICD_RUNNER_POLL_INTERVAL
               value: {{ .Values.runner.pollInterval | quote }}
             - name: FAST_CICD_MAX_SNAPSHOT_BYTES
@@ -85,6 +91,24 @@ spec:
             capabilities:
               drop:
                 - ALL
+          # liveness 只看进程存活，避免长构建被误杀；readiness 在 2 分钟内无法
+          # 接触控制面时转 NotReady，提示调度/网络异常，避免假死 Pod 持续接任务。
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
           resources:
             {{- toYaml .Values.runner.resources | nindent 12 }}
           volumeMounts:

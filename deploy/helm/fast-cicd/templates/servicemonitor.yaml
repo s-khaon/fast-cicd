@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0
+{{- $metrics := .Values.metrics | default dict }}
+{{- $sm := $metrics.serviceMonitor | default dict }}
+{{- if (default false $sm.enabled) }}
+# 可选：集群已安装 Prometheus Operator 时才启用；chart 不强制安装 CRD。
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "fast-cicd.fullname" . }}
+  namespace: {{ default .Release.Namespace $sm.namespace }}
+  labels:
+    {{- include "fast-cicd.labels" . | nindent 4 }}
+    {{- with $sm.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "fast-cicd.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: metrics
+      path: {{ $sm.path | default "/metrics" }}
+      interval: {{ $sm.interval | default "30s" }}
+      scrapeTimeout: {{ $sm.scrapeTimeout | default "10s" }}
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+{{- end }}
