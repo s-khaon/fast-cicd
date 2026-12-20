@@ -375,6 +375,30 @@ func (p *Postgres) UpdateTargetProbe(ctx context.Context, spaceID, targetID uuid
 	return scanTarget(row)
 }
 
+// DeleteTarget 删除未被部署计划或部署记录引用的 target。
+func (p *Postgres) DeleteTarget(ctx context.Context, spaceID, targetID uuid.UUID) error {
+	tag, err := p.pool.Exec(ctx, `
+		DELETE FROM k3s_target t
+		WHERE t.space_id = $1 AND t.id = $2
+		  AND NOT EXISTS (SELECT 1 FROM deploy_plan dp WHERE dp.target_id = t.id)
+		  AND NOT EXISTS (SELECT 1 FROM deployment d WHERE d.target_id = t.id)`, spaceID, targetID)
+	if err != nil {
+		return mapErr(err)
+	}
+	if tag.RowsAffected() > 0 {
+		return nil
+	}
+	var exists bool
+	if err := p.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM k3s_target WHERE space_id = $1 AND id = $2)`, spaceID, targetID).Scan(&exists); err != nil {
+		return mapErr(err)
+	}
+	if exists {
+		return store.ErrConflict
+	}
+	return store.ErrNotFound
+}
+
 func (p *Postgres) InsertAuditEvent(ctx context.Context, e model.AuditEvent) error {
 	_, err := p.pool.Exec(ctx, `
 		INSERT INTO audit_event (space_id, actor_id, action, resource_type, resource_id, result, request_id)

@@ -56,6 +56,7 @@ type Store interface {
 	ListTargets(ctx context.Context, spaceID uuid.UUID) ([]model.Target, error)
 	GetTarget(ctx context.Context, spaceID, targetID uuid.UUID) (model.Target, error)
 	UpdateTargetProbe(ctx context.Context, spaceID, targetID uuid.UUID, status string, quota json.RawMessage, probedAt time.Time) (model.Target, error)
+	DeleteTarget(ctx context.Context, spaceID, targetID uuid.UUID) error
 
 	InsertAuditEvent(ctx context.Context, e model.AuditEvent) error
 	ListAuditEvents(ctx context.Context, spaceID uuid.UUID, limit int) ([]model.AuditEvent, error)

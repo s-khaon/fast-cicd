@@ -5,6 +5,25 @@
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-20
+
+合并 `main` 分支上 0.1.1/0.1.2 两个修复（此前只存在于 `main`，从未发布 tag），并统一版本号。
+
+### Fixed
+
+- Helm chart 的 `master-key` 生成补齐 `Secret.data` 所需的 base64：此前直接把 base64 文本写进 `data`，容器内 `FAST_CICD_MASTER_KEY` 变成二进制，控制面启动即报“不是合法 base64”。现改为对值再编码一次，已有 Secret 中的密钥仍经 `lookup` 原样复用。
+- 「接入 K3s」表单内联创建凭证时未写入 `allowed_uses`，凭证落成空数组：target 自检显示 `VERIFIED`，但部署时被 `CREDENTIAL_USE_NOT_ALLOWED` 拒绝。现在内联创建与 `POST /credentials` 使用同一套默认用途（`sa_token`/`kubeconfig` 为 `kube_deploy`）。
+- 新增数据修复迁移，为历史空 `allowed_uses` 的凭证按类型补齐默认用途，升级后已有 target 无需重新接入即可部署。
+
+### Added
+
+- `DELETE /api/v1/spaces/{sid}/targets/{tid}`：删除未被部署计划或部署记录引用的 target，并在控制台「K3s 目标」列表提供删除按钮，用于清理接入失败留下的 `DEGRADED` target；被引用的 target 返回 `409 CONFLICT`。
+
+### Changed
+
+- 数据修复迁移由 `0005_credential_allowed_uses_repair.sql` 重命名为 `0006_credential_allowed_uses_repair.sql`，避免与 `0005_self_upgrade_lite.sql` 重号；迁移按文件名排序执行，0.1.5 及更早的环境升级后会自动补跑该修复。
+- `main` 分支曾把上述两个修复分别记为 0.1.1 与 0.1.2，与已发布的 `feature` 线（控制台视觉重做、控制台 v2）版本号重号且从未打 tag；本版本统一在 0.1.6 记录，不修改任何已发布 tag 或历史提交。
+
 ## [0.1.5] - 2026-12-20
 
 按 K3s 运维验证报告加固自升级护栏、超时、readyz 与锁恢复。
@@ -99,7 +118,10 @@
 - 图标全部为内联 SVG；无新增图片资源。
 - 未修改任何 API、数据模型、迁移或部署/回滚逻辑。
 
-[Unreleased]: https://github.com/s-khaon/fast-cicd/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/s-khaon/fast-cicd/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.6
+[0.1.5]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.5
+[0.1.4]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.4
 [0.1.3]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.3
 [0.1.2]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.2
 [0.1.1]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.1

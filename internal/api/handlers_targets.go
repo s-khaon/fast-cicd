@@ -5,6 +5,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/fast-cicd/fast-cicd/internal/crypto"
 	"github.com/fast-cicd/fast-cicd/internal/kube"
 	"github.com/fast-cicd/fast-cicd/internal/model"
+	"github.com/fast-cicd/fast-cicd/internal/store"
 )
 
 type createTargetRequest struct {
@@ -105,6 +107,7 @@ func (s *Server) handleCreateTarget(w http.ResponseWriter, r *http.Request) {
 			OwnerUserID: user.ID,
 			Visibility:  "space",
 			Type:        payload.AuthType,
+			AllowedUses: defaultAllowedUses(payload.AuthType),
 			PayloadEnc:  enc,
 			Fingerprint: crypto.Fingerprint(req.Auth),
 		}
@@ -154,6 +157,27 @@ func (s *Server) handleCreateTarget(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, &sid, "target.create", "target", created.ID.String(), "SUCCESS")
 	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleDeleteTarget(w http.ResponseWriter, r *http.Request) {
+	sid, ok := pathUUID(w, r, "sid", "资源不存在")
+	if !ok {
+		return
+	}
+	tid, ok := pathUUID(w, r, "tid", "资源不存在")
+	if !ok {
+		return
+	}
+	if err := s.store.DeleteTarget(r.Context(), sid, tid); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, r, http.StatusConflict, CodeConflict, "target 已被部署计划或部署记录引用，无法删除")
+			return
+		}
+		s.writeStoreError(w, r, err)
+		return
+	}
+	s.audit(r, &sid, "target.delete", "target", tid.String(), "SUCCESS")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
 func (s *Server) handleProbeTarget(w http.ResponseWriter, r *http.Request) {

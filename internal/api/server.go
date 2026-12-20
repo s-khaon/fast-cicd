@@ -224,6 +224,7 @@ func (s *Server) Handler() http.Handler {
 
 				r.With(s.requireRole(model.RoleMember)).Get("/targets", s.handleListTargets)
 				r.With(s.requireRole(model.RoleOwner)).Post("/targets", s.handleCreateTarget)
+				r.With(s.requireRole(model.RoleOwner)).Delete("/targets/{tid}", s.handleDeleteTarget)
 				r.With(s.requireRole(model.RoleMember)).Post("/targets/{tid}/probe", s.handleProbeTarget)
 				r.With(s.requireRole(model.RoleMember)).Get("/targets/{tid}/namespaces", s.handleTargetNamespaces)
 

@@ -1444,7 +1444,7 @@ function renderTargets() {
     td(`<span class="mono">${esc(target.api_server || "—")}</span>`, "col-optional"),
     td(badge(target.status)),
     td(esc(fmtTime(target.last_probed_at)), "col-optional"),
-    td(`<div class="actions"><button class="btn sm" type="button" data-action="probe-target" data-id="${target.id}">权限自检</button></div>`, "right"),
+    td(`<div class="actions"><button class="btn sm" type="button" data-action="probe-target" data-id="${target.id}">权限自检</button><button class="btn sm danger" type="button" data-action="delete-target" data-id="${target.id}">删除</button></div>`, "right"),
   ]);
   return `${state.errors.targets ? notice("err", esc(state.errors.targets)) : ""}
     <div class="card">
@@ -2537,6 +2537,29 @@ async function probeTarget(id) {
   renderCurrent();
 }
 
+function confirmDeleteTarget(id) {
+  openModal("删除 K8s 目标", `
+    <p>删除后该 target 不再出现在列表中；已被部署计划或部署记录引用的 target 不能删除。</p>
+    ${notice("warn", "删除 target 不会撤销其凭证，凭证需在「凭证与仓库」中单独撤销。")}
+  `, `<button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn danger" type="button" data-action="do-delete-target" data-id="${esc(id)}">确认删除</button>`);
+}
+
+async function deleteTarget(id) {
+  const button = $('[data-action="do-delete-target"]');
+  setBusy(button, true);
+  try {
+    await api(`/spaces/${state.space.id}/targets/${id}`, { method: "DELETE", body: {} });
+    closeModal();
+    toast("target 已删除", "ok");
+    await loadBase();
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
+}
+
 function confirmRevoke(id) {
   openModal("撤销凭证", `
     <p>撤销后使用该凭证的项目与目标将无法继续构建或部署，操作不可恢复。</p>
@@ -2682,6 +2705,8 @@ async function handleAction(action, element) {
     case "revoke-credential": confirmRevoke(element.dataset.id); break;
     case "do-revoke": await revokeCredential(element.dataset.id); break;
     case "probe-target": await probeTarget(element.dataset.id); break;
+    case "delete-target": confirmDeleteTarget(element.dataset.id); break;
+    case "do-delete-target": await deleteTarget(element.dataset.id); break;
     case "self-abort": await abortSelfUpgrade(element.dataset.id); break;
     default: break;
   }
