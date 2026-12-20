@@ -64,7 +64,7 @@ owner 系统角色始终 bypass 权限集合（但仍不能绕过私有凭证“
 
 约束：
 
-- 空间 owner 唯一。迁移会把历史多 owner 数据按创建时间保留第一个，其余降级为 member；数据库有 `membership_one_owner` 唯一索引兜底。
+- 空间 owner 唯一。迁移会把历史多 owner 数据按创建时间保留第一个，其余降级为 **admin**（保留运营权限，但仍不能管理成员、角色或转让空间，避免一次迁移把运营权限清零）；数据库有 `membership_one_owner` 唯一索引兜底。
 - owner 不能被邀请、不能通过成员接口添加、不能被修改角色或移除；转让通过 `POST /spaces/{sid}/transfer` 完成（原 owner 降为 admin），删除空间接口本轮未实现，UI 明确标注“未开放”。
 - `admin` 可管理运营资源与审计，但不能管理成员、角色、空间转让/删除。
 - `viewer` 所有写操作均被服务端拒绝；凭证只返回元数据（`payload_enc` 永不序列化）。
@@ -190,6 +190,7 @@ owner 系统角色始终 bypass 权限集合（但仍不能绕过私有凭证“
 - 权限来源：`/me?space_id=...` 返回当前空间 `permissions[]`；前端统一 `can(permission)`，不硬编码角色名。切换空间或角色变更后重新拉取并重绘导航与按钮。
 - 私有/共享凭证：凭证页固定说明 private 仅创建者可见可用可测试；shared 由具备 shared 权限的角色管理，member 只能引用。SSH 行内测试不可用时不提供按钮，改在连接向导中测试主机指纹。
 - 390 宽度：权限勾选使用 `grid-template-columns: 1fr`，表格沿用 `.table-wrap` 横向滚动；无内联脚本、无 CDN。
+- 自定义角色若不含 `space.read`，默认落地 `#/overview` 会渲染 403（`overview` 依赖 `space.read`）。这是权限模型的直接结果，不是隐藏失效；建议自定义角色保留 `space.read`，或直接访问有权限的 `#/projects` 等路由。
 
 ## 10. 未来边界与未验证项
 

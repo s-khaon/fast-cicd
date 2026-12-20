@@ -49,13 +49,13 @@ SET role_id = r.id,
 FROM role r
 WHERE r.space_id IS NULL AND r.name = i.role AND i.role_id IS NULL;
 
--- owner 唯一：迁移前若存在历史脏数据，先降级多出来的 owner 为 member。
+-- owner 唯一：迁移前若存在历史脏数据，保留最早创建的 owner，其余降为 admin。
 WITH ranked AS (
     SELECT id, row_number() OVER (PARTITION BY space_id ORDER BY created_at) AS rn
     FROM membership WHERE role = 'owner'
 )
 UPDATE membership m
-SET role = 'member', role_id = (SELECT id FROM role WHERE space_id IS NULL AND name = 'member')
+SET role = 'admin', role_id = (SELECT id FROM role WHERE space_id IS NULL AND name = 'admin')
 FROM ranked
 WHERE m.id = ranked.id AND ranked.rn > 1;
 
