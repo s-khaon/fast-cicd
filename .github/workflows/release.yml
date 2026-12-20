@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # 发布流水线：仅在推送 v* 标签时触发（普通分支 push 不再触发编译与镜像推送）。
-# 产物：多架构二进制（goreleaser）、checksums、SBOM、多架构镜像（推送至腾讯云 CCR）、
+# 产物：多架构二进制（goreleaser）、checksums、SBOM、多架构镜像（控制面 + Runner，推送至腾讯云 CCR）、
 # Helm chart（OCI + Release 附件）。
+# 控制面与 Runner 使用同一版本 tag（vX.Y.Z），Runner 使用独立仓库后缀 -runner，与 chart 默认一致。
 # 镜像仓库凭证使用仓库 secrets：IMAGE_REPO_USERNAME / IMAGE_REPO_PASSWORD。
 # 首次发布前请完成 docs/release-checklist.md 中的仓库设置。
 name: release
@@ -19,6 +20,8 @@ permissions:
 env:
   REGISTRY: ccr.ccs.tencentyun.com
   IMAGE_REPO: ccr.ccs.tencentyun.com/skhaon/fast-cicd
+  # Runner 独立仓库，沿用 chart `runner.image.repository` 的 -runner 后缀约定。
+  RUNNER_IMAGE_REPO: ccr.ccs.tencentyun.com/skhaon/fast-cicd-runner
 
 jobs:
   binaries:
@@ -65,6 +68,10 @@ jobs:
             echo "${IMAGE_REPO}:${GITHUB_REF_NAME}"
             [[ "${version}" == *-* ]] || echo "${IMAGE_REPO}:latest"
             echo "EOF"
+            echo "runner_tags<<EOF"
+            echo "${RUNNER_IMAGE_REPO}:${GITHUB_REF_NAME}"
+            [[ "${version}" == *-* ]] || echo "${RUNNER_IMAGE_REPO}:latest"
+            echo "EOF"
           } >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
       - name: build control plane
@@ -84,8 +91,33 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=Apache-2.0
           provenance: false
-      - name: verify pushed manifest
-        run: docker buildx imagetools inspect "${IMAGE_REPO}:${GITHUB_REF_NAME}"
+      - name: build runner
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.runner
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            COMMIT=${{ github.sha }}
+          tags: ${{ steps.meta.outputs.runner_tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+          provenance: false
+      - name: verify pushed manifests
+        run: |
+          docker buildx imagetools inspect "${IMAGE_REPO}:${GITHUB_REF_NAME}"
+          docker buildx imagetools inspect "${RUNNER_IMAGE_REPO}:${GITHUB_REF_NAME}"
+      - name: verify runner binary version
+        run: |
+          expected="fast-cicd-runner ${GITHUB_REF_NAME#v} (${GITHUB_SHA})"
+          actual="$(docker run --rm "${RUNNER_IMAGE_REPO}:${GITHUB_REF_NAME}" version)"
+          echo "runner version: ${actual}"
+          test "${actual}" = "${expected}"
 
   chart:
     name: helm chart

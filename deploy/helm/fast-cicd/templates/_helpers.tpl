@@ -49,17 +49,32 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- printf "%s-self-upgrader" (include "fast-cicd.selfLiteDeployment" .) -}}
 {{- end -}}
 
+{{- define "fast-cicd.selfLite" -}}
+{{- $self := .Values.selfManagement | default dict -}}
+{{- $lite := $self.lite | default dict -}}
+{{- $jobPolicy := $lite.jobPolicy | default dict -}}
+{{- dict
+      "enabled" (default false $lite.enabled)
+      "namespace" (default "" $lite.namespace)
+      "deployment" (default "" $lite.deployment)
+      "repository" (default "" $lite.repository)
+      "timeout" (default "20m" $lite.timeout)
+      "jobPolicyEnabled" (default false $jobPolicy.enabled) | toYaml -}}
+{{- end -}}
+
 {{- define "fast-cicd.selfLiteNamespace" -}}
-{{- default .Release.Namespace .Values.selfManagement.lite.namespace -}}
+{{- $lite := include "fast-cicd.selfLite" . | fromYaml -}}
+{{- default .Release.Namespace $lite.namespace -}}
 {{- end -}}
 
 {{- define "fast-cicd.validateSelfLite" -}}
-{{- if .Values.selfManagement.lite.enabled -}}
-{{- $ns := .Values.selfManagement.lite.namespace -}}
+{{- $lite := include "fast-cicd.selfLite" . | fromYaml -}}
+{{- if $lite.enabled -}}
+{{- $ns := $lite.namespace -}}
 {{- if and $ns (ne $ns .Release.Namespace) -}}
 {{- fail (printf "selfManagement.lite.namespace=%s must be empty or equal to the install namespace %s (P1-lite only supports same-namespace)" $ns .Release.Namespace) -}}
 {{- end -}}
-{{- $dep := .Values.selfManagement.lite.deployment -}}
+{{- $dep := $lite.deployment -}}
 {{- if and $dep (ne $dep (include "fast-cicd.fullname" .)) -}}
 {{- fail (printf "selfManagement.lite.deployment=%s must be empty or equal to the actual Deployment name %s (P1-lite only supports the chart Deployment)" $dep (include "fast-cicd.fullname" .)) -}}
 {{- end -}}
@@ -67,11 +82,22 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
 {{- define "fast-cicd.selfLiteDeployment" -}}
-{{- default (include "fast-cicd.fullname" .) .Values.selfManagement.lite.deployment -}}
+{{- $lite := include "fast-cicd.selfLite" . | fromYaml -}}
+{{- default (include "fast-cicd.fullname" .) $lite.deployment -}}
+{{- end -}}
+
+{{/* release 流水线推送的镜像 tag 带 v 前缀（vX.Y.Z），chart 未显式设置 tag 时与之保持一致。 */}}
+{{- define "fast-cicd.imageTag" -}}
+{{- $app := .Chart.AppVersion | toString -}}
+{{- if hasPrefix "v" $app -}}
+{{- $app -}}
+{{- else -}}
+{{- printf "v%s" $app -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "fast-cicd.image" -}}
-{{- printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) -}}
+{{- printf "%s:%s" .Values.image.repository (default (include "fast-cicd.imageTag" .) .Values.image.tag) -}}
 {{- end -}}
 
 {{- define "fast-cicd.postgresName" -}}

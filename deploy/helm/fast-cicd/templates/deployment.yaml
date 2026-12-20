@@ -24,7 +24,8 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
-{{- if .Values.selfManagement.lite.enabled }}
+{{- $lite := include "fast-cicd.selfLite" . | fromYaml }}
+{{- if $lite.enabled }}
       serviceAccountName: {{ include "fast-cicd.selfDispatchServiceAccountName" . }}
       automountServiceAccountToken: true
 {{- else }}

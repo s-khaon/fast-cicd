@@ -6,7 +6,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-ARG VERSION=0.1.6
+ARG VERSION=0.1.7
 ARG COMMIT=dev
 ARG TARGETOS=linux
 ARG TARGETARCH

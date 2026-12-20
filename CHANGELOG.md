@@ -5,6 +5,21 @@
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-20
+
+修复 chart 默认镜像 tag 与 release 产物不一致，并让 release 流水线同时产出控制面与 Runner 的多架构镜像。
+
+### Fixed
+
+- chart 默认镜像 tag 与 release 推送的 tag 不一致：`image.tag` / `runner.image.tag` 留空时此前取 `.Chart.AppVersion`（`0.1.6`），而 release 推送的是 `vX.Y.Z`，不显式设置 tag 的安装会拉不到镜像。现在新增 `fast-cicd.imageTag` helper，默认渲染 `v<appVersion>`（`appVersion` 自带 `v` 前缀时原样使用），控制面与 Runner 共用。
+- 示例 values、文档与 kustomize 清单中的镜像 tag 统一为 `vX.Y.Z`，与 release 输出一致。
+- `self-lite-rbac.yaml` 对 `.Values.selfManagement` 补 nil 保护，此前用 `helm upgrade --reuse-values` 复用旧 values 会触发 nil pointer。
+
+### Added
+
+- release 流水线补齐 Runner 的 multi-arch 构建与推送：控制面与 Runner 使用同一 `vX.Y.Z` tag、独立仓库后缀 `-runner`，并校验 manifest 与 Runner 二进制版本，不再需要手工补层。
+- `scripts/release-check.sh` 增加断言：chart 默认渲染的镜像 tag 必须是 `v<version>`。
+
 ## [0.1.6] - 2026-12-20
 
 合并 `main` 分支上 0.1.1/0.1.2 两个修复（此前只存在于 `main`，从未发布 tag），并统一版本号。
