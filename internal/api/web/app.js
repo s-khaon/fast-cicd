@@ -65,8 +65,117 @@ function badge(status) {
 }
 
 function sourceLabel(kind) {
-  return { github: "GitHub", gitlab: "自建 GitLab", ssh_path: "SSH 路径" }[kind] || kind || "—";
+  return { github: "GitHub", gitlab: "自建 GitLab", ssh_path: "SSH 路径", demo: "内置示例" }[kind] || kind || "—";
 }
+
+// ---------- 帮助层 ----------
+const HELP_CONCEPTS = [
+  ["空间", "团队协作的边界：成员、凭证、target、项目都属于某个空间。", "不用填，登录后已选好；左上角切换。"],
+  ["项目", "一个仓库 + Dockerfile + 分支 + 部署目标的组合。", "项目名与 namespace 会自动带出。"],
+  ["构建", "用 Dockerfile 产出镜像，结果用 digest 标识。", "一般只选分支。"],
+  ["target", "集群 + 只读凭证 + namespace + 域名的组合。", "名称、API 地址、token；namespace 用推荐值。"],
+  ["凭证", "平台访问代码或镜像仓库用的只读密钥。", "粘贴 token 或公钥，测试通过即可。"],
+  ["AppSpec", "部署信息：副本、端口、域名、探针、环境变量。", "只确认低置信度字段。"],
+  ["DeployPlan", "确认后生成的不可变部署计划，固定 digest 与清单摘要，30 分钟有效。", "不用填。"],
+  ["digest", "镜像内容的唯一指纹；部署固定 digest，回滚无需重建。", "不用填，构建产出。"],
+];
+
+const HELP_FAQ = [
+  ["必须用 OAuth 吗？", "不需要。MVP 使用 fine-grained PAT 或 GitLab Access Token，权限更小、可随时撤销；OAuth 是后续可选项。"],
+  ["能只授权一个仓库吗？", "可以。GitHub 选择 Only select repositories 并只勾目标仓库；GitLab 使用 Project Access Token。"],
+  ["private 和 shared 有什么区别？", "仅本人只有创建者能在项目里选择；空间共享后空间内 member 及以上在构建时也会使用它。viewer 不可见。"],
+  ["没有 target 能先构建吗？", "可以。构建只依赖代码源与镜像仓库凭证；部署前再添加 K3s target。"],
+  ["可以跳过引导吗？", "可以。跳过只隐藏 hero，侧栏「快速开始」始终保留进度，可随时恢复。"],
+  ["示例项目会占资源吗？", "示例只在构建与部署时使用你配置的 Runner、镜像仓库与 namespace；可以随时重置或删除。"],
+  ["token 会泄露吗？", "不会回显。凭证加密保存，列表只显示指纹；日志与错误信息会脱敏。"],
+  ["重复点构建会重复建镜像吗？", "相同项目、commit 与 Dockerfile 会命中幂等键，复用已有构建结果。"],
+];
+
+const ERROR_HELP = {
+  TOKEN_INVALID: { title: "token 无效或已过期", what: "代码源返回 401：token 复制不完整、已过期或已被撤销。", steps: ["检查是否复制完整（含 github_pat_ / glpat- 前缀）", "回到代码源重新生成只读 token", "重新粘贴并测试连接"] },
+  TOKEN_SCOPE_INSUFFICIENT: { title: "权限不足，无法读取仓库内容", what: "token 有效，但缺少读取仓库内容所需的 scope。", steps: ["GitHub 把 Contents 改为 Read-only；GitLab 勾选 read_repository", "需要读分支/项目信息时再加 read_api", "重新生成 token 后重新测试"] },
+  SOURCE_UNREACHABLE: { title: "无法连接到代码源", what: "平台到代码源的网络不可达或超时。", steps: ["放行 443（HTTPS）或 22（SSH）出口", "确认地址可解析、没有多余路径或结尾 /", "内网实例改用 SSH 或联系管理员配置代理"] },
+  TLS_CERT_INVALID: { title: "TLS 证书不受信任", what: "代码源使用自签名或内部 CA 证书，平台无法验证。", steps: ["让管理员把内部 CA 加入平台信任链", "或为实例换用受信任证书", "不建议长期跳过校验"] },
+  REPO_NOT_FOUND: { title: "仓库或路径不存在", what: "token 可能没勾选这个仓库，或 owner/repo 写错。", steps: ["检查仓库路径是否为 owner/repo 或 group/project", "GitHub 确认 Repository access 已勾选该仓库", "GitLab 确认 Project Token 属于该项目"] },
+  SSH_KEY_INVALID: { title: "SSH 私钥无法解析", what: "私钥不是未加密的 OpenSSH/PEM 格式，或复制不完整。", steps: ["重新粘贴完整私钥（含 BEGIN/END 行）", "去掉私钥口令，或生成新的只读密钥", "确认没有把公钥填到私钥字段"] },
+  HOST_KEY_REQUIRED: { title: "缺少 known_hosts", what: "平台拒绝跳过主机指纹校验。", steps: ["在可信网络执行 ssh-keyscan <host>", "把输出粘贴到 known_hosts 字段", "重新测试连接"] },
+  HOST_KEY_MISMATCH: { title: "主机指纹不匹配", what: "目标主机返回的指纹与 known_hosts 不一致，可能被中间人篡改。", steps: ["向管理员核对主机指纹", "更新 known_hosts 后重试", "不要关闭校验来绕过"] },
+  SOURCE_AUTH_FAILED: { title: "代码源认证失败", what: "SSH 用户名或密钥未被仓库接受。", steps: ["确认公钥已添加为只读 Deploy Key", "确认用户名（通常为 git）", "确认 Deploy Key 没有勾选 write access"] },
+  NO_PERMISSION: { title: "没有权限执行该操作", what: "当前空间角色不允许此操作，或 token 缺少读取该仓库的权限。", steps: ["确认你在空间中的角色（viewer 只读）", "确认 token 已勾选目标仓库", "让 owner 授予 member 权限"] },
+  PATH_NOT_FOUND: { title: "仓库路径或文件不存在", what: "分支、目录或 Dockerfile 路径在仓库中不存在。", steps: ["检查仓库路径与分支名", "确认 Dockerfile 在所选分支存在", "修正后重新探测"] },
+  SOURCE_CONFIG_INVALID: { title: "代码源配置不完整", what: "地址、仓库路径或凭证类型不匹配。", steps: ["检查是否填写实例根地址", "检查仓库路径格式", "重新选择凭证并测试连接"] },
+  SOURCE_NOT_GIT: { title: "目标不是 Git 仓库", what: "SSH 路径不是裸仓库或工作区。", steps: ["填写包含 .git 的仓库路径", "确认服务器目录存在", "确认使用只读账号"] },
+  DOCKERFILE_NOT_FOUND: { title: "找不到 Dockerfile", what: "所选分支下没有指定路径的 Dockerfile。", steps: ["确认分支正确", "确认 Dockerfile 路径是仓库内相对路径", "在仓库根目录添加 Dockerfile"] },
+  BUILD_FAILED: { title: "构建失败", what: "Runner 执行 Dockerfile 失败，具体原因在构建日志。", steps: ["打开构建日志查看错误行", "检查基础镜像是否可拉取", "修正 Dockerfile 后重新构建"] },
+  IMAGE_PULL_FAILED: { title: "镜像拉取失败", what: "集群无法从镜像仓库拉取构建产物。", steps: ["确认 target 可访问镜像仓库", "检查 registry 凭证与 pull secret", "确认镜像 digest 存在"] },
+  NAMESPACE_FORBIDDEN: { title: "namespace 无权限", what: "target 的 ServiceAccount 不能操作该 namespace。", steps: ["确认 namespace 与 target 配置一致", "让管理员补 RoleBinding", "不要改用 cluster-admin"] },
+  QUOTA_EXCEEDED: { title: "配额不足", what: "namespace 的 CPU / 内存配额不足以创建副本。", steps: ["降低副本数或资源 requests/limits", "让管理员提高 namespace 配额", "删除不用的工作负载"] },
+  VALIDATION_ERROR: { title: "表单校验未通过", what: "提交的字段不满足格式或必填要求。", steps: ["按字段旁提示修正", "检查是否粘贴了多余空格", "重试"] },
+  PLAN_EXPIRED: { title: "DeployPlan 已过期", what: "确认后超过有效期，计划不可再用。", steps: ["回到部署第 4 步重新生成 DeployPlan", "确认期间没有修改字段", "立即执行部署"] },
+  PLAN_INVALIDATED: { title: "DeployPlan 已失效", what: "字段修改或生成新计划使旧计划失效。", steps: ["重新确认并生成 DeployPlan", "核对摘要后部署"] },
+  TARGET_REQUIRED: { title: "缺少 K8s target", what: "部署需要至少一个 target 提供集群、namespace 与域名。", steps: ["添加 K3s target", "namespace 使用项目名推荐值", "保存后回到部署向导"] },
+};
+
+function errorTitle(code) {
+  return (ERROR_HELP[code] && ERROR_HELP[code].title) || "操作未完成";
+}
+
+function helpQuickStart() {
+  const steps = (state.onboarding && state.onboarding.steps) || [];
+  return `<div class="notice info">最短路径是 3 次主动作：创建示例 → 开始构建 → 确认并部署。页面跳转与确认勾选不计入。</div>
+    ${steps.map((step) => `<div class="start-step ${step.done ? "done" : ""}"><div class="idx">${step.done ? "✓" : ""}</div><div class="start-step-main"><b>${esc(step.title)}</b><span>${esc(step.hint)}</span></div><div class="start-step-actions"><a class="btn sm" href="${esc(step.href)}">打开</a></div></div>`).join("")}
+    <div class="help-shortcut"><a class="btn sm" href="#/resources/credentials">连接代码源</a><a class="btn sm" href="#/start">打开快速开始</a></div>`;
+}
+
+function helpConcepts() {
+  return HELP_CONCEPTS.map(([name, one, fill]) => `<details class="help-item"><summary>${esc(name)}</summary><div class="help-body"><p>${esc(one)}</p><p><b>我该填什么：</b>${esc(fill)}</p></div></details>`).join("");
+}
+
+function helpFAQ() {
+  return HELP_FAQ.map(([q, a]) => `<details class="help-item"><summary>${esc(q)}</summary><div class="help-body"><p>${esc(a)}</p></div></details>`).join("");
+}
+
+function helpErrors(activeCode) {
+  return Object.keys(ERROR_HELP).map((code) => {
+    const item = ERROR_HELP[code];
+    const open = code === activeCode ? " open" : "";
+    return `<details class="help-item"${open}><summary><span class="help-code">${esc(code)}</span> · ${esc(item.title)}</summary>
+      <div class="help-body"><p><b>这是什么：</b>${esc(item.what)}</p><p><b>怎么解决：</b></p><ol>${item.steps.map((step) => `<li>${esc(step)}</li>`).join("")}</ol></div>
+    </details>`;
+  }).join("");
+}
+
+function openHelp(tab = "start", code = "") {
+  state.helpTab = ["start", "concept", "faq", "error"].includes(tab) ? tab : "start";
+  const content = state.helpTab === "concept" ? helpConcepts()
+    : state.helpTab === "faq" ? helpFAQ()
+      : state.helpTab === "error" ? helpErrors(code)
+        : helpQuickStart();
+  openDrawer("帮助", "快速开始 / 概念 / FAQ / 排错；不含任何密钥", `
+    <div class="help-tabs">
+      ${[["start", "快速开始"], ["concept", "概念"], ["faq", "FAQ"], ["error", "排错"]].map(([key, label]) => `<button class="help-tab ${state.helpTab === key ? "active" : ""}" type="button" data-action="help-tab" data-tab="${key}">${label}</button>`).join("")}
+    </div>
+    ${content}`, `
+    <button class="btn" type="button" data-action="copy-diag">复制诊断信息</button>
+    <button class="btn primary" type="button" data-action="close-drawer">关闭</button>`);
+}
+
+async function copyDiagnostics() {
+  const text = [
+    `route=${location.hash || "#/overview"}`,
+    `space=${state.space ? state.space.name + " (" + state.space.id + ")" : "none"}`,
+    `role=${state.space ? state.space.role : "none"}`,
+    `user_agent=${navigator.userAgent}`,
+  ].join("\n");
+  try {
+    if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(text);
+    else throw new Error("clipboard unavailable");
+    toast("诊断信息已复制（不含密钥）", "ok");
+  } catch {
+    toast("复制失败，请手动记录路由与空间名", "err");
+  }
+}
+
 
 function toast(message, tone = "ok") {
   const node = document.createElement("div");
@@ -148,6 +257,12 @@ const state = {
   systemError: "",
   systemTest: null,
   invite: null,
+  onboarding: null,
+  credentialTest: null,
+  generatedSSH: null,
+  demoBusy: false,
+  detect: null,
+  helpTab: "start",
 };
 
 function listState(key) {
@@ -197,6 +312,212 @@ function emptyState(title, hint, action = "") {
     <b>${esc(title)}</b><span>${esc(hint)}</span>${action}
   </div>`;
 }
+
+// ---------- v3 引导层 ----------
+function credentialProviderOf(cred) {
+  return { git: "github", gitlab: "gitlab", ssh: "ssh" }[cred.type] || "";
+}
+
+function registryCredentials() {
+  return state.creds.filter((cred) => cred.type === "registry" && !cred.revoked_at);
+}
+
+function demoProject() {
+  if (state.onboarding && state.onboarding.demo) {
+    const found = state.projects.find((project) => project.id === state.onboarding.demo.id);
+    if (found) return found;
+  }
+  return state.projects.find((project) => project.source_kind === "demo") || null;
+}
+
+function sourceCredentials() {
+  return state.creds.filter((cred) => ["git", "gitlab", "ssh"].includes(cred.type) && !cred.revoked_at);
+}
+
+async function loadOnboarding() {
+  if (!state.space) return;
+  try {
+    state.onboarding = await api(`/spaces/${state.space.id}/onboarding`);
+  } catch (err) {
+    state.errors.onboarding = err.message;
+  }
+}
+
+function renderOnboardingBadge() {
+  const badge = $("#nav-start-badge");
+  if (!badge) return;
+  const ob = state.onboarding;
+  if (!ob || ob.completed || ob.done_count >= ob.total) {
+    badge.hidden = true;
+    return;
+  }
+  badge.hidden = false;
+  badge.textContent = ob.done_count ? `${ob.done_count}/${ob.total}` : "新";
+}
+
+function onboardingStep(key) {
+  const ob = state.onboarding;
+  return ob && Array.isArray(ob.steps) ? ob.steps.find((step) => step.key === key) : null;
+}
+
+function startPrimary(ob) {
+  if (!ob) return { label: "重新加载", action: "start-reload" };
+  if (ob.completed || ob.done_count >= ob.total) {
+    const deploy = onboardingStep("deploy");
+    return { label: "查看部署结果", href: deploy && deploy.href ? deploy.href : "#/deployments" };
+  }
+  if (ob.skipped_at) return { label: "继续第 " + (ob.done_count + 1) + " 步", action: "start-resume" };
+  switch (ob.next_step) {
+    case "source": return { label: "连接代码源", href: "#/resources/credentials" };
+    case "project": return { label: "创建或导入项目", action: "start-project" };
+    case "build": return { label: "开始首次构建", action: "start-build" };
+    case "deploy": return { label: "去部署", action: "start-deploy" };
+    default: return { label: "查看概览", href: "#/overview" };
+  }
+}
+
+function startActionButton(primary, cls = "btn primary") {
+  if (primary.href) return `<a class="${cls}" href="${primary.href}">${esc(primary.label)}</a>`;
+  return `<button class="${cls}" type="button" data-action="${primary.action}">${esc(primary.label)}</button>`;
+}
+
+function stepAction(stepKey) {
+  if (stepKey === "source") return { label: "连接代码源", href: "#/resources/credentials" };
+  if (stepKey === "project") return { label: "创建项目", action: "start-project" };
+  if (stepKey === "build") return { label: "开始构建", action: "start-build" };
+  return { label: "去部署", action: "start-deploy" };
+}
+
+function startChecklist(ob) {
+  if (!ob) return `<div class="empty-inline">引导状态加载失败，请刷新重试。</div>`;
+  return ob.steps.map((step, index) => {
+    const current = !step.done && ob.next_step === step.key;
+    const cls = step.done ? "done" : current ? "current" : "";
+    const action = step.done ? `<a class="btn sm" href="${esc(step.href)}">查看</a>` : startActionButton(stepAction(step.key), "btn sm");
+    return `<div class="start-step ${cls}">
+      <div class="idx">${step.done ? "✓" : index + 1}</div>
+      <div class="start-step-main">
+        <b>${esc(step.title)}</b>
+        <span>${esc(step.hint)}</span>
+        ${step.meta ? `<div class="meta">${esc(step.meta)}</div>` : ""}
+      </div>
+      <div class="start-step-actions">${action}</div>
+    </div>`;
+  }).join("");
+}
+
+function demoCard() {
+  const project = demoProject();
+  const ob = state.onboarding;
+  const targetCount = state.targets.length;
+  if (!project) {
+    const regs = registryCredentials();
+    const warn = regs.length
+      ? ""
+      : notice("warn", `构建会把镜像推送到你的镜像仓库。还没有 <b>registry</b> 凭证，创建示例后需补一个。<button class="help-inline-link" type="button" data-action="credential-drawer" data-type="registry">添加镜像仓库凭证</button>`);
+    const targetHint = targetCount
+      ? `<div class="demo-facts"><span>已有 ${targetCount} 个 K3s target</span><span>可一键部署</span></div>`
+      : notice("info", `还没有 K3s target。可以先跑示例构建，部署前再添加；推荐 namespace <b>demo-node</b>、配额 1 vCPU / 1 GiB。`);
+    return `<div class="demo-box">
+      <h4>内置示例 demo-node</h4>
+      <div class="demo-sub">Node.js 20 + Express，监听 3000，提供 /healthz。代码内置，不需要代码源凭证。</div>
+      <div class="demo-facts"><span>Dockerfile 已内置</span><span>EXPOSE 3000</span><span>main</span></div>
+      ${warn}
+      <div class="demo-warn">${targetHint}</div>
+      <div class="demo-actions">
+        <button class="btn primary" type="button" data-action="demo-create" ${state.demoBusy ? "disabled" : ""}>${state.demoBusy ? "创建中…" : "一键创建示例项目"}</button>
+        ${targetCount ? "" : `<button class="btn" type="button" data-action="target-drawer" data-preset="demo-node">添加 K3s</button>`}
+      </div>
+    </div>`;
+  }
+  const buildStep = onboardingStep("build");
+  const deployStep = onboardingStep("deploy");
+  let primary;
+  if (deployStep && deployStep.done) primary = `<a class="btn primary" href="${esc(deployStep.href)}">查看部署结果</a>`;
+  else if (buildStep && buildStep.done) primary = `<button class="btn primary" type="button" data-action="demo-deploy">一键部署</button>`;
+  else if (buildStep && buildStep.href && (buildStep.meta || "").includes("进行中")) primary = `<a class="btn primary" href="${esc(buildStep.href)}">查看构建</a>`;
+  else primary = `<button class="btn primary" type="button" data-action="demo-build">开始构建</button>`;
+  return `<div class="demo-box">
+    <h4>${esc(project.name)} · 示例项目</h4>
+    <div class="demo-sub">来源：平台内置 · 分支 main · Dockerfile · 端口 3000</div>
+    <div class="demo-facts">
+      <span>${project.registry_credential_id ? "已绑定镜像仓库" : registryCredentials().length ? "构建时复用 registry 凭证" : "缺少 registry 凭证"}</span>
+      <span>${project.target_id ? "已绑定 target" : "尚未绑定 target"}</span>
+    </div>
+    ${!project.registry_credential_id && !registryCredentials().length ? notice("warn", `构建需要把镜像推送到 registry。还没有镜像仓库凭证，先补一个再开始。<button class="help-inline-link" type="button" data-action="credential-drawer" data-type="registry">添加镜像仓库凭证</button>`) : ""}
+    ${project.target_id ? "" : notice("info", `部署前需要 K3s target。推荐 namespace <b>${esc(project.name)}</b>、配额 1 vCPU / 1 GiB。<button class="help-inline-link" type="button" data-action="target-drawer" data-preset="${esc(project.name)}">添加 K3s</button>`)}
+    <div class="demo-actions">
+      ${primary}
+      <a class="btn" href="#/projects/${project.id}">项目详情</a>
+      <button class="btn" type="button" data-action="demo-reset-confirm" data-id="${project.id}">重置示例</button>
+      <button class="btn danger" type="button" data-action="demo-delete" data-id="${project.id}">删除示例</button>
+    </div>
+  </div>`;
+}
+
+function renderStart() {
+  const ob = state.onboarding;
+  const done = ob ? ob.done_count : 0;
+  const total = ob ? ob.total : 4;
+  const pct = Math.round((done / total) * 100);
+  const primary = startPrimary(ob);
+  const skipped = !!(ob && ob.skipped_at);
+  const heroSub = ob && ob.completed
+    ? "四步都已完成。可以回到示例项目查看 digest 与访问地址，或开始接入真实仓库。"
+    : "先连接代码源或直接用内置示例跑通构建与部署；卡住时打开右下角帮助。";
+  const clickCount = Number(sessionStorage.getItem("fc.flow.clicks") || 0);
+  return `<div class="stack">
+    <section class="start-hero">
+      <div class="start-hero-grid">
+        <div>
+          <div class="start-eyebrow">first run · 3–4 clicks</div>
+          <h2>从登录到<em>首次部署</em>，只需要一条最短路径。</h2>
+          <p>${esc(heroSub)}</p>
+          <div class="start-actions">
+            ${startActionButton(primary)}
+            ${ob && ob.done_count >= ob.total && !ob.completed_at ? `<button class="btn" type="button" data-action="start-complete">完成引导</button>` : ""}
+            ${ob && !ob.completed ? (skipped
+              ? `<button class="btn" type="button" data-action="start-resume">恢复引导</button>`
+              : `<button class="btn" type="button" data-action="start-skip">跳过引导</button>`) : ""}
+            <a class="btn" href="#/overview">先看看概览</a>
+          </div>
+          <div class="start-count">本次引导已点击 ${clickCount} 次（只统计创建示例 / 开始构建 / 保存 target / 确认部署）</div>
+        </div>
+        <div class="start-progress">
+          <svg class="progress-ring" viewBox="0 0 120 120" role="img" aria-label="已完成 ${done}/${total}">
+            <circle class="ring-track" cx="60" cy="60" r="52" pathLength="100"></circle>
+            <circle class="ring-value" cx="60" cy="60" r="52" pathLength="100" stroke-dasharray="${pct} 100"></circle>
+          </svg>
+          <div class="progress-ring-label"><b>${done}/${total}</b>${ob && ob.completed ? "全部完成" : "已完成"}</div>
+          <div class="start-note">${ob && ob.completed ? "引导已完成" : `还剩 ${total - done} 步`}</div>
+        </div>
+      </div>
+    </section>
+    <div class="split">
+      <div class="card">
+        <div class="card-head">
+          <div><div class="card-title">首次使用清单</div><div class="card-sub">状态由真实凭证、项目、构建与部署记录推导</div></div>
+          <div class="right"><span class="badge ${ob && ob.completed ? "ok" : "ai"}">快速开始 ${done}/${total}</span></div>
+        </div>
+        <div class="card-body">${startChecklist(ob)}</div>
+      </div>
+      <div class="stack">
+        ${demoCard()}
+        <div class="card">
+          <div class="card-head"><div class="card-title">卡在哪一步？</div></div>
+          <div class="card-body">
+            <div class="summary-list">
+              <div class="summary-row"><b>不知道 token 怎么建</b><span><button class="help-inline-link" type="button" data-action="open-help" data-tab="start">打开帮助 · 快速开始</button></span></div>
+              <div class="summary-row"><b>看不懂概念</b><span><button class="help-inline-link" type="button" data-action="open-help" data-tab="concept">空间 / 项目 / target / digest</button></span></div>
+              <div class="summary-row"><b>报错了</b><span><button class="help-inline-link" type="button" data-action="open-help" data-tab="error">按错误码查解决步骤</button></span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
 
 function showLogin() {
   cleanupView();
@@ -284,6 +605,7 @@ async function loadBase() {
     { name: "projects", request: api(`/spaces/${sid}/projects`), reset: () => { state.projects = []; }, set: (v) => { state.projects = v.items || []; } },
     { name: "members", request: api(`/spaces/${sid}/members`), reset: () => { state.members = []; }, set: (v) => { state.members = v.items || []; } },
     { name: "audit", request: api(`/spaces/${sid}/audit-events?limit=20`), reset: () => { state.audit = []; }, set: (v) => { state.audit = v.items || []; } },
+    { name: "onboarding", request: api(`/spaces/${sid}/onboarding`), reset: () => { state.onboarding = null; }, set: (v) => { state.onboarding = v; } },
   ];
   if (state.space.role === "owner") {
     tasks.push({ name: "invitations", request: api(`/spaces/${sid}/invitations`), reset: () => { state.invitations = []; }, set: (v) => { state.invitations = v.items || []; } });
@@ -319,6 +641,8 @@ function parseRoute() {
   const query = new URLSearchParams(queryString || "");
   const [first, second, third] = segments;
   if (!first || first === "overview") return { name: "overview", query };
+  if (first === "start") return { name: "start", query };
+  if (first === "credentials" && second === "new") return { name: "credentialsNew", provider: third || "", query };
   if (first === "projects") {
     if (!second) return { name: "projects", query };
     return { name: "project", id: second, tab: third || "overview", query };
@@ -351,6 +675,8 @@ function setCrumbs(route) {
     .map((part, i) => (i === parts.length - 1 ? `<span class="current">${esc(part)}</span>` : `<b>${esc(part)}</b>`))
     .join('<span class="sep">/</span>');
   let parts = ["工作台", "概览"];
+  if (route.name === "start") parts = ["工作台", "快速开始"];
+  if (route.name === "credentialsNew") parts = ["资源", "凭证与仓库", "连接代码源"];
   if (route.name === "projects") parts = ["工作台", "项目"];
   if (route.name === "project") {
     const project = projectOf(route.id);
@@ -367,7 +693,7 @@ function setCrumbs(route) {
 }
 
 function setActiveNav(route) {
-  const group = { overview: "overview", projects: "projects", project: "projects", builds: "builds", build: "builds", deployments: "deployments", deployment: "deployments", deploy: "deployments", resources: "resources", settings: "settings" }[route.name];
+  const group = { start: "start", overview: "overview", projects: "projects", project: "projects", builds: "builds", build: "builds", deployments: "deployments", deployment: "deployments", deploy: "deployments", resources: "resources", credentialsNew: "resources", settings: "settings" }[route.name];
   for (const item of $$(".nav-item")) {
     const target = item.dataset.route;
     const exact = route.name === "resources" ? item.getAttribute("href").endsWith(`/${route.tab}`) : route.name === "settings" ? item.getAttribute("href").endsWith(`/${route.tab}`) : true;
@@ -407,6 +733,7 @@ async function route() {
 }
 
 async function loadRouteData(route) {
+  if (route.name === "start" || route.name === "credentialsNew") { await loadOnboarding(); return; }
   if (route.name === "overview") { await loadRecent(); return; }
   if (route.name === "project") {
     await loadProjectDetail(route.id);
@@ -417,7 +744,12 @@ async function loadRouteData(route) {
   if (route.name === "build") { await loadBuild(route.id); return; }
   if (route.name === "deployments") { await loadAllDeps(); return; }
   if (route.name === "deployment") { await loadDeployment(route.id); return; }
-  if (route.name === "deploy") { await initWizard(route.query); }
+  if (route.name === "deploy") {
+    await initWizard(route.query);
+    if (route.query.get("demo") === "1" && state.wizard && state.wizard.buildId && !state.wizard.raw) {
+      await autoDemoWizard();
+    }
+  }
   if (route.name === "settings" && route.tab === "platform") { await loadSelf(); }
   if (route.name === "settings" && route.tab === "system" && state.user && state.user.is_platform_admin) { await loadSystemSettings(); }
 }
@@ -427,6 +759,8 @@ function renderCurrent() {
   const route = state.route;
   let html = "";
   switch (route.name) {
+    case "start": html = renderStart(); break;
+    case "credentialsNew": html = renderStart(); break;
     case "overview": html = renderOverview(); break;
     case "projects": html = renderProjects(); break;
     case "project": html = renderProject(route); break;
@@ -642,7 +976,8 @@ function renderProjects() {
       <button class="btn primary" type="button" data-action="project-drawer">新建项目</button>
     `)}
     ${state.errors.projects ? notice("err", esc(state.errors.projects)) : ""}
-    <div class="card">
+    ${state.projects.length === 0 ? emptyState("还没有项目", "项目把「一个仓库、一个 Dockerfile、一个部署目标」绑在一起；也可以先试用内置示例。", `<button class="btn primary" type="button" data-action="project-drawer">创建第一个项目</button><div class="hint">或到「快速开始」用示例项目试用</div>`) : ""}
+    ${state.projects.length === 0 ? "" : `<div class="card">
       <div class="card-head">
         <div><div class="card-title">全部项目</div><div class="card-sub">共 ${state.projects.length} 个</div></div>
         <div class="right">
@@ -658,7 +993,7 @@ function renderProjects() {
         ${table([th("项目"), th("来源", "col-optional"), th("镜像仓库", "col-optional"), th("状态"), th("更新时间", "col-optional"), th("", "right")], body, "暂无项目，点击右上角新建。", current.dense)}
         ${pager("projects", total, current.page, current.size)}
       </div>
-    </div>`;
+    </div>`}`;
 }
 
 // ---------- 项目详情 ----------
@@ -1088,7 +1423,7 @@ function renderWizard() {
         ${wizard.step > 1 ? `<button class="btn" type="button" data-action="wizard-prev">上一步</button>` : ""}
         ${wizard.step < 4 ? `<button class="btn primary" type="button" data-action="wizard-next">下一步</button>` : ""}
         ${wizard.step === 4 && wizard.raw ? `<button class="btn" type="button" data-action="wizard-save">保存并重新校验</button><button class="btn primary" type="button" data-action="wizard-confirm">确认并生成 DeployPlan</button>` : ""}
-        ${wizard.plan ? `<button id="deploy-plan-btn" class="btn primary" type="button" data-action="wizard-deploy" ${wizard.planState && wizard.planState.usable === false ? "disabled" : ""}>部署到 K3s</button>` : ""}
+        ${wizard.plan ? `<button id="deploy-plan-btn" class="btn primary" type="button" data-action="wizard-deploy" ${wizard.planState && wizard.planState.usable === false ? "disabled" : ""}>确认并部署</button>` : ""}
       </div>
     </div>`;
 
@@ -1243,7 +1578,16 @@ function wizardStepConfirm(wizard) {
   const issueItems = issues.map((issue) => `<li class="${issue.severity === "warning" ? "warning" : "error"}">${esc(issue.field)} · ${esc(issue.code)} · ${esc(issue.message)}</li>`).join("") || `<li class="muted">无校验问题</li>`;
   const status = (wizard.validation && wizard.validation.status) || "";
   const ready = status === "PENDING_CONFIRM" || status === "CONFIRMED";
+  const lowFields = Object.keys(fields).filter((path) => (fields[path].confidence || 0) < 0.6 && fields[path].origin === "ai");
+  const project = projectOf(wizard.projectId);
+  const target = project && project.target_id ? state.targets.find((item) => item.id === project.target_id) : null;
+  const namespace = (wizard.plan && wizard.plan.namespace) || (target && target.namespace) || "未绑定 target";
+  const host = (wizard.plan && wizard.plan.ingress_host) || (ingress.enabled ? ingress.host : "");
+  const digest = (spec.image && spec.image.digest) || "—";
+  const oneLine = `把 ${shortDigest(digest, 26)}（构建 #${String(wizard.buildId || "").slice(0, 8)}）部署到 ${namespace}。${host ? `对外地址 ${host}，` : ""}首次部署为 revision 1。`;
   return `<div class="stack">
+    ${lowFields.length ? `<div class="notice warn low-confidence">${lowFields.length} 个字段置信度较低：${lowFields.slice(0, 4).map((path) => `${esc(path)}（${Math.round((fields[path].confidence || 0) * 100)}%）`).join("、")}。<button class="help-inline-link" type="button" data-action="wizard-accept-recs">使用全部推荐值</button></div>` : ""}
+    <div class="one-line-summary">${esc(oneLine)}</div>
     <div class="card">
       <div class="card-head"><div><div class="card-title">部署摘要</div><div class="card-sub">确认前请检查镜像 digest、端口与资源</div></div><div class="right">${ready ? `<span class="badge ok">${status === "CONFIRMED" ? "已确认" : "可确认"}</span>` : `<span class="badge warn">${esc(status || "待校验")}</span>`}</div></div>
       <div class="card-body">
@@ -1302,6 +1646,11 @@ function renderPlanBox(wizard) {
 
 // ---------- 渲染后：SSE / 轮询 / 倒计时 ----------
 function afterRender(route) {
+  renderOnboardingBadge();
+  if (route.name === "credentialsNew") {
+    openCredentialWizard(route.provider || "github");
+    history.replaceState(null, "", "#/resources/credentials");
+  }
   if (route.name === "build") openBuildStream(route.id);
   if (route.name === "deployment") {
     const data = state.deployment && state.deployment.id === route.id ? state.deployment.data : null;
@@ -1344,7 +1693,13 @@ function openBuildStream(id) {
     const known = state.buildData && state.buildData.id === id ? state.buildData.data.build.status : "";
     if (!["QUEUED", "BUILDING", "PUSHING"].includes(known)) return;
     toast("构建已结束", "ok");
-    loadBuild(id, true).then(() => renderCurrent()).catch(() => {});
+    loadBuild(id, true).then(() => {
+      if (state.route.query && state.route.query.get("from") === "start") {
+        setTimeout(() => navigate("#/start"), 900);
+        return;
+      }
+      renderCurrent();
+    }).catch(() => {});
   });
   source.onerror = () => {
     if (state.events) log.textContent += "[连接中断，自动重连中…]\n";
@@ -1403,7 +1758,9 @@ function renderResources(route) {
   </div>`;
   const head = pageHead("资源", "凭证加密存储；K8s 目标使用 namespace 级最小权限", `
     <button class="btn" type="button" data-action="refresh">刷新</button>
-    <button class="btn primary" type="button" data-action="${tab === "targets" ? "target-drawer" : "credential-drawer"}">${tab === "targets" ? "接入 K3s" : "新建凭证"}</button>
+    ${tab === "targets"
+      ? `<button class="btn primary" type="button" data-action="target-drawer">接入 K3s</button>`
+      : `<button class="btn" type="button" data-action="credential-drawer">其他凭证类型</button><button class="btn primary" type="button" data-action="credential-wizard" data-provider="github">连接代码源</button>`}
   `);
   return `${head}${tabs}<div class="stack" data-tab-panel>${tab === "targets" ? renderTargets() : renderCredentials()}</div>`;
 }
@@ -1419,17 +1776,23 @@ function renderCredentials() {
   const { rows, total, ls: current } = paginate(filtered, "credentials", 12);
   const types = [...new Set(state.creds.map((cred) => cred.type))];
   const body = rows.map((cred) => [
-    td(`<span class="cell-title">${esc(cred.type)}</span><div class="cell-sub mono">${esc(cred.id.slice(0, 8))}</div>`),
-    td(esc(cred.visibility || "space"), "col-optional"),
+    td(`<span class="cell-title">${esc(credentialProviderLabel(cred))}</span><div class="cell-sub mono">${esc(cred.id.slice(0, 8))}</div>`),
+    td(esc(cred.visibility === "private" ? "仅本人" : "空间共享"), "col-optional"),
     td(esc((cred.allowed_uses || []).join(", ") || "—"), "col-optional"),
     td(`<span class="mono">${esc(shortDigest(cred.fingerprint, 22))}</span>`, "col-optional"),
     td(esc(fmtTime(cred.created_at)), "col-optional"),
     td(`<div class="actions"><button class="btn sm danger" type="button" data-action="revoke-credential" data-id="${cred.id}">撤销</button></div>`, "right"),
   ]);
+  const empty = state.creds.length === 0
+    ? `${emptyState("还没有任何凭证", "平台需要只读权限读取仓库与 Dockerfile，密钥加密保存、保存后不可回读。", `<button class="btn primary" type="button" data-action="credential-wizard" data-provider="github">连接代码源</button>`)}
+      <p class="hint">还没有 target 或项目也可以先跑内置示例。</p>`
+    : "";
   return `${state.errors.credentials ? notice("err", esc(state.errors.credentials)) : ""}
+    ${empty}
+    ${providerCards()}
     <div class="card">
       <div class="card-head">
-        <div><div class="card-title">凭证</div><div class="card-sub">共 ${state.creds.length} 个；明文永不返回</div></div>
+        <div><div class="card-title">已保存凭证</div><div class="card-sub">共 ${state.creds.length} 个；明文永不返回，只显示指纹</div></div>
         <div class="right">
           <input class="search" type="search" placeholder="搜索类型 / 指纹" value="${esc(current.q)}" data-filter="credentials.q">
           <select class="filter-select" data-filter="credentials.status">
@@ -1440,11 +1803,66 @@ function renderCredentials() {
         </div>
       </div>
       <div class="card-body tight">
-        ${table([th("类型"), th("可见性", "col-optional"), th("用途", "col-optional"), th("指纹", "col-optional"), th("创建时间", "col-optional"), th("", "right")], body, "暂无凭证。", current.dense)}
+        ${table([th("类型"), th("可见性", "col-optional"), th("用途", "col-optional"), th("指纹", "col-optional"), th("创建时间", "col-optional"), th("", "right")], body, "暂无已保存凭证；从上方选择代码源开始连接。", current.dense)}
         ${pager("credentials", total, current.page, current.size)}
       </div>
     </div>`;
 }
+
+function credentialProviderLabel(cred) {
+  if (cred.type === "git") return "GitHub · fine-grained PAT";
+  if (cred.type === "gitlab") return "GitLab · Access Token";
+  if (cred.type === "ssh") return "SSH · 只读部署密钥";
+  if (cred.type === "registry") return "镜像仓库 · registry";
+  return cred.type;
+}
+
+const CREDENTIAL_PROVIDERS = [
+  {
+    key: "github",
+    title: "GitHub",
+    sub: "github.com",
+    recommended: true,
+    desc: "授权指定仓库的只读内容，最小权限，可随时撤销。",
+    scopes: ["Contents: Read"],
+    note: "不需要 OAuth；按仓库选择，权限比 classic token 更小。",
+  },
+  {
+    key: "gitlab",
+    title: "自建 GitLab",
+    sub: "gitlab.example.com",
+    desc: "填写你的 GitLab 地址，用 Access Token 只读仓库。",
+    scopes: ["read_repository", "read_api（可选）"],
+    note: "支持 Project / Group / Personal Token；不需要管理员账号。",
+  },
+  {
+    key: "ssh",
+    title: "SSH",
+    sub: "git.example.com:22",
+    desc: "用平台生成的只读部署密钥访问 Git 仓库。",
+    scopes: ["只读 Deploy Key"],
+    note: "私钥平台加密保存；公钥只读，不可推送。",
+  },
+];
+
+function providerCards() {
+  return `<div class="provider-grid">
+    ${CREDENTIAL_PROVIDERS.map((provider) => `<div class="provider-card ${provider.recommended ? "recommended" : ""}">
+      <div class="row between">
+        <h4>${esc(provider.title)}${provider.recommended ? ` <span class="badge ai">推荐</span>` : ""}</h4>
+        <span class="provider-sub mono">${esc(provider.sub)}</span>
+      </div>
+      <p>${esc(provider.desc)}</p>
+      <div class="demo-facts">${provider.scopes.map((scope) => `<span class="scope-pill">${esc(scope)}</span>`).join("")}</div>
+      <div class="provider-sub">${esc(provider.note)}</div>
+      <div class="provider-foot">
+        <span class="secret-note">密钥只写不回读</span>
+        <button class="btn primary sm" type="button" data-action="credential-wizard" data-provider="${provider.key}">开始连接</button>
+      </div>
+    </div>`).join("")}
+  </div>`;
+}
+
 
 function renderTargets() {
   const body = state.targets.map((target) => [
@@ -1456,13 +1874,14 @@ function renderTargets() {
     td(`<div class="actions"><button class="btn sm" type="button" data-action="probe-target" data-id="${target.id}">权限自检</button><button class="btn sm danger" type="button" data-action="delete-target" data-id="${target.id}">删除</button></div>`, "right"),
   ]);
   return `${state.errors.targets ? notice("err", esc(state.errors.targets)) : ""}
-    <div class="card">
+    ${state.targets.length === 0 ? emptyState("还没有 K8s 目标", "部署需要至少一个 target；namespace、配额与域名有推荐值，保存后可自检权限。", `<button class="btn primary" type="button" data-action="target-drawer" data-preset="demo-node">添加 K3s 目标</button>`) : ""}
+    ${state.targets.length === 0 ? "" : `<div class="card">
       <div class="card-head">
         <div><div class="card-title">K8s 目标</div><div class="card-sub">只接受 namespace 级 SA token 或 kubeconfig；拒绝 cluster-admin</div></div>
         <div class="right"><span class="badge outline">${state.targets.length} 个</span></div>
       </div>
       <div class="card-body tight">${table([th("名称"), th("Namespace"), th("API Server", "col-optional"), th("状态"), th("最近自检", "col-optional"), th("", "right")], body, "尚未接入 K8s 目标。")}</div>
-    </div>`;
+    </div>`}`;
 }
 
 // ---------- 设置与审计 ----------
@@ -2102,71 +2521,275 @@ function toggleBlocks(selector, attribute, value) {
 
 // ---------- 创建表单 ----------
 function openProjectDrawer() {
-  const sourceCreds = state.creds.filter((cred) => ["git", "gitlab", "ssh"].includes(cred.type));
-  const regCreds = state.creds.filter((cred) => cred.type === "registry");
+  const sourceCreds = sourceCredentials();
+  const regCreds = registryCredentials();
   const targets = state.targets;
-  openDrawer("新建项目", "分支与 Dockerfile 会在线校验，失败不会落库", `
+  const first = sourceCreds[0];
+  const target = targets[0];
+  if (!sourceCreds.length) {
+    openDrawer("新建项目", "项目需要绑定一个只读代码源凭证", `
+      ${emptyState("还没有代码源凭证", "GitHub、自建 GitLab 或 SSH 只读凭证都可以；也可以先用内置示例项目。", `<a class="btn primary" href="#/resources/credentials">连接代码源</a>`)}
+      <div class="form-actions"><a class="btn" href="#/start">先用示例项目</a></div>`, `
+      <button class="btn" type="button" data-action="close-drawer">关闭</button>`);
+    return;
+  }
+  openDrawer("新建项目", "3 组字段；自动探测分支、Dockerfile 与端口，高级项默认收起", `
     <form id="drawer-form" data-form="project" class="stack-form">
-      <div class="form-grid">
-        <label class="field">项目名称<input name="name" placeholder="demo-app" required></label>
-        <label class="field">来源<select name="source_kind" data-project-source>
-          <option value="github">GitHub</option>
-          <option value="gitlab">自建 GitLab</option>
-          <option value="ssh_path">SSH 路径</option>
-        </select></label>
-      </div>
-      <div data-source="github">
-        <label class="field">GitHub 仓库（owner/repo）<input name="github_repo" placeholder="acme/demo"></label>
-      </div>
-      <div data-source="gitlab" hidden>
+      <div class="form-section">
+        <div class="form-section-title">1 · 代码来源</div>
         <div class="form-grid">
-          <label class="field">GitLab 地址<input name="gitlab_endpoint" placeholder="https://gitlab.example.com"></label>
-          <label class="field">项目路径<input name="gitlab_repo" placeholder="group/demo"></label>
+          <label class="field">源码凭证<select name="credential_id" data-project-cred required>
+            ${sourceCreds.map((cred) => `<option value="${cred.id}" data-kind="${credentialProviderOf(cred)}" ${first && cred.id === first.id ? "selected" : ""}>${esc(credentialProviderLabel(cred))} · ${esc(cred.fingerprint.slice(0, 10))}</option>`).join("")}
+          </select></label>
+          <label class="field">仓库 / 路径<span class="tip" title="GitHub 填 owner/repo；GitLab 填 group/project；SSH 填服务器目录。">?</span>
+            <input name="repo" placeholder="${first && first.type === "ssh" ? "/srv/repos/demo" : "acme/demo-node"}">
+          </label>
+          <label class="field" data-project-field="gitlab">GitLab 地址
+            <input name="gitlab_endpoint" value="${esc(first && first.type === "gitlab" ? first.base_url || "" : "")}" placeholder="https://gitlab.example.com">
+          </label>
+          <label class="field" data-project-field="ssh">SSH 主机[:端口]
+            <input name="ssh_host" placeholder="git.example.com:22">
+          </label>
+        </div>
+        <div class="form-actions">
+          <button class="btn" type="button" data-action="project-detect">自动探测分支 / Dockerfile</button>
+          <div id="project-detect-result" class="row"></div>
         </div>
       </div>
-      <div data-source="ssh_path" hidden>
+
+      <div class="form-section">
+        <div class="form-section-title">2 · 项目信息</div>
         <div class="form-grid">
-          <label class="field">SSH 主机[:端口]<input name="ssh_host" placeholder="git.example.com:22"></label>
-          <label class="field">服务器目录<input name="ssh_path" placeholder="/srv/repos/demo"></label>
-          <label class="field">Git 分支<input name="ssh_ref" placeholder="main"></label>
+          <label class="field">项目名称<input name="name" placeholder="demo-app" required></label>
+          <label class="field">分支<span class="tip" title="默认使用仓库默认分支；探测后可确认。">?</span><input name="default_branch" value="main"></label>
+          <label class="field">Dockerfile 路径<input name="dockerfile_path" value="Dockerfile"></label>
+          <div class="field"><span class="label">探测结果</span><div id="project-detect-pills" class="demo-facts"><span>尚未探测</span></div></div>
         </div>
       </div>
-      <div class="form-grid">
-        <label class="field">默认分支<input name="default_branch" placeholder="main"></label>
-        <label class="field">Dockerfile 路径<input name="dockerfile_path" value="Dockerfile"></label>
-        <label class="field">源码凭证<select name="credential_id" required>
-          <option value="">选择凭证</option>
-          ${sourceCreds.map((cred) => `<option value="${cred.id}">${esc(cred.type)} · ${esc(cred.fingerprint.slice(0, 10))}</option>`).join("")}
-        </select></label>
-        <label class="field">Harbor 凭证<select name="registry_credential_id">
-          <option value="">不设置</option>
-          ${regCreds.map((cred) => `<option value="${cred.id}">${esc(cred.fingerprint.slice(0, 10))}</option>`).join("")}
-        </select></label>
-        <label class="field">K8s 目标<select name="target_id">
-          <option value="">不绑定</option>
-          ${targets.map((target) => `<option value="${target.id}">${esc(target.name)} · ${esc(target.namespace)}</option>`).join("")}
-        </select></label>
-        <label class="field">镜像仓库<input name="image_repository" placeholder="team/demo-app"></label>
+
+      <div class="form-section">
+        <div class="form-section-title">3 · 部署目标</div>
+        <div class="form-grid">
+          <label class="field">K8s target<select name="target_id">
+            <option value="">稍后绑定</option>
+            ${targets.map((item) => `<option value="${item.id}" ${target && item.id === target.id ? "selected" : ""}>${esc(item.name)} · ${esc(item.namespace)}</option>`).join("")}
+          </select></label>
+          <div class="field"><span class="label">Namespace</span><div class="hint">${target ? `来自 target：${esc(target.namespace)}` : "添加 target 后自动带出推荐 namespace"}</div></div>
+        </div>
+        <details class="advanced">
+          <summary>高级：镜像仓库与命名</summary>
+          <div class="advanced-body">
+            <div class="form-grid">
+              <label class="field">Harbor 凭证<select name="registry_credential_id">
+                <option value="">不设置</option>
+                ${regCreds.map((cred) => `<option value="${cred.id}" ${regCreds.length === 1 ? "selected" : ""}>${esc(cred.fingerprint.slice(0, 10))}</option>`).join("")}
+              </select></label>
+              <label class="field">镜像仓库<input name="image_repository" placeholder="team/demo-app"></label>
+            </div>
+          </div>
+        </details>
       </div>
     </form>`, `
     <button class="btn" type="button" data-action="close-drawer">取消</button>
+    <button class="btn" type="button" data-action="project-recommend">使用推荐配置</button>
     <button class="btn primary" type="submit" form="drawer-form">校验并创建</button>`);
+  syncProjectSourceFields();
 }
 
-function openCredentialDrawer() {
-  openDrawer("新建凭证", "凭证加密存储，API 与日志永不返回明文", `
+function syncProjectSourceFields() {
+  const form = $("#drawer-form");
+  if (!form || form.dataset.form !== "project") return;
+  const select = form.credential_id;
+  if (!select) return;
+  const option = select.options[select.selectedIndex];
+  const kind = option ? option.dataset.kind : "";
+  const cred = state.creds.find((item) => item.id === select.value);
+  for (const node of $$("[data-project-field]", form)) {
+    const fieldName = node.dataset.projectField;
+    node.hidden = fieldName === "gitlab" ? kind !== "gitlab" : fieldName === "ssh" ? kind !== "ssh" : false;
+  }
+  const repo = field(form, "repo");
+  if (repo) repo.placeholder = kind === "ssh" ? "/srv/repos/demo" : kind === "gitlab" ? "group/demo-node" : "acme/demo-node";
+  const endpoint = field(form, "gitlab_endpoint");
+  if (endpoint && kind === "gitlab" && !endpoint.value && cred && cred.base_url) endpoint.value = cred.base_url;
+}
+
+async function detectProject(button) {
+  const form = $("#drawer-form");
+  if (!form) return;
+  const credentialID = field(form, "credential_id").value;
+  const repo = field(form, "repo").value.trim();
+  if (!repo) {
+    toast("先填写仓库或路径再探测", "warn");
+    return;
+  }
+  const cred = state.creds.find((item) => item.id === credentialID);
+  const kind = cred ? { git: "github", gitlab: "gitlab", ssh: "ssh_path" }[cred.type] : "";
+  setBusy(button, true);
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/detect`, {
+      method: "POST",
+      body: {
+        credential_id: credentialID,
+        repo,
+        dockerfile_path: field(form, "dockerfile_path").value.trim(),
+        source_kind: kind === "ssh_path" ? "ssh_path" : kind,
+        endpoint: kind === "gitlab" ? field(form, "gitlab_endpoint").value.trim() : kind === "ssh_path" ? field(form, "ssh_host").value.trim() : "",
+        ref: field(form, "default_branch").dataset.touched ? field(form, "default_branch").value.trim() : "",
+      },
+    });
+    if (!field(form, "name").value.trim()) field(form, "name").value = data.name || "";
+    if (data.default_branch) field(form, "default_branch").value = data.default_branch;
+    if (data.dockerfile_path) field(form, "dockerfile_path").value = data.dockerfile_path;
+    const pills = [];
+    pills.push(`<span>${data.dockerfile_found ? "Dockerfile 已找到" : "未找到 Dockerfile"}</span>`);
+    if (data.expose_ports && data.expose_ports.length) pills.push(`<span>EXPOSE ${data.expose_ports.join(", ")}</span>`);
+    pills.push(`<span>分支 ${esc(data.default_branch)}</span>`);
+    const node = $("#project-detect-pills");
+    if (node) node.innerHTML = pills.join("");
+    const result = $("#project-detect-result");
+    if (result) result.innerHTML = `<span class="badge ${data.dockerfile_found ? "ok" : "warn"}">${data.dockerfile_found ? "探测通过" : "Dockerfile 未找到"}</span><span class="hint">项目名与分支已自动填好；端口 ${esc(data.port)}（${esc(data.port_source)}）</span>`;
+    toast("探测完成", data.dockerfile_found ? "ok" : "warn");
+  } catch (err) {
+    showApiError(err);
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+function recommendProjectForm() {
+  const form = $("#drawer-form");
+  if (!form) return;
+  const repo = field(form, "repo").value.trim();
+  const base = repo.split("/").filter(Boolean).pop() || "demo-app";
+  const slug = base.toLowerCase().replace(/\.git$/, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "demo-app";
+  if (!field(form, "name").value.trim()) field(form, "name").value = slug;
+  if (!field(form, "default_branch").value.trim()) field(form, "default_branch").value = "main";
+  if (!field(form, "dockerfile_path").value.trim()) field(form, "dockerfile_path").value = "Dockerfile";
+  if (!field(form, "target_id").value && state.targets.length) field(form, "target_id").value = state.targets[0].id;
+  const registry = field(form, "registry_credential_id");
+  if (registry && !registry.value && registryCredentials().length === 1) registry.value = registryCredentials()[0].id;
+  toast("已填入推荐值，未覆盖你已修改的字段", "ok");
+}
+
+function credentialStepList(items) {
+  return items.map((item, index) => `<div class="cred-step"><span class="n">${index + 1}</span><div>${item}</div></div>`).join("");
+}
+
+function credentialTestBox() {
+  const result = state.credentialTest;
+  if (!result) return `<div id="cred-test-slot"></div>`;
+  let inner = "";
+  if (result.ok) {
+    inner = `<div class="test-result ok"><b>连接成功</b> · ${result.latency_ms}ms · 可读取 ${result.repo_count} 个仓库${result.default_branch ? ` · 默认分支 ${esc(result.default_branch)}` : ""}${result.dockerfile_found ? " · 找到 Dockerfile" : ""}. ${esc(result.message || "")}</div>`;
+  } else {
+    inner = `<div class="test-result err"><b>${esc(errorTitle(result.code))}</b> · <span class="code">${esc(result.code || "CONNECTION_FAILED")}</span><div>${esc(result.message || "连接失败")}</div><button class="help-inline-link" type="button" data-action="open-help" data-tab="error" data-code="${esc(result.code || "")}">这是什么 / 怎么解决</button></div>`;
+  }
+  return `<div id="cred-test-slot">${inner}</div>`;
+}
+
+function openCredentialWizard(provider = "github", generated = null) {
+  const meta = CREDENTIAL_PROVIDERS.find((item) => item.key === provider) || CREDENTIAL_PROVIDERS[0];
+  let body = "";
+  let footer = "";
+  if (provider === "github") {
+    body = `<div class="notice info">只需 <b>Contents: Read</b>；不需要 OAuth。后续可选 OAuth，但 MVP 用 PAT 权限更小、可随时撤销。</div>
+      ${credentialStepList([
+        `打开深链 <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">github.com/settings/personal-access-tokens/new</a>（或 Settings → Developer settings → Personal access tokens → Fine-grained tokens）。`,
+        `Token name 填 <code>fast-cicd-readonly</code>；Repository access 选 <b>Only select repositories</b>，只勾选目标仓库。`,
+        `Repository permissions → <b>Contents: Read-only</b>；Metadata 自动只读；不要勾 Actions / Secrets / Administration。`,
+        `Generate token 后复制 <code>github_pat_</code> 开头的字符串（只显示一次）；<code>ghp_</code> 是 classic token，建议重生成。`,
+      ])}
+      <form id="cred-wizard-form" data-form="credential" data-provider="github" class="stack-form">
+        <label class="field">Fine-grained token<span class="tip" title="以 github_pat_ 开头。仅需 Contents: Read，不要使用带 repo 全权限的 classic token。">?</span>
+          <input name="token" type="password" autocomplete="off" placeholder="github_pat_••••" required>
+        </label>
+        <label class="field">仓库（owner/repo，可选但推荐）<input name="repo" placeholder="acme/demo-node"></label>
+        <label class="field">可见性
+          <select name="visibility"><option value="private">仅本人</option><option value="shared">空间共享</option></select>
+          <span class="secret-note">仅本人：只有你能在项目里选择；空间共享：空间内 member 及以上可使用。</span>
+        </label>
+        <input type="hidden" name="base_url" value="">
+        ${credentialTestBox()}
+      </form>`;
+    footer = `<button class="btn" type="button" data-action="close-drawer">取消</button>
+      <button class="btn" type="button" data-action="credential-test" data-provider="github">测试连接</button>
+      <button class="btn primary" type="submit" form="cred-wizard-form">保存凭证</button>`;
+  } else if (provider === "gitlab") {
+    body = `<div class="notice info">不需要 OAuth，也不需要管理员账号。Project Token 权限最小；同群组多仓库可用 Group Token。</div>
+      ${credentialStepList([
+        `先填实例根地址：包含 <code>https://</code>，不要以 <code>/</code> 结尾，集群内需能解析。`,
+        `Project Token 深链：<code>{base}/&lt;group&gt;/&lt;project&gt;/-/settings/access_tokens</code>；Group：<code>{base}/groups/&lt;group&gt;/-/settings/access_tokens</code>；Personal：<code>{base}/-/user_settings/personal_access_tokens</code>。 <button class="help-inline-link" type="button" data-action="gitlab-token-link">按当前地址打开</button>`,
+        `角色选 <b>Reporter</b>；scope 必须勾 <code>read_repository</code>，需要读分支/项目信息时加 <code>read_api</code>；不要 <code>write_repository</code> 或 <code>api</code>。`,
+        `生成后复制 <code>glpat-</code> 开头的 token（只显示一次）。`,
+      ])}
+      <form id="cred-wizard-form" data-form="credential" data-provider="gitlab" class="stack-form">
+        <label class="field">GitLab 地址<span class="tip" title="自建实例根地址，包含 http/https，不要以 / 结尾。集群内需能解析并访问。">?</span>
+          <input name="base_url" placeholder="https://gitlab.example.com" required>
+        </label>
+        <label class="field">Token 类型
+          <select name="token_kind"><option value="gitlab_project_token">Project Access Token（推荐）</option><option value="gitlab_group_token">Group Access Token</option><option value="gitlab_personal_token">Personal Access Token（临时验证）</option></select>
+        </label>
+        <label class="field">项目路径（group/project，可选但推荐）<input name="repo" placeholder="platform/demo-node"></label>
+        <label class="field">Access Token<span class="tip" title="以 glpat- 开头。至少需要 read_repository；需要读 API 时加 read_api。">?</span>
+          <input name="token" type="password" autocomplete="off" placeholder="glpat-••••" required>
+        </label>
+        <label class="field">可见性
+          <select name="visibility"><option value="private">仅本人</option><option value="shared">空间共享</option></select>
+        </label>
+        ${credentialTestBox()}
+      </form>`;
+    footer = `<button class="btn" type="button" data-action="close-drawer">取消</button>
+      <button class="btn" type="button" data-action="credential-test" data-provider="gitlab">测试连接</button>
+      <button class="btn primary" type="submit" form="cred-wizard-form">保存凭证</button>`;
+  } else {
+    const saved = generated || state.generatedSSH;
+    body = `<div class="notice info">私钥由平台生成或你粘贴，均只写不回读；公钥只读，不能推送。主机会校验 known_hosts 指纹，不跳过校验。</div>
+      ${credentialStepList([
+        `生成密钥或粘贴已有只读私钥；GitHub 仓库 → Settings → Deploy keys，GitLab 项目 → Settings → Repository → Deploy keys。`,
+        `只勾选读权限，不要勾 write access；仓库地址使用 <code>git@host:group/repo.git</code> 或 <code>ssh://git@host:2222/group/repo.git</code>。`,
+        `粘贴 known_hosts（或 <code>ssh-keyscan host</code> 的输出）后测试连接；失败按错误码处理，不无限重试。`,
+      ])}
+      ${saved ? `<div class="test-result ok"><b>已生成只读密钥</b><div class="mono mono-wrap">${esc(saved.public_key)}</div><div class="secret-note">指纹 ${esc(saved.fingerprint)} · 凭证 ${esc(saved.credential_id.slice(0, 8))}；私钥已加密保存，不会再次显示。</div></div>` : ""}
+      <form id="cred-wizard-form" data-form="credential" data-provider="ssh" class="stack-form">
+        <input type="hidden" name="credential_id" value="${saved ? esc(saved.credential_id) : ""}">
+        <div class="form-grid">
+          <label class="field">用户名<input name="username" value="git" placeholder="git"></label>
+          <label class="field">主机（host[:port]）<input name="host" placeholder="git.example.com:22" required></label>
+        </div>
+        <label class="field">known_hosts 条目<span class="tip" title="必填。用 ssh-keyscan git.example.com 获取；平台会校验主机指纹，拒绝跳过校验。">?</span>
+          <textarea name="known_hosts" rows="2" placeholder="git.example.com ssh-ed25519 AAAA..."></textarea>
+        </label>
+        ${saved ? `<input type="hidden" name="private_key" value="">` : `<label class="field">私钥（只写不读）<textarea name="private_key" rows="6" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></label>`}
+        <label class="field">可见性
+          <select name="visibility"><option value="private">仅本人</option><option value="shared">空间共享</option></select>
+          ${saved ? `<span class="secret-note">密钥已保存；测试通过后可直接关闭。</span>` : ""}
+        </label>
+        ${credentialTestBox()}
+      </form>`;
+    footer = saved
+      ? `<button class="btn" type="button" data-action="close-drawer">完成</button>
+        <button class="btn primary" type="button" data-action="credential-test" data-provider="ssh">测试已保存凭证</button>`
+      : `<button class="btn" type="button" data-action="close-drawer">取消</button>
+        <button class="btn" type="button" data-action="ssh-generate">生成只读密钥</button>
+        <button class="btn" type="button" data-action="credential-test" data-provider="ssh">测试连接</button>
+        <button class="btn primary" type="submit" form="cred-wizard-form">保存凭证</button>`;
+  }
+  openDrawer(`连接 ${meta.title}`, meta.sub + " · 只读接入，密钥只写不回读", body, footer);
+}
+
+function openCredentialDrawer(type = "") {
+  const preferred = type || "registry";
+  openDrawer("其他凭证类型", "镜像仓库、BuildKit secret 与 K8s 凭证；代码源请使用 provider 向导", `
     <form id="drawer-form" data-form="credential" class="stack-form">
       <div class="form-grid">
         <label class="field">类型<select name="type" data-cred-type>
-          <option value="registry">registry（镜像仓库）</option>
-          <option value="git">git（GitHub PAT / App）</option>
-          <option value="gitlab">gitlab（PAT）</option>
-          <option value="ssh">ssh（私钥）</option>
-          <option value="kubeconfig">kubeconfig</option>
-          <option value="sa_token">ServiceAccount token</option>
-          <option value="build_secret">build_secret</option>
+          <option value="registry" ${preferred === "registry" ? "selected" : ""}>registry（镜像仓库）</option>
+          <option value="kubeconfig" ${preferred === "kubeconfig" ? "selected" : ""}>kubeconfig</option>
+          <option value="sa_token" ${preferred === "sa_token" ? "selected" : ""}>ServiceAccount token</option>
+          <option value="build_secret" ${preferred === "build_secret" ? "selected" : ""}>build_secret</option>
         </select></label>
-        <label class="field">可见性<select name="visibility"><option value="space">space</option><option value="private">private</option></select></label>
+        <label class="field">可见性<select name="visibility"><option value="space">空间共享</option><option value="private">仅本人</option></select></label>
       </div>
 
       <div data-cred="registry">
@@ -2174,20 +2797,6 @@ function openCredentialDrawer() {
           <label class="field">Registry 主机<input name="registry" placeholder="harbor.example.com"></label>
           <label class="field">用户名<input name="registry_username" autocomplete="off"></label>
           <label class="field wide">密码<input name="registry_password" type="password" autocomplete="new-password"></label>
-        </div>
-      </div>
-      <div data-cred="git" hidden>
-        <label class="field">GitHub Token<input name="git_token" type="password" autocomplete="off"></label>
-        <p class="hint">也支持在 API 中直接写入 App 私钥字段；控制台只提供 PAT。</p>
-      </div>
-      <div data-cred="gitlab" hidden>
-        <label class="field">GitLab Token<input name="gitlab_token" type="password" autocomplete="off"></label>
-      </div>
-      <div data-cred="ssh" hidden>
-        <div class="form-grid">
-          <label class="field">用户名<input name="ssh_username" placeholder="git"></label>
-          <label class="field">Known Hosts<input name="ssh_known_hosts" placeholder="可选"></label>
-          <label class="field wide">私钥<textarea name="ssh_private_key" rows="6"></textarea></label>
         </div>
       </div>
       <div data-cred="kubeconfig" hidden>
@@ -2208,14 +2817,22 @@ function openCredentialDrawer() {
     <button class="btn primary" type="submit" form="drawer-form">创建凭证</button>`);
 }
 
-function openTargetDrawer() {
-  openDrawer("接入 K3s", "只接受 namespace 级 SA token 或 kubeconfig", `
+function openTargetDrawer(preset = "") {
+  const namespace = preset || "demo-node";
+  const name = preset || "dev";
+  openDrawer("接入 K3s", "只接受 namespace 级 SA token 或 kubeconfig；推荐值可直接保存", `
+    <div class="rec-panel">
+      <div class="rec-row"><b>Namespace</b><span>${esc(namespace)} <span class="hint">来自项目名</span></span></div>
+      <div class="rec-row"><b>配额</b><span>Small · 1 vCPU / 1 GiB <span class="hint">空间默认</span></span></div>
+      <div class="rec-row"><b>IngressClass</b><span>traefik <span class="hint">集群默认</span></span></div>
+      <div class="rec-row"><b>域名后缀</b><span>example.com <span class="hint">示例，请换成你的域名</span></span></div>
+    </div>
     <form id="drawer-form" data-form="target" class="stack-form">
       <div class="form-grid">
-        <label class="field">名称<input name="name" placeholder="dev" required></label>
-        <label class="field">Namespace<input name="namespace" placeholder="app-a" required></label>
+        <label class="field">名称<input name="name" value="${esc(name)}" placeholder="dev" required></label>
+        <label class="field">Namespace<span class="tip" title="项目部署的隔离空间，默认与项目名一致；配额限制 CPU / 内存上限。">?</span><input name="namespace" value="${esc(namespace)}" placeholder="demo-node" required></label>
         <label class="field">IngressClass<input name="ingress_class" value="traefik"></label>
-        <label class="field">Base Domain<input name="base_domain" placeholder="apps.example.com"></label>
+        <label class="field">Base Domain<input name="base_domain" placeholder="example.com"></label>
         <label class="field wide">认证方式<select name="auth_type" data-auth-type>
           <option value="sa_token">ServiceAccount token</option>
           <option value="kubeconfig">kubeconfig</option>
@@ -2233,45 +2850,46 @@ function openTargetDrawer() {
       </div>
     </form>`, `
     <button class="btn" type="button" data-action="close-drawer">取消</button>
-    <button class="btn primary" type="submit" form="drawer-form">创建并自检</button>`);
+    <button class="btn primary" type="submit" form="drawer-form">使用推荐配置并保存</button>`);
 }
 
 // ---------- 表单提交 ----------
 async function submitProject(form) {
-  const kind = form.source_kind.value;
+  const credentialID = field(form, "credential_id").value;
+  const cred = state.creds.find((item) => item.id === credentialID);
+  const kind = cred ? { git: "github", gitlab: "gitlab", ssh: "ssh_path" }[cred.type] : "";
+  if (!kind) throw new Error("请先选择源码凭证");
+  const repo = field(form, "repo").value.trim();
+  if (!repo) throw new Error("请填写仓库或路径");
+  const branch = field(form, "default_branch").value.trim() || "main";
   const body = {
     name: field(form, "name").value.trim(),
     source_kind: kind,
-    repo_ref: "",
-    endpoint: "",
-    path: "",
-    default_branch: form.default_branch.value.trim(),
-    dockerfile_path: form.dockerfile_path.value.trim() || "Dockerfile",
-    credential_id: form.credential_id.value,
-    registry_credential_id: form.registry_credential_id.value,
-    target_id: form.target_id.value,
-    image_repository: form.image_repository.value.trim(),
+    repo_ref: kind === "ssh_path" ? branch : repo,
+    endpoint: kind === "gitlab" ? field(form, "gitlab_endpoint").value.trim() : kind === "ssh_path" ? field(form, "ssh_host").value.trim() : "",
+    path: kind === "ssh_path" ? repo : "",
+    default_branch: branch,
+    dockerfile_path: field(form, "dockerfile_path").value.trim() || "Dockerfile",
+    credential_id: credentialID,
+    registry_credential_id: field(form, "registry_credential_id").value,
+    target_id: field(form, "target_id").value,
+    image_repository: field(form, "image_repository").value.trim(),
   };
-  if (kind === "github") body.repo_ref = form.github_repo.value.trim();
-  if (kind === "gitlab") {
-    body.repo_ref = form.gitlab_repo.value.trim();
-    body.endpoint = form.gitlab_endpoint.value.trim();
-  }
-  if (kind === "ssh_path") {
-    body.repo_ref = form.ssh_ref.value.trim() || "main";
-    body.endpoint = form.ssh_host.value.trim();
-    body.path = form.ssh_path.value.trim();
-  }
   const data = await api(`/spaces/${state.space.id}/projects`, { method: "POST", body });
   closeDrawer();
-  toast("项目已创建", "ok");
+  toast("项目已创建，下一步开始构建", "ok");
   await loadBase();
+  await loadOnboarding();
   const id = data.project && data.project.id;
-  if (id) navigate(`#/projects/${id}`);
+  if (id) navigate(`#/projects/${id}/builds`);
   else renderCurrent();
 }
 
 async function submitCredential(form) {
+  if (form.dataset.provider) {
+    await submitProviderCredential(form);
+    return;
+  }
   const type = form.type.value;
   let payload = {};
   if (type === "registry") {
@@ -2306,6 +2924,144 @@ async function submitCredential(form) {
   renderCurrent();
 }
 
+function providerFormRequest(provider, form) {
+  const request = { provider };
+  if (provider === "github") {
+    request.token = field(form, "token").value.trim();
+    request.repo = field(form, "repo").value.trim();
+  } else if (provider === "gitlab") {
+    request.token = field(form, "token").value.trim();
+    request.repo = field(form, "repo").value.trim();
+    request.base_url = field(form, "base_url").value.trim();
+  } else if (provider === "ssh") {
+    request.username = field(form, "username").value.trim();
+    request.host = field(form, "host").value.trim();
+    request.known_hosts = field(form, "known_hosts").value.trim();
+    request.credential_id = field(form, "credential_id") ? field(form, "credential_id").value : "";
+    const key = field(form, "private_key");
+    request.private_key = key ? key.value : "";
+  }
+  return request;
+}
+
+async function testProviderConnection(button, provider) {
+  const form = $("#cred-wizard-form");
+  if (!form) return;
+  setBusy(button, true);
+  try {
+    const result = await api(`/spaces/${state.space.id}/credentials/test`, {
+      method: "POST",
+      body: providerFormRequest(provider, form),
+    });
+    state.credentialTest = result;
+    if (result.ok && provider === "ssh") {
+      const credentialID = field(form, "credential_id") ? field(form, "credential_id").value : "";
+      if (credentialID) {
+        await api(`/spaces/${state.space.id}/credentials/${credentialID}`, {
+          method: "PATCH",
+          body: { known_hosts: field(form, "known_hosts").value.trim(), username: field(form, "username").value.trim() },
+        }).catch(() => {});
+      }
+    }
+    const slot = $("#cred-test-slot");
+    if (slot) slot.innerHTML = credentialTestBox();
+    if (result.ok) toast("连接成功，可以保存凭证", "ok");
+    else toast(result.message || "连接失败", "err");
+  } catch (err) {
+    showApiError(err);
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+async function submitProviderCredential(form) {
+  const provider = form.dataset.provider;
+  const credentialID = field(form, "credential_id") ? field(form, "credential_id").value : "";
+  if (provider === "ssh" && credentialID) {
+    closeDrawer();
+    toast("SSH 只读密钥已保存", "ok");
+    await loadBase();
+    renderCurrent();
+    return;
+  }
+  if (!state.credentialTest || !state.credentialTest.ok) {
+    toast("请先测试连接，成功后再保存", "warn");
+    return;
+  }
+  let type = "github_pat";
+  let payload = {};
+  if (provider === "github") {
+    payload = { token: field(form, "token").value.trim() };
+  } else if (provider === "gitlab") {
+    type = field(form, "token_kind").value;
+    payload = { token: field(form, "token").value.trim(), base_url: field(form, "base_url").value.trim() };
+  } else if (provider === "ssh") {
+    type = "ssh_key";
+    payload = {
+      username: field(form, "username").value.trim(),
+      private_key: field(form, "private_key").value,
+      known_hosts: field(form, "known_hosts").value.trim(),
+    };
+  }
+  await api(`/spaces/${state.space.id}/credentials`, {
+    method: "POST",
+    body: { type, visibility: field(form, "visibility").value, payload },
+  });
+  closeDrawer();
+  state.credentialTest = null;
+  toast("凭证已保存；明文不会再次显示", "ok");
+  await loadBase();
+  renderCurrent();
+}
+
+function openGitLabTokenPage() {
+  const form = $("#cred-wizard-form");
+  if (!form) return;
+  const base = field(form, "base_url").value.trim().replace(/\/+$/, "");
+  if (!base) {
+    toast("先填写 GitLab 地址", "warn");
+    return;
+  }
+  const kind = field(form, "token_kind").value;
+  const repo = field(form, "repo").value.trim().replace(/^\/+|\/+$/g, "");
+  let path = "/-/user_settings/personal_access_tokens";
+  if (kind === "gitlab_project_token" && repo) path = `/${repo}/-/settings/access_tokens`;
+  else if (kind === "gitlab_group_token" && repo) path = `/groups/${repo.split("/")[0]}/-/settings/access_tokens`;
+  else if (kind === "gitlab_project_token" && !repo) {
+    toast("Project Token 需要先填写 group/project 路径", "warn");
+    return;
+  }
+  window.open(base + path, "_blank", "noopener,noreferrer");
+}
+
+async function generateSSHKey(button) {
+  const form = $("#cred-wizard-form");
+  setBusy(button, true);
+  try {
+    const result = await api(`/spaces/${state.space.id}/credentials/ssh-key`, {
+      method: "POST",
+      body: {
+        visibility: form ? field(form, "visibility").value : "private",
+        username: form && field(form, "username") ? field(form, "username").value.trim() || "git" : "git",
+        known_hosts: form && field(form, "known_hosts") ? field(form, "known_hosts").value.trim() : "",
+      },
+    });
+    state.generatedSSH = {
+      credential_id: result.credential.id,
+      public_key: result.public_key,
+      fingerprint: result.fingerprint,
+    };
+    state.credentialTest = null;
+    toast("已生成只读密钥，请复制公钥添加 Deploy Key", "ok");
+    await loadBase();
+    openCredentialWizard("ssh", state.generatedSSH);
+  } catch (err) {
+    showApiError(err);
+  } finally {
+    setBusy(button, false);
+  }
+}
+
 async function submitTarget(form) {
   const type = form.auth_type.value;
   const auth = type === "kubeconfig"
@@ -2321,10 +3077,163 @@ async function submitTarget(form) {
       auth,
     },
   });
+  bumpFlowClicks();
   closeDrawer();
   toast("K8s 目标已创建", "ok");
   await loadBase();
   renderCurrent();
+}
+
+function bumpFlowClicks() {
+  const next = Number(sessionStorage.getItem("fc.flow.clicks") || 0) + 1;
+  sessionStorage.setItem("fc.flow.clicks", String(next));
+}
+
+async function onboardingAction(action, goOverview = false) {
+  try {
+    state.onboarding = await api(`/spaces/${state.space.id}/onboarding`, { method: "PATCH", body: { action } });
+    if (goOverview) navigate("#/overview");
+    else {
+      toast({ skip: "已跳过引导；侧栏入口仍然保留", resume: "已恢复引导", complete: "引导已完成", reset: "引导状态已重置" }[action] || "已更新", "ok");
+      renderCurrent();
+    }
+  } catch (err) {
+    showApiError(err);
+  }
+}
+
+async function createDemo() {
+  if (state.demoBusy) return;
+  state.demoBusy = true;
+  renderCurrent();
+  try {
+    const body = { template: "demo-node" };
+    const regs = registryCredentials();
+    if (regs.length === 1) body.registry_credential_id = regs[0].id;
+    if (state.targets.length === 1) body.target_id = state.targets[0].id;
+    await api(`/spaces/${state.space.id}/demo-projects`, { method: "POST", body });
+    bumpFlowClicks();
+    toast("示例项目已创建；下一步开始构建", "ok");
+    await loadBase();
+    await loadOnboarding();
+  } catch (err) {
+    showApiError(err);
+  } finally {
+    state.demoBusy = false;
+    renderCurrent();
+  }
+}
+
+async function buildDemo() {
+  const project = demoProject();
+  if (!project) return;
+  const registry = project.registry_credential_id || (registryCredentials()[0] && registryCredentials()[0].id);
+  if (!registry) {
+    toast("示例构建需要一个 registry（镜像仓库）凭证", "err");
+    openCredentialDrawer("registry");
+    return;
+  }
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/${project.id}/builds`, {
+      method: "POST",
+      body: { ref: "main", registry_credential_id: registry, build_args: {} },
+    });
+    bumpFlowClicks();
+    toast(data.deduplicated ? "命中幂等键，复用已有构建" : "构建已触发", "ok");
+    navigate(`#/builds/${data.build.id}?from=start`);
+  } catch (err) {
+    showApiError(err);
+  }
+}
+
+async function demoBuildId(project) {
+  const step = onboardingStep("build");
+  if (step && step.done && step.href) return step.href.split("/").pop();
+  try {
+    const detail = await api(`/spaces/${state.space.id}/projects/${project.id}`);
+    const success = (detail.builds || []).find((build) => build.status === "SUCCEEDED");
+    return success ? success.id : "";
+  } catch {
+    return "";
+  }
+}
+
+async function deployDemo() {
+  const project = demoProject();
+  if (!project) return;
+  const buildID = await demoBuildId(project);
+  if (!buildID) {
+    toast("还没有成功构建，先点「开始构建」", "warn");
+    return;
+  }
+  navigate(`#/deploy?project=${project.id}&build=${buildID}&demo=1`);
+}
+
+async function startBuild() {
+  if (demoProject() && onboardingStep("build") && !onboardingStep("build").done) {
+    await buildDemo();
+    return;
+  }
+  const project = state.projects[0];
+  if (!project) {
+    openProjectDrawer();
+    return;
+  }
+  navigate(`#/projects/${project.id}`);
+}
+
+async function startDeploy() {
+  if (demoProject() && onboardingStep("build") && onboardingStep("build").done) {
+    await deployDemo();
+    return;
+  }
+  navigate("#/deploy");
+}
+
+function confirmResetDemo(id) {
+  openModal("重置示例", `<p>清空该示例项目的构建与部署记录，保留项目本身；引导第 3/4 步会回到未完成。</p>
+    ${notice("warn", "不会删除真实项目或其他 namespace 工作负载。")}`,
+  `<button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn danger" type="button" data-action="demo-reset" data-id="${esc(id)}">确认重置</button>`);
+}
+
+async function resetDemo(id) {
+  if (!id) return;
+  closeModal();
+  try {
+    await api(`/spaces/${state.space.id}/demo-projects/${id}/reset`, { method: "POST", body: {} });
+    toast("示例已重置", "ok");
+    await loadBase();
+    await loadOnboarding();
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+  }
+}
+
+function confirmDeleteDemo(id) {
+  openModal("删除示例", `<p>删除示例项目及其构建、部署记录，操作不可恢复。</p>
+    <label class="check-field"><input id="demo-delete-ack" type="checkbox"><span>我确认删除该示例项目</span></label>`,
+  `<button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn danger" type="button" data-action="do-delete-demo" data-id="${esc(id)}">确认删除</button>`);
+}
+
+async function deleteDemo(id) {
+  const ack = $("#demo-delete-ack");
+  if (!ack || !ack.checked) {
+    toast("请先勾选确认", "warn");
+    return;
+  }
+  try {
+    await api(`/spaces/${state.space.id}/demo-projects/${id}`, { method: "DELETE", body: {} });
+    closeModal();
+    toast("示例已删除", "ok");
+    await loadBase();
+    await loadOnboarding();
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+  }
 }
 
 async function submitBuild(form) {
@@ -2474,10 +3383,18 @@ function clearFieldErrors(form) {
 function showApiError(err) {
   toast((err && err.message) || "操作失败", "err");
   const details = (err && err.details) || [];
-  if (details.length) {
-    openModal("操作未完成", `<p>${esc(err.message)}</p>
-      <ul class="issue-list">${details.map((item) => `<li class="error">${esc(item)}</li>`).join("")}</ul>`,
-      `<button class="btn" type="button" data-action="close-modal">关闭</button>`);
+  const code = (err && err.code) || "";
+  const help = ERROR_HELP[code];
+  if (help || details.length) {
+    const helpBody = help
+      ? `<div class="notice info"><b>${esc(help.title)}</b><div>${esc(help.what)}</div><ol>${help.steps.map((step) => `<li>${esc(step)}</li>`).join("")}</ol></div>`
+      : "";
+    openModal("操作未完成", `<p>${esc((err && err.message) || "请求失败")}</p>
+      ${code ? `<p class="hint">错误码 <span class="help-code">${esc(code)}</span></p>` : ""}
+      ${helpBody}
+      ${details.length ? `<ul class="issue-list">${details.map((item) => `<li class="error">${esc(item)}</li>`).join("")}</ul>` : ""}`,
+      `<button class="btn" type="button" data-action="open-help" data-tab="error" data-code="${esc(code)}">这是什么 / 怎么解决</button>
+       <button class="btn primary" type="button" data-action="close-modal">关闭</button>`);
   }
 }
 
@@ -2590,6 +3507,19 @@ function syncWizardForm() {
   return errors;
 }
 
+function acceptWizardRecommendations() {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.recommended) {
+    toast("当前没有可用的推荐值快照", "warn");
+    return;
+  }
+  wizard.raw = JSON.parse(JSON.stringify(wizard.recommended));
+  wizard.dirty = true;
+  if (wizard.plan) wizard.planState = { usable: false, invalidated: true };
+  toast("已恢复为模型推荐值，请重新确认", "ok");
+  renderCurrent();
+}
+
 function wizardGoto(step) {
   const wizard = state.wizard;
   if (!wizard) return;
@@ -2641,27 +3571,8 @@ async function wizardGenerate(button) {
   }
   setBusy(button, true);
   try {
-    const data = await api(`/spaces/${state.space.id}/projects/${projectId}/specs/generate`, {
-      method: "POST",
-      body: { build_id: buildId },
-    });
-    Object.assign(wizard, {
-      projectId,
-      buildId,
-      step: 1,
-      raw: data.spec.app_spec,
-      specId: data.spec.id,
-      evidence: data.evidence,
-      validation: data.validation,
-      artifact: data.artifact,
-      ai: data.ai,
-      plan: null,
-      planState: null,
-      dirty: false,
-      error: "",
-    });
-    toast(`AppSpec 已生成（填充率 ${Math.round((data.fill_rate || 0) * 100)}%）`, "ok");
-    state.loadedAt.details[projectId] = 0;
+    await generateWizardSpec(projectId, buildId);
+    toast(`AppSpec 已生成（填充率 ${Math.round((state.wizard.flowFillRate || 0) * 100)}%）`, "ok");
     renderCurrent();
   } catch (err) {
     wizard.error = err.message;
@@ -2669,6 +3580,51 @@ async function wizardGenerate(button) {
     renderCurrent();
   } finally {
     setBusy(button, false);
+  }
+}
+
+async function generateWizardSpec(projectId, buildId) {
+  const data = await api(`/spaces/${state.space.id}/projects/${projectId}/specs/generate`, {
+    method: "POST",
+    body: { build_id: buildId },
+  });
+  Object.assign(state.wizard, {
+    projectId,
+    buildId,
+    step: 1,
+    raw: data.spec.app_spec,
+    recommended: JSON.parse(JSON.stringify(data.spec.app_spec)),
+    specId: data.spec.id,
+    evidence: data.evidence,
+    validation: data.validation,
+    artifact: data.artifact,
+    ai: data.ai,
+    plan: null,
+    planState: null,
+    dirty: false,
+    error: "",
+    flowFillRate: data.fill_rate || 0,
+  });
+  state.loadedAt.details[projectId] = 0;
+  return data;
+}
+
+// 示例项目「一键部署」：自动生成并确认 AppSpec，但仍需用户点击最终「确认并部署」。
+async function autoDemoWizard() {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.projectId || !wizard.buildId) return;
+  try {
+    await generateWizardSpec(wizard.projectId, wizard.buildId);
+    const data = await api(`/specs/${wizard.specId}/confirm`, { method: "POST", body: {} });
+    wizard.plan = { ...data.plan, manifest: data.manifest, diff: data.diff };
+    wizard.planState = data.state;
+    wizard.validation = { ...(wizard.validation || {}), status: "CONFIRMED" };
+    wizard.step = 4;
+    wizard.dirty = false;
+    toast("推荐配置与 DeployPlan 已就绪；确认后部署", "ok");
+  } catch (err) {
+    wizard.error = err.message || "自动生成失败，请手动检查";
+    toast("自动生成失败，已回到手动步骤", "warn");
   }
 }
 
@@ -2754,6 +3710,7 @@ async function wizardDeploy(button) {
   setBusy(button, true);
   try {
     const data = await api(`/plans/${wizard.plan.plan_hash}/deploy`, { method: "POST", body: {} });
+    bumpFlowClicks();
     toast("部署已提交，正在执行", "ok");
     state.loadedAt.deps = {};
     navigate(`#/deployments/${data.deployment.id}`);
@@ -2991,6 +3948,27 @@ async function handleAction(action, element) {
   switch (action) {
     case "toggle-nav": toggleNav(); break;
     case "close-nav": closeNav(); break;
+    case "open-help": closeModal(); openHelp(element.dataset.tab || "start", element.dataset.code || ""); break;
+    case "help-tab": openHelp(element.dataset.tab || "start"); break;
+    case "copy-diag": await copyDiagnostics(); break;
+    case "start-skip": await onboardingAction("skip", true); break;
+    case "start-complete": await onboardingAction("complete"); break;
+    case "start-resume": await onboardingAction("resume"); break;
+    case "start-reload": await loadOnboarding(); renderCurrent(); break;
+    case "start-project": openProjectDrawer(); break;
+    case "start-build": await startBuild(); break;
+    case "start-deploy": await startDeploy(); break;
+    case "demo-create": await createDemo(); break;
+    case "demo-build": await buildDemo(); break;
+    case "demo-deploy": await deployDemo(); break;
+    case "demo-reset": await resetDemo(element.dataset.id); break;
+    case "demo-reset-confirm": confirmResetDemo(element.dataset.id); break;
+    case "demo-delete": confirmDeleteDemo(element.dataset.id); break;
+    case "do-delete-demo": await deleteDemo(element.dataset.id); break;
+    case "credential-wizard": state.credentialTest = null; state.generatedSSH = null; openCredentialWizard(element.dataset.provider || "github"); break;
+    case "credential-test": await testProviderConnection(element, element.dataset.provider || "github"); break;
+    case "ssh-generate": await generateSSHKey(element); break;
+    case "gitlab-token-link": openGitLabTokenPage(); break;
     case "refresh": await refreshCurrent(); break;
     case "page": {
       const key = element.dataset.key;
@@ -3008,8 +3986,10 @@ async function handleAction(action, element) {
       break;
     }
     case "project-drawer": openProjectDrawer(); break;
-    case "credential-drawer": openCredentialDrawer(); break;
-    case "target-drawer": openTargetDrawer(); break;
+    case "project-detect": await detectProject(element); break;
+    case "project-recommend": recommendProjectForm(); break;
+    case "credential-drawer": openCredentialDrawer(element.dataset.type || ""); break;
+    case "target-drawer": openTargetDrawer(element.dataset.preset || ""); break;
     case "close-drawer": closeDrawer(); break;
     case "close-modal": closeModal(); break;
     case "deploy-new": navigate("#/deploy"); break;
@@ -3017,6 +3997,7 @@ async function handleAction(action, element) {
     case "wizard-next": wizardNext(); break;
     case "wizard-prev": wizardPrev(); break;
     case "wizard-generate": await wizardGenerate(element); break;
+    case "wizard-accept-recs": acceptWizardRecommendations(); break;
     case "wizard-save": await wizardSave(element); break;
     case "wizard-confirm": await wizardConfirm(element); break;
     case "wizard-deploy": await wizardDeploy(element); break;
@@ -3091,6 +4072,11 @@ async function onSubmit(event) {
 
 function onInput(event) {
   const element = event.target;
+  if (state.credentialTest && element.closest && element.closest("#cred-wizard-form")) {
+    state.credentialTest = null;
+    const slot = $("#cred-test-slot");
+    if (slot) slot.innerHTML = "";
+  }
   if (element.matches("[data-filter]")) {
     const path = element.dataset.filter;
     setFilterValue(path, element.value);
@@ -3106,6 +4092,11 @@ function onInput(event) {
 
 async function onChange(event) {
   const element = event.target;
+  if (state.credentialTest && element.closest && element.closest("#cred-wizard-form")) {
+    state.credentialTest = null;
+    const slot = $("#cred-test-slot");
+    if (slot) slot.innerHTML = "";
+  }
   if (element.id === "space-select") {
     const space = state.spaces.find((item) => item.id === element.value);
     if (!space) return;
@@ -3127,6 +4118,14 @@ async function onChange(event) {
       state.wizard.buildId = element.value;
       state.wizard.dirty = true;
     }
+    return;
+  }
+  if (element.matches("[data-project-cred]")) {
+    syncProjectSourceFields();
+    return;
+  }
+  if (element.name === "default_branch") {
+    element.dataset.touched = "1";
     return;
   }
   if (element.matches("[data-project-source]")) {
@@ -3347,6 +4346,12 @@ async function enterConsole(spaceID) {
 }
 
 // ---------- 登录 / 会话 ----------
+function landingHash() {
+  const ob = state.onboarding;
+  if (ob && !ob.completed && !ob.skipped_at) return "#/start";
+  return "#/overview";
+}
+
 async function submitLogin(event) {
   event.preventDefault();
   const form = event.target;
@@ -3361,7 +4366,9 @@ async function submitLogin(event) {
     });
     showApp();
     await loadMe();
-    if (!location.hash) history.replaceState(null, "", "#/overview");
+    if (!location.hash || location.hash === "#/overview") {
+      history.replaceState(null, "", landingHash());
+    }
     await route();
     toast("已登录", "ok");
   } catch (err) {
@@ -3438,7 +4445,9 @@ async function boot() {
   try {
     await loadMe();
     showApp();
-    if (!location.hash) history.replaceState(null, "", "#/overview");
+    if (!location.hash || location.hash === "#/overview") {
+      history.replaceState(null, "", landingHash());
+    }
     await route();
   } catch {
     showLogin();
