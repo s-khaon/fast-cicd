@@ -32,6 +32,7 @@ QUEUED → DEPLOYING → SUCCEEDED
 |---|---|---|
 | namespace 存在 | 读取 namespace；不存在或不可见即中止 | `NAMESPACE_NOT_FOUND` |
 | 凭证权限 | 复用 `internal/kube` 的 SSAR 自检，确认 deployments/services/ingresses/secrets 等所需 verb | `RBAC_DENIED` |
+| 引用的 PVC | AppSpec `volumes` 引用的 PVC 必须存在且 `Bound`；只 `get`，不创建/删除 | `PVC_NOT_FOUND` / `PVC_NOT_BOUND` |
 | ResourceQuota | 读取 namespace 内全部 ResourceQuota 的 `status.hard/used`，按 `replicas × (requests/limits)` 计算新增占用，并抵扣同名 Deployment 的旧占用 | `QUOTA_EXCEEDED` |
 | Ingress host 冲突 | 列出 namespace 内 Ingress，host 被其他 Ingress 占用即中止；同名 Ingress 视为自身更新 | `HOST_CONFLICT` |
 | 镜像仓库可达 | 以项目 registry 凭证请求 `https://<registry>/v2/`（5s 超时） | `REGISTRY_UNREACHABLE` / `REGISTRY_AUTH` |
@@ -57,6 +58,10 @@ QUEUED → DEPLOYING → SUCCEEDED
 | `READINESS_TIMEOUT` | readiness 在超时内未通过 | 检查探针路径/端口；允许自动回滚 |
 | `ROLLOUT_TIMEOUT` | 超时未完成 rollout | 检查调度、资源与镜像；允许自动回滚 |
 | `NO_PREVIOUS_REVISION` | 没有可回滚的上一成功 revision | 手动修复后重新部署 |
+| `PVC_NOT_FOUND` | 引用的 PVC 不存在 | 先 `kubectl apply` PVC，确认与 target 同 namespace |
+| `PVC_NOT_BOUND` | PVC 未绑定 PV | `kubectl get pvc` 查看 StorageClass/容量，`Bound` 后重试 |
+
+存储卷只引用已有 PVC，平台不创建、不扩容、不删除 PVC，也不做快照与备份；写法、校验与 RWO 注意事项见 [storage.md](storage.md)。
 
 自动回滚仅覆盖 `CRASH_LOOP_BACKOFF`、`READINESS_TIMEOUT`、`ROLLOUT_TIMEOUT`；其余失败保持 `FAILED`，由用户决定手动回滚或修复后重试。
 
@@ -67,7 +72,8 @@ QUEUED → DEPLOYING → SUCCEEDED
   - `{"apply": false}`：只返回新的回滚 plan（含清单与 diff）、`previous_revision`、`previous_digest`，供确认。
   - `{"apply": true}`：占用该 plan 并立即执行，返回新 deployment。
 - 回滚**不重新构建镜像**、不修改历史 spec，也不依赖 `kubectl rollout undo`；历史 revision 的 digest 是唯一镜像来源。
-- 回滚同样经过完整预检；若期间配额或 host 发生变化，回滚可能以预检错误中止。
+- 回滚同样经过完整预检；若期间配额、PVC 或 host 发生变化，回滚可能以预检错误中止。
+- 回滚只替换工作负载，**不处理 PVC 数据**；数据备份与恢复需要自行负责。
 
 ## dry-run 与没有集群的环境
 
@@ -118,7 +124,8 @@ fast-cicd deploy-check \
 
 | 层 | 覆盖 |
 |---|---|
-| `internal/deploy` | 配额计算与旧占用抵扣、host 冲突、清单检查、rollout 成功/超时、Pod 致命原因映射、`AutoRollbackable`、`FakeCluster` |
+| `internal/deploy` | 配额计算与旧占用抵扣、host 冲突、清单检查、PVC 读取与预检失败、rollout 成功/超时、Pod 致命原因映射、`AutoRollbackable`、`FakeCluster` |
+| `internal/appspec` | 存储卷 schema/语义校验、渲染排序与确定性、旧 AppSpec 字节级回归、plan hash 覆盖 |
 | `internal/api`（`m3_test.go`） | 3 次部署 + 手动回滚 digest 一致、readiness 失败自动回滚、ImagePullBackOff 提示、配额预检不 apply、过期/已用 plan、dry-run、事件与 SSE 日志 |
 | `internal/store/postgres` | `UseDeployPlan` 单次占用、`NextRevision`、状态更新、部署列表、上一成功 revision、部署事件 |
 | `internal/config` | `FAST_CICD_DEPLOY_TIMEOUT/POLL/DRY_RUN` 合法性与边界 |

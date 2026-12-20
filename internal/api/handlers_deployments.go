@@ -203,6 +203,12 @@ func (s *Server) executeDeployment(ctx context.Context, deployment model.Deploym
 	if appSpec.Ingress.Enabled && appSpec.Ingress.Host != "" {
 		preflightIn.Hosts = []string{appSpec.Ingress.Host}
 	}
+	for _, volume := range appSpec.Volumes {
+		preflightIn.PVCs = append(preflightIn.PVCs, deploy.PVCClaim{
+			ClaimName: volume.PersistentVolumeClaim.ClaimName,
+			ReadOnly:  volume.PersistentVolumeClaim.ReadOnly,
+		})
+	}
 	registryAuth, regErr := s.registryAuthForProject(runCtx, project)
 	if regErr != nil {
 		s.failDeployment(runCtx, current, deploy.AsError(regErr), nil, actor, allowAutoRollback)

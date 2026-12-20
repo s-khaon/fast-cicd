@@ -78,6 +78,40 @@ const SchemaJSON = `{
         }
       }
     },
+    "volumes": {
+      "type": "array", "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "persistent_volume_claim"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"},
+          "persistent_volume_claim": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["claim_name"],
+            "properties": {
+              "claim_name": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"},
+              "read_only": {"type": "boolean"}
+            }
+          }
+        }
+      }
+    },
+    "volume_mounts": {
+      "type": "array", "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "mount_path"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"},
+          "mount_path": {"type": "string", "pattern": "^/"},
+          "sub_path": {"type": "string"},
+          "read_only": {"type": "boolean"}
+        }
+      }
+    },
     "resources": {
       "type": "object",
       "additionalProperties": false,
@@ -210,6 +244,9 @@ func SchemaIssues(spec AppSpec) []SchemaProblem {
 			add(fmt.Sprintf("env[%d].name", i), "ENV_NAME_INVALID", "环境变量名非法")
 		}
 	}
+	for _, problem := range volumeSchemaIssues(spec) {
+		add(problem.Field, problem.Code, problem.Message)
+	}
 	if spec.Resources.Requests.CPU != "" && !cpuPattern.MatchString(spec.Resources.Requests.CPU) {
 		add("resources.requests.cpu", "QUANTITY_INVALID", "CPU 请求格式非法")
 	}
@@ -251,4 +288,95 @@ func SchemaIssues(spec AppSpec) []SchemaProblem {
 		add("strategy.type", "STRATEGY_INVALID", "strategy.type 只能是 RollingUpdate 或 Recreate")
 	}
 	return problems
+}
+
+// 错误码：存储卷与挂载分别使用 VOLUME_INVALID / VOLUME_MOUNT_INVALID。
+const (
+	CodeVolumeInvalid      = "VOLUME_INVALID"
+	CodeVolumeMountInvalid = "VOLUME_MOUNT_INVALID"
+)
+
+// volumeSchemaIssues 校验 volumes / volume_mounts：命名、唯一性、引用关系与路径安全。
+func volumeSchemaIssues(spec AppSpec) []SchemaProblem {
+	problems := []SchemaProblem{}
+	add := func(field, code, message string) {
+		problems = append(problems, SchemaProblem{Field: field, Code: code, Message: message})
+	}
+	if len(spec.Volumes) > 20 {
+		add("volumes", CodeVolumeInvalid, "存储卷数量不能超过 20")
+	}
+	if len(spec.VolumeMounts) > 20 {
+		add("volume_mounts", CodeVolumeMountInvalid, "挂载数量不能超过 20")
+	}
+	names := map[string]bool{}
+	for i, volume := range spec.Volumes {
+		field := fmt.Sprintf("volumes[%d]", i)
+		if !labelPattern.MatchString(volume.Name) {
+			add(field+".name", CodeVolumeInvalid, "存储卷名必须是合法 DNS label")
+		}
+		if names[volume.Name] {
+			add(field+".name", CodeVolumeInvalid, "存储卷名重复")
+		}
+		names[volume.Name] = true
+		if !labelPattern.MatchString(volume.PersistentVolumeClaim.ClaimName) {
+			add(field+".persistent_volume_claim.claim_name", CodeVolumeInvalid, "claimName 必须是合法 DNS label")
+		}
+	}
+	paths := map[string]bool{}
+	mountNames := map[string]bool{}
+	for i, mount := range spec.VolumeMounts {
+		field := fmt.Sprintf("volume_mounts[%d]", i)
+		switch {
+		case !labelPattern.MatchString(mount.Name):
+			add(field+".name", CodeVolumeMountInvalid, "挂载名必须是合法 DNS label")
+		case !names[mount.Name]:
+			add(field+".name", CodeVolumeMountInvalid, "挂载必须引用本 AppSpec 已定义的存储卷 "+mount.Name)
+		}
+		if mountNames[mount.Name] {
+			add(field+".name", CodeVolumeMountInvalid, "同一存储卷只能挂载一次")
+		}
+		mountNames[mount.Name] = true
+		if !strings.HasPrefix(mount.MountPath, "/") {
+			add(field+".mount_path", CodeVolumeMountInvalid, "mountPath 必须是绝对路径")
+		} else if forbiddenMountPath(mount.MountPath) {
+			add(field+".mount_path", CodeVolumeMountInvalid, "禁止挂载到 "+mount.MountPath)
+		} else if containsDotDot(mount.MountPath) {
+			add(field+".mount_path", CodeVolumeMountInvalid, "mountPath 不得包含 ..")
+		}
+		if paths[mount.MountPath] {
+			add(field+".mount_path", CodeVolumeMountInvalid, "mountPath 重复")
+		}
+		paths[mount.MountPath] = true
+		if mount.SubPath != "" {
+			if strings.HasPrefix(mount.SubPath, "/") {
+				add(field+".sub_path", CodeVolumeMountInvalid, "subPath 不能是绝对路径")
+			} else if containsDotDot(mount.SubPath) {
+				add(field+".sub_path", CodeVolumeMountInvalid, "subPath 不得包含 ..")
+			}
+		}
+	}
+	return problems
+}
+
+// forbiddenMountPath 禁止挂载到根与系统目录，避免覆盖容器运行所需路径。
+func forbiddenMountPath(path string) bool {
+	cleaned := strings.TrimSuffix(path, "/")
+	if cleaned == "" {
+		return true
+	}
+	for _, blocked := range []string{"/proc", "/sys", "/dev"} {
+		if cleaned == blocked || strings.HasPrefix(cleaned, blocked+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func containsDotDot(path string) bool {
+	for _, segment := range strings.Split(path, "/") {
+		if segment == ".." {
+			return true
+		}
+	}
+	return false
 }

@@ -24,6 +24,10 @@ type FakeCluster struct {
 	// RolloutQueue 按顺序返回 rollout 结果/错误，队列为空时使用 Rollout/RolloutErr。
 	RolloutQueue []FakeRollout
 
+	// PVCs 是 claimName -> phase 的内存视图，只有 Bound 才可用；PVCErr 用于模拟读取失败。
+	PVCs   map[string]string
+	PVCErr error
+
 	AppliedManifest string
 	AppliedCount    int
 	SecretEnsured   bool
@@ -45,14 +49,42 @@ func NewFakeCluster() *FakeCluster {
 	}
 }
 
-func (f *FakeCluster) Preflight(context.Context, PreflightInput) (PreflightResult, error) {
+func (f *FakeCluster) Preflight(_ context.Context, in PreflightInput) (PreflightResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.PreflightCalls++
 	if f.PreflightErr != nil {
 		return PreflightResult{}, f.PreflightErr
 	}
+	for _, claim := range in.PVCs {
+		if _, err := f.getPVC(in.Namespace, claim.ClaimName); err != nil {
+			return PreflightResult{}, err
+		}
+	}
 	return PreflightResult{NamespaceExists: true}, nil
+}
+
+// GetPVC 返回内存中的 PVC 状态；不存在或未 Bound 时返回稳定错误码。
+func (f *FakeCluster) GetPVC(_ context.Context, namespace, claimName string) (PVCStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.getPVC(namespace, claimName)
+}
+
+// getPVC 供已持有锁的调用方复用。
+func (f *FakeCluster) getPVC(namespace, claimName string) (PVCStatus, error) {
+	if f.PVCErr != nil {
+		return PVCStatus{}, f.PVCErr
+	}
+	phase, ok := f.PVCs[claimName]
+	if !ok {
+		return PVCStatus{}, NewError(ErrPVCNotFound, "PVC "+claimName+" 在 namespace "+namespace+" 中不存在，请先 kubectl apply PVC 再引用")
+	}
+	status := PVCStatus{ClaimName: claimName, Namespace: namespace, Phase: phase, Bound: phase == "Bound"}
+	if !status.Bound {
+		return status, NewError(ErrPVCNotBound, "PVC "+claimName+" 当前状态为 "+phase+"，必须为 Bound 才能部署")
+	}
+	return status, nil
 }
 
 func (f *FakeCluster) EnsureImagePullSecret(context.Context, string, string, RegistryAuth) error {

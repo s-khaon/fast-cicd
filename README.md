@@ -264,6 +264,8 @@ Helm 安装时上述密钥均由 chart 生成并存入 Secret；升级通过 `lo
 5. 「确认并生成 DeployPlan」：服务端再次执行语义校验与渲染，返回不可变 plan、清单预览与与上一版的 diff。
 6. `GET /plans/{plan_hash}/manifest` 可获取最终渲染清单；确认 plan 后在「部署与回滚」区块执行 apply。
 
+> 有状态应用请先建 PVC：在目标 namespace `kubectl apply` PVC 并确认 `Bound`，再在部署向导「网络与存储 → 存储卷」引用；平台只引用、不创建/删除 PVC。详见 [存储卷](docs/storage.md)。
+
 AI 默认使用内置规则 Provider。启用云端网关时：
 
 ```bash
@@ -435,6 +437,7 @@ A：不会。回滚使用上一成功 revision 的历史 digest 重新渲染并 
 - [开发说明](docs/development.md)
 - [AppSpec 与确认闸门](docs/ai-spec.md)
 - [部署与回滚](docs/deploy.md)
+- [存储卷（引用已有 PVC）](docs/storage.md)
 - [系统配置（SMTP / publicURL / AI）](docs/system-settings.md)
 - [成员邀请](docs/members.md)
 - [安全模型与最小权限](docs/security.md)

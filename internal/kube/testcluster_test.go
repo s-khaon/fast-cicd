@@ -58,7 +58,7 @@ func newFakeCluster(t *testing.T) (*httptest.Server, string) {
 			})
 
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces":
-			if token == "sa-good" || token == "sa-missing-secret" {
+			if token == "sa-good" || token == "sa-missing-secret" || token == "sa-missing-pvc" {
 				writeStatus(w, http.StatusForbidden, metav1.StatusReasonForbidden)
 				return
 			}
@@ -106,7 +106,7 @@ func decide(token string, ra *authorizationv1.ResourceAttributes) bool {
 		}
 		return false
 	}
-	if token != "sa-good" && token != "sa-missing-secret" {
+	if token != "sa-good" && token != "sa-missing-secret" && token != "sa-missing-pvc" {
 		return false
 	}
 	// namespace 级 SA 不具备 cluster 级权限。
@@ -114,17 +114,21 @@ func decide(token string, ra *authorizationv1.ResourceAttributes) bool {
 		return false
 	}
 	required := map[string]string{
-		"deployments": "apps",
-		"services":    "",
-		"ingresses":   "networking.k8s.io",
-		"configmaps":  "",
-		"secrets":     "",
+		"deployments":            "apps",
+		"services":               "",
+		"ingresses":              "networking.k8s.io",
+		"configmaps":             "",
+		"secrets":                "",
+		"persistentvolumeclaims": "",
 	}
 	group, ok := required[ra.Resource]
 	if !ok || group != ra.Group {
 		return false
 	}
 	if token == "sa-missing-secret" && ra.Resource == "secrets" && ra.Verb == "create" {
+		return false
+	}
+	if token == "sa-missing-pvc" && ra.Resource == "persistentvolumeclaims" {
 		return false
 	}
 	return true

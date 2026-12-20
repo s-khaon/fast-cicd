@@ -114,6 +114,10 @@ const ERROR_HELP = {
   PLAN_EXPIRED: { title: "DeployPlan 已过期", what: "确认后超过有效期，计划不可再用。", steps: ["回到部署第 4 步重新生成 DeployPlan", "确认期间没有修改字段", "立即执行部署"] },
   PLAN_INVALIDATED: { title: "DeployPlan 已失效", what: "字段修改或生成新计划使旧计划失效。", steps: ["重新确认并生成 DeployPlan", "核对摘要后部署"] },
   TARGET_REQUIRED: { title: "缺少 K8s target", what: "部署需要至少一个 target 提供集群、namespace 与域名。", steps: ["添加 K3s target", "namespace 使用项目名推荐值", "保存后回到部署向导"] },
+  VOLUME_INVALID: { title: "存储卷配置不合法", what: "volumes 只支持引用已有 PVC（persistentVolumeClaim），卷名与 claimName 必须是合法 DNS label。", steps: ["卷名与 PVC 名使用小写字母、数字与连字符", "不要使用 hostPath / NFS / emptyDir / secret / configMap", "先在目标 namespace 创建 PVC 再引用"] },
+  VOLUME_MOUNT_INVALID: { title: "存储挂载配置不合法", what: "挂载只能通过 name 引用本 AppSpec 的存储卷，路径必须绝对且不能覆盖系统目录。", steps: ["挂载名必须与某个存储卷名一致", "mountPath 使用 /data 这类绝对路径，禁止 /、/proc、/sys、/dev", "subPath 不能以 / 开头，也不能包含 .."] },
+  PVC_NOT_FOUND: { title: "引用的 PVC 不存在", what: "部署预检在目标 namespace 中没有找到 AppSpec 引用的 PVC。", steps: ["kubectl -n <namespace> apply 你的 PVC 清单", "确认 PVC 与 target 在同一 namespace", "若权限自检提示缺少 persistentvolumeclaims get，请让管理员补 Role"] },
+  PVC_NOT_BOUND: { title: "PVC 尚未 Bound", what: "PVC 存在但未绑定到 PV，容器无法挂载。", steps: ["kubectl -n <namespace> get pvc 查看状态", "检查 StorageClass 与容量是否可满足", "状态为 Bound 后重新部署"] },
 };
 
 function errorTitle(code) {
@@ -1379,6 +1383,7 @@ async function initWizard(query) {
       artifact: null,
       dirty: false,
       error: "",
+      volumeRowsExtra: 0,
     };
   } else if (buildId) {
     state.wizard.buildId = buildId;
@@ -1507,7 +1512,15 @@ function wizardStepNetwork(wizard) {
         </select></label>
         <label class="field">TLS Secret<input name="ingress_tls_secret" value="${esc(ingress.tls_secret || "")}" placeholder="可选，目标 namespace 中已存在"></label>
       </div>
-      <div class="notice info">存储：当前 AppSpec 仅生成无状态工作负载，持久卷与 PVC 未开放。</div>
+      <div class="notice info">存储卷只引用目标 namespace 中已存在的 PVC；平台不会创建或删除 PVC。请先 kubectl apply 并确认 Bound；RWO 卷请使用 Recreate 策略。</div>
+    </div>
+    <div class="form-section">
+      <div class="form-section-title">存储卷</div>
+      <div class="volume-list" data-volume-list>${volumeRows(wizard)}</div>
+      <div class="form-actions">
+        <button class="btn sm" type="button" data-action="wizard-add-volume">添加存储卷</button>
+        <span class="hint">卷名与挂载名一致；只读挂载请勾选「只读」；subPath 可选。</span>
+      </div>
     </div>
     <div class="form-section">
       <div class="form-section-title">环境变量</div>
@@ -1521,8 +1534,53 @@ function wizardStepNetwork(wizard) {
   </form>`;
 }
 
-function wizardStepHealth(wizard) {
-  const spec = wizard.raw;
+// 存储卷行由 spec.volumes 与 spec.volume_mounts 联合派生：孤儿挂载也要显示，避免表单静默丢弃。
+function volumeRowPairs(spec) {
+  const volumes = Array.isArray(spec.volumes) ? spec.volumes : [];
+  const mounts = Array.isArray(spec.volume_mounts) ? spec.volume_mounts : [];
+  const mountsByName = new Map();
+  mounts.forEach((mount) => {
+    if (mount && mount.name && !mountsByName.has(mount.name)) mountsByName.set(mount.name, mount);
+  });
+  const rows = [];
+  const used = new Set();
+  volumes.forEach((volume) => {
+    const name = (volume && volume.name) || "";
+    const claim = (volume && volume.persistent_volume_claim) || {};
+    const mount = (name && mountsByName.get(name)) || {};
+    if (name) used.add(name);
+    rows.push({ name, claim: claim.claim_name || "", path: mount.mount_path || "", sub: mount.sub_path || "", ro: !!claim.read_only || !!mount.read_only });
+  });
+  mounts.forEach((mount) => {
+    if (!mount || !mount.name || used.has(mount.name)) return;
+    rows.push({ name: mount.name, claim: "", path: mount.mount_path || "", sub: mount.sub_path || "", ro: !!mount.read_only });
+  });
+  return rows;
+}
+
+function volumeRowHtml(row, index) {
+  return `<div class="volume-row" data-volume-row>
+    <label class="field">卷名<input data-vol-name value="${esc(row.name)}" placeholder="data"></label>
+    <label class="field">PVC 名<input data-vol-claim value="${esc(row.claim)}" placeholder="app-data"></label>
+    <label class="field">挂载路径<input data-vol-path value="${esc(row.path)}" placeholder="/data"></label>
+    <label class="field">subPath（可选）<input data-vol-sub value="${esc(row.sub)}" placeholder="可选"></label>
+    <label class="check-field"><input type="checkbox" data-vol-ro ${row.ro ? "checked" : ""}><span>只读</span></label>
+    <button class="btn sm danger" type="button" data-action="wizard-remove-volume" data-index="${index}">移除</button>
+  </div>`;
+}
+
+function volumeRows(wizard) {
+  const rows = volumeRowPairs(wizard.raw || {});
+  const extra = Math.max(0, Number(wizard.volumeRowsExtra) || 0);
+  const html = rows.map((row, index) => volumeRowHtml(row, index));
+  for (let i = 0; i < extra; i += 1) {
+    html.push(volumeRowHtml({ name: "", claim: "", path: "", sub: "", ro: false }, rows.length + i));
+  }
+  if (!html.length) return `<div class="empty-inline">未配置存储卷。需要持久化时点击「添加存储卷」并填写目标 namespace 中已存在的 PVC。</div>`;
+  return html.join("");
+}
+
+function wizardStepHealth(wizard) {  const spec = wizard.raw;
   if (!spec) return `<div class="empty-inline">请先在步骤 1 生成 AppSpec。</div>`;
   const readiness = (spec.probes && spec.probes.readiness) || {};
   const liveness = (spec.probes && spec.probes.liveness) || {};
@@ -1554,6 +1612,19 @@ function wizardStepHealth(wizard) {
       <p class="hint">探针由平台固定渲染为 HTTP GET；不会执行自定义命令。</p>
     </div>
   </form>`;
+}
+
+function storageSummary(spec) {
+  const volumes = Array.isArray(spec.volumes) ? spec.volumes : [];
+  const mounts = Array.isArray(spec.volume_mounts) ? spec.volume_mounts : [];
+  if (!volumes.length) return "未引用 PVC";
+  return volumes.map((volume) => {
+    const claim = (volume.persistent_volume_claim && volume.persistent_volume_claim.claim_name) || "—";
+    const mount = mounts.find((item) => item && item.name === volume.name) || {};
+    const readOnly = (volume.persistent_volume_claim && volume.persistent_volume_claim.read_only) || mount.read_only;
+    const sub = mount.sub_path ? `（subPath ${mount.sub_path}）` : "";
+    return `${volume.name}: ${claim} → ${mount.mount_path || "—"}${sub}${readOnly ? " · 只读" : ""}`;
+  }).join("；");
 }
 
 function wizardStepConfirm(wizard) {
@@ -1597,6 +1668,7 @@ function wizardStepConfirm(wizard) {
           <div class="summary-row"><b>副本 / 端口</b><span>${esc(spec.replicas || 1)} 副本 · 容器 ${esc(ports.container_port || "—")} → Service ${esc(ports.service_port || "—")}</span></div>
           <div class="summary-row"><b>资源</b><span>requests ${esc(resources.requests.cpu || "—")} / ${esc(resources.requests.memory || "—")} · limits ${esc(resources.limits.cpu || "—")} / ${esc(resources.limits.memory || "—")}</span></div>
           <div class="summary-row"><b>Ingress</b><span>${ingress.enabled ? `${esc(ingress.host || "未填 host")}${esc(ingress.path || "/")} · ${ingress.tls ? "TLS" : "HTTP"}` : "未启用"}</span></div>
+          <div class="summary-row"><b>存储</b><span>${esc(storageSummary(spec))}</span></div>
           <div class="summary-row"><b>Readiness</b><span>${esc(readiness.path || "—")}:${esc(readiness.port || "—")}</span></div>
         </div>
         ${ready ? "" : notice("warn", "存在阻塞确认的问题，请返回修改字段或查看后端校验信息。")}
@@ -1864,6 +1936,16 @@ function providerCards() {
 }
 
 
+// 目标 namespace 级 SA 所需权限（与 internal/kube/probe.go 的 requiredResources 保持一致）。
+const TARGET_PERMISSIONS = [
+  ["deployments", "apps", "get, list, watch, create, update, patch, delete"],
+  ["services", "core", "get, list, watch, create, update, patch, delete"],
+  ["ingresses", "networking.k8s.io", "get, list, watch, create, update, patch, delete"],
+  ["configmaps", "core", "get, list, watch, create, update, patch, delete"],
+  ["secrets", "core", "get, list, watch, create, update, patch, delete"],
+  ["persistentvolumeclaims", "core", "get（只读，部署前校验引用的 PVC）"],
+];
+
 function renderTargets() {
   const body = state.targets.map((target) => [
     td(`<span class="cell-title">${esc(target.name)}</span><div class="cell-sub mono">${esc(target.id.slice(0, 8))}</div>`),
@@ -1881,7 +1963,18 @@ function renderTargets() {
         <div class="right"><span class="badge outline">${state.targets.length} 个</span></div>
       </div>
       <div class="card-body tight">${table([th("名称"), th("Namespace"), th("API Server", "col-optional"), th("状态"), th("最近自检", "col-optional"), th("", "right")], body, "尚未接入 K8s 目标。")}</div>
-    </div>`}`;
+    </div>`}
+    <div class="card">
+      <div class="card-head">
+        <div><div class="card-title">目标 SA 所需权限</div><div class="card-sub">限定在 target namespace 的 Role；权限自检会逐项校验，缺失即失败并提示补 Role</div></div>
+        <div class="right"><span class="badge outline">含 PVC 只读 get</span></div>
+      </div>
+      <div class="card-body tight">${table([th("资源"), th("API Group"), th("verbs")], TARGET_PERMISSIONS.map(([resource, group, verbs]) => [
+        td(`<span class="mono">${esc(resource)}</span>`),
+        td(esc(group)),
+        td(`<span class="mono">${esc(verbs)}</span>`),
+      ]))}</div>
+    </div>`;
 }
 
 // ---------- 设置与审计 ----------
@@ -3480,6 +3573,55 @@ function syncWizardForm() {
         fail(form.env, err.message || "env 不是合法 JSON");
       }
     }
+    // 存储卷：表单行与 spec.volumes / spec.volume_mounts 双向同步，空白行不写入 spec。
+    const dnsLabel = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+    const blockedPath = (path) => path === "/" || ["/proc", "/sys", "/dev"].some((blocked) => path === blocked || path.startsWith(blocked + "/"));
+    const rows = Array.from(form.querySelectorAll("[data-volume-row]"));
+    const volumes = [];
+    const mounts = [];
+    const usedNames = new Set();
+    const usedPaths = new Set();
+    let emptyRows = 0;
+    rows.forEach((row, index) => {
+      const nameInput = row.querySelector("[data-vol-name]");
+      const claimInput = row.querySelector("[data-vol-claim]");
+      const pathInput = row.querySelector("[data-vol-path]");
+      const subInput = row.querySelector("[data-vol-sub]");
+      const roInput = row.querySelector("[data-vol-ro]");
+      const name = nameInput ? nameInput.value.trim() : "";
+      const claim = claimInput ? claimInput.value.trim() : "";
+      const mountPath = pathInput ? pathInput.value.trim() : "";
+      const subPath = subInput ? subInput.value.trim() : "";
+      const readOnly = !!(roInput && roInput.checked);
+      if (!name && !claim && !mountPath && !subPath) {
+        emptyRows += 1;
+        return;
+      }
+      const label = `存储卷 ${index + 1}`;
+      if (!name) fail(nameInput, `${label}：卷名不能为空`);
+      else if (!dnsLabel.test(name)) fail(nameInput, `${label}：卷名需符合 DNS-1123`);
+      else if (usedNames.has(name)) fail(nameInput, `${label}：卷名重复`);
+      usedNames.add(name);
+      if (!claim) fail(claimInput, `${label}：PVC 名不能为空`);
+      else if (!dnsLabel.test(claim)) fail(claimInput, `${label}：PVC 名需符合 DNS-1123`);
+      if (!mountPath) fail(pathInput, `${label}：挂载路径不能为空`);
+      else if (!mountPath.startsWith("/")) fail(pathInput, `${label}：挂载路径必须是绝对路径`);
+      else if (blockedPath(mountPath)) fail(pathInput, `${label}：禁止挂载到 ${mountPath}`);
+      else if (mountPath.split("/").includes("..")) fail(pathInput, `${label}：挂载路径不得包含 ..`);
+      else if (usedPaths.has(mountPath)) fail(pathInput, `${label}：挂载路径重复`);
+      usedPaths.add(mountPath);
+      if (subPath) {
+        if (subPath.startsWith("/")) fail(subInput, `${label}：subPath 不能是绝对路径`);
+        else if (subPath.split("/").includes("..")) fail(subInput, `${label}：subPath 不得包含 ..`);
+      }
+      if (name) {
+        volumes.push({ name, persistent_volume_claim: { claim_name: claim, read_only: readOnly } });
+        mounts.push({ name, mount_path: mountPath, sub_path: subPath, read_only: readOnly });
+      }
+    });
+    if (volumes.length) spec.volumes = volumes; else delete spec.volumes;
+    if (mounts.length) spec.volume_mounts = mounts; else delete spec.volume_mounts;
+    wizard.volumeRowsExtra = emptyRows;
   } else if (wizard.step === 3) {
     const path = form.probe_path.value.trim();
     if (!path) fail(form.probe_path, "Readiness 路径不能为空");
@@ -3517,6 +3659,37 @@ function acceptWizardRecommendations() {
   wizard.dirty = true;
   if (wizard.plan) wizard.planState = { usable: false, invalidated: true };
   toast("已恢复为模型推荐值，请重新确认", "ok");
+  renderCurrent();
+}
+
+function addVolumeRow() {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.raw) return;
+  if (syncWizardForm().length) {
+    toast("请先修正表单错误", "err");
+    return;
+  }
+  wizard.volumeRowsExtra = (Number(wizard.volumeRowsExtra) || 0) + 1;
+  renderCurrent();
+}
+
+function removeVolumeRow(index) {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.raw) return;
+  const rows = Array.from(document.querySelectorAll("[data-volume-row]"));
+  const target = rows[index];
+  const nameInput = target ? target.querySelector("[data-vol-name]") : null;
+  const name = nameInput ? nameInput.value.trim() : "";
+  syncWizardForm();
+  const spec = wizard.raw;
+  if (index < volumeRowPairs(spec).length && name) {
+    spec.volumes = (spec.volumes || []).filter((item) => item.name !== name);
+    spec.volume_mounts = (spec.volume_mounts || []).filter((item) => item.name !== name);
+    if (!spec.volumes.length) delete spec.volumes;
+    if (!spec.volume_mounts.length) delete spec.volume_mounts;
+  } else {
+    wizard.volumeRowsExtra = Math.max(0, (Number(wizard.volumeRowsExtra) || 0) - 1);
+  }
   renderCurrent();
 }
 
@@ -3603,6 +3776,7 @@ async function generateWizardSpec(projectId, buildId) {
     planState: null,
     dirty: false,
     error: "",
+    volumeRowsExtra: 0,
     flowFillRate: data.fill_rate || 0,
   });
   state.loadedAt.details[projectId] = 0;
@@ -3735,6 +3909,7 @@ async function wizardChangeProject(projectId) {
     planState: null,
     dirty: false,
     error: "",
+    volumeRowsExtra: 0,
   });
   try {
     await loadProjectDetail(projectId, true);
@@ -3998,6 +4173,8 @@ async function handleAction(action, element) {
     case "wizard-prev": wizardPrev(); break;
     case "wizard-generate": await wizardGenerate(element); break;
     case "wizard-accept-recs": acceptWizardRecommendations(); break;
+    case "wizard-add-volume": addVolumeRow(); break;
+    case "wizard-remove-volume": removeVolumeRow(Number(element.dataset.index)); break;
     case "wizard-save": await wizardSave(element); break;
     case "wizard-confirm": await wizardConfirm(element); break;
     case "wizard-deploy": await wizardDeploy(element); break;

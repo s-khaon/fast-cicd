@@ -42,6 +42,8 @@ var requiredVerbs = []string{"get", "list", "watch", "create", "update", "patch"
 type requiredResource struct {
 	Group    string
 	Resource string
+	// Verbs 为空时使用 requiredVerbs；PVC 只需只读 get，平台不创建也不删除 PVC。
+	Verbs []string
 }
 
 var requiredResources = []requiredResource{
@@ -50,6 +52,7 @@ var requiredResources = []requiredResource{
 	{Group: "networking.k8s.io", Resource: "ingresses"},
 	{Group: "", Resource: "configmaps"},
 	{Group: "", Resource: "secrets"},
+	{Group: "", Resource: "persistentvolumeclaims", Verbs: []string{"get"}},
 }
 
 type forbiddenRule struct {
@@ -95,8 +98,12 @@ func Probe(ctx context.Context, p AuthPayload, namespace string) (*Result, error
 
 	result := &Result{Namespace: namespace, Checks: make([]Check, 0, len(requiredResources))}
 	for _, rr := range requiredResources {
-		check := Check{Group: rr.Group, Resource: rr.Resource, Verbs: requiredVerbs}
-		for _, verb := range requiredVerbs {
+		verbs := rr.Verbs
+		if len(verbs) == 0 {
+			verbs = requiredVerbs
+		}
+		check := Check{Group: rr.Group, Resource: rr.Resource, Verbs: verbs}
+		for _, verb := range verbs {
 			allowed, err := review(ctx, cs, namespace, rr.Group, rr.Resource, verb)
 			if err != nil {
 				return nil, err
@@ -110,10 +117,18 @@ func Probe(ctx context.Context, p AuthPayload, namespace string) (*Result, error
 	}
 
 	denied := make([]string, 0)
+	pvcDenied := false
 	for _, c := range result.Checks {
 		if !c.Allowed {
 			denied = append(denied, fmt.Sprintf("%s/%s 缺少 %s", c.Group, c.Resource, strings.Join(c.DeniedVerbs, ",")))
+			if c.Resource == "persistentvolumeclaims" {
+				pvcDenied = true
+			}
 		}
+	}
+	if pvcDenied {
+		// 明确提示补 Role，而不是静默跳过存储能力。
+		denied = append(denied, "请在 target SA 的 Role 增加 persistentvolumeclaims 的 get（只读），否则无法校验引用的 PVC")
 	}
 	if len(denied) > 0 {
 		return nil, NewError("RBAC_DENIED",

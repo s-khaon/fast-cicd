@@ -45,6 +45,24 @@ func TestProbeAcceptsNamespaceScopedSAToken(t *testing.T) {
 	if len(res.Warnings) == 0 {
 		t.Error("expected warnings about limited namespace list")
 	}
+	for _, c := range res.Checks {
+		if c.Resource != "persistentvolumeclaims" {
+			continue
+		}
+		if len(c.Verbs) != 1 || c.Verbs[0] != "get" {
+			t.Errorf("PVC check verbs = %v, want [get]", c.Verbs)
+		}
+	}
+}
+
+func TestProbeRejectsMissingPVCPermission(t *testing.T) {
+	srv, caPEM := newFakeCluster(t)
+	_, err := Probe(context.Background(), saPayload(srv.URL, "sa-missing-pvc", caPEM), "app-a")
+	assertKubeCode(t, err, "RBAC_DENIED")
+	details := strings.Join(AsError(err).Details, " ")
+	if !strings.Contains(details, "persistentvolumeclaims") || !strings.Contains(details, "Role") {
+		t.Errorf("details should hint adding PVC get to Role: %s", details)
+	}
 }
 
 func TestProbeAcceptsKubeconfigWithoutExec(t *testing.T) {

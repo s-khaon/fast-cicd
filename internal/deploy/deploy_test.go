@@ -11,9 +11,12 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/fast-cicd/fast-cicd/internal/appspec"
 )
@@ -224,5 +227,95 @@ func TestFakeCluster(t *testing.T) {
 	}
 	if !c.SecretEnsured || c.AppliedCount != 1 {
 		t.Fatalf("fake state = %+v", c)
+	}
+}
+
+func pvc(name, namespace, phase string) *corev1.PersistentVolumeClaim {
+	return &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.PersistentVolumeClaimPhase(phase)},
+	}
+}
+
+func TestGetPVC(t *testing.T) {
+	ctx := context.Background()
+	cluster := &KubeCluster{cs: fake.NewSimpleClientset(
+		pvc("app-data", "app-a", string(corev1.ClaimBound)),
+		pvc("app-pending", "app-a", string(corev1.ClaimPending)),
+	)}
+	status, err := cluster.GetPVC(ctx, "app-a", "app-data")
+	if err != nil || !status.Bound || status.Phase != "Bound" {
+		t.Fatalf("bound pvc = %+v err=%v", status, err)
+	}
+	if _, err := cluster.GetPVC(ctx, "app-a", "app-pending"); err == nil || AsError(err).Code != ErrPVCNotBound {
+		t.Fatalf("pending pvc error = %v", err)
+	}
+	if _, err := cluster.GetPVC(ctx, "app-a", "missing"); err == nil || AsError(err).Code != ErrPVCNotFound {
+		t.Fatalf("missing pvc error = %v", err)
+	}
+}
+
+func TestGetPVCForbidden(t *testing.T) {
+	cluster := &KubeCluster{cs: fake.NewSimpleClientset()}
+	cluster.cs.(*fake.Clientset).PrependReactor("get", "persistentvolumeclaims",
+		func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(action.GetResource().GroupResource(), action.(k8stesting.GetAction).GetName(), nil)
+		})
+	_, err := cluster.GetPVC(context.Background(), "app-a", "app-data")
+	if err == nil || AsError(err).Code != ErrRBACDenied {
+		t.Fatalf("forbidden pvc error = %v", err)
+	}
+	if !strings.Contains(strings.Join(AsError(err).Details, " "), "persistentvolumeclaims") {
+		t.Fatalf("details should hint Role: %v", AsError(err).Details)
+	}
+}
+
+func TestFakeClusterPVC(t *testing.T) {
+	ctx := context.Background()
+	c := NewFakeCluster()
+	if _, err := c.GetPVC(ctx, "app-a", "app-data"); err == nil || AsError(err).Code != ErrPVCNotFound {
+		t.Fatalf("missing pvc error = %v", err)
+	}
+	c.PVCs = map[string]string{"app-data": "Pending"}
+	if _, err := c.GetPVC(ctx, "app-a", "app-data"); err == nil || AsError(err).Code != ErrPVCNotBound {
+		t.Fatalf("pending pvc error = %v", err)
+	}
+	c.PVCs["app-data"] = "Bound"
+	if status, err := c.GetPVC(ctx, "app-a", "app-data"); err != nil || !status.Bound {
+		t.Fatalf("bound pvc = %+v err=%v", status, err)
+	}
+
+	// 预检必须在 apply 之前因未绑定的 PVC 中止。
+	c.PVCs["app-data"] = "Pending"
+	if _, err := c.Preflight(ctx, PreflightInput{Namespace: "app-a", PVCs: []PVCClaim{{ClaimName: "app-data"}}}); err == nil || AsError(err).Code != ErrPVCNotBound {
+		t.Fatalf("preflight pvc error = %v", err)
+	}
+	if c.AppliedCount != 0 {
+		t.Fatal("preflight must fail before apply")
+	}
+}
+
+func TestInspectManifestVolumes(t *testing.T) {
+	manifest := []byte(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: app-a
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: app-data
+`)
+	in, err := InspectManifest(manifest)
+	if err != nil {
+		t.Fatalf("inspect: %v", err)
+	}
+	if len(in.PVCs) != 1 || in.PVCs[0].ClaimName != "app-data" {
+		t.Fatalf("PVCs = %+v", in.PVCs)
 	}
 }

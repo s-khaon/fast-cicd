@@ -44,6 +44,15 @@ func InspectManifest(manifest []byte) (PreflightInput, error) {
 				in.Requests = appspec.ResourceList{CPU: res.Requests.Cpu().String(), Memory: res.Requests.Memory().String()}
 				in.Limits = appspec.ResourceList{CPU: res.Limits.Cpu().String(), Memory: res.Limits.Memory().String()}
 			}
+			for _, volume := range dep.Spec.Template.Spec.Volumes {
+				if volume.PersistentVolumeClaim == nil {
+					continue
+				}
+				in.PVCs = append(in.PVCs, PVCClaim{
+					ClaimName: volume.PersistentVolumeClaim.ClaimName,
+					ReadOnly:  volume.PersistentVolumeClaim.ReadOnly,
+				})
+			}
 		case "Ingress":
 			var ing networkingv1.Ingress
 			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, &ing); err != nil {

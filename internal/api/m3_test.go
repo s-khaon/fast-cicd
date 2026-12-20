@@ -446,3 +446,108 @@ func TestM3DeploymentEventsAndLogStream(t *testing.T) {
 		t.Fatalf("SSE body = %s", body)
 	}
 }
+
+// patchSpecVolumes 给 spec 增加一个 PVC 引用并返回 PATCH 后的 spec。
+func patchSpecVolumes(t *testing.T, h http.Handler, token string, generated generateResponse) (appspec.AppSpec, model.DeploymentSpec) {
+	t.Helper()
+	var spec appspec.AppSpec
+	if err := json.Unmarshal(generated.Spec.AppSpecJSON, &spec); err != nil {
+		t.Fatal(err)
+	}
+	spec.Volumes = []appspec.Volume{{
+		Name:                  "data",
+		PersistentVolumeClaim: appspec.PersistentVolumeClaim{ClaimName: "app-data"},
+	}}
+	spec.VolumeMounts = []appspec.VolumeMount{{Name: "data", MountPath: "/var/lib/app", SubPath: "tenant-a"}}
+	rec := doRequest(t, h, http.MethodPatch, "/api/v1/specs/"+generated.Spec.ID.String(),
+		map[string]any{"app_spec": spec}, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch volumes = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var patched struct {
+		Spec       model.DeploymentSpec     `json:"spec"`
+		Validation appspec.ValidationResult `json:"validation"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &patched); err != nil {
+		t.Fatal(err)
+	}
+	if patched.Spec.Status != model.SpecPendingConfirm {
+		t.Fatalf("patched status = %s issues=%+v", patched.Spec.Status, patched.Validation.Issues)
+	}
+	var roundTrip appspec.AppSpec
+	if err := json.Unmarshal(patched.Spec.AppSpecJSON, &roundTrip); err != nil {
+		t.Fatal(err)
+	}
+	if len(roundTrip.Volumes) != 1 || roundTrip.Volumes[0].PersistentVolumeClaim.ClaimName != "app-data" {
+		t.Fatalf("volumes round trip = %+v", roundTrip.Volumes)
+	}
+	if len(roundTrip.VolumeMounts) != 1 || roundTrip.VolumeMounts[0].MountPath != "/var/lib/app" || roundTrip.VolumeMounts[0].SubPath != "tenant-a" {
+		t.Fatalf("volume_mounts round trip = %+v", roundTrip.VolumeMounts)
+	}
+	return roundTrip, patched.Spec
+}
+
+func confirmSpec(t *testing.T, h http.Handler, token string, specID uuid.UUID) confirmResponse {
+	t.Helper()
+	rec := doRequest(t, h, http.MethodPost, "/api/v1/specs/"+specID.String()+"/confirm", map[string]any{}, token)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("confirm = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var confirmed confirmResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &confirmed); err != nil {
+		t.Fatal(err)
+	}
+	return confirmed
+}
+
+func TestM3PVCSpecRoundTripAndRender(t *testing.T) {
+	st := newM2Store()
+	srv, token, spaceID, seeded, fake := newM3Server(t, st, map[string]string{
+		"Dockerfile": "FROM node:20\nEXPOSE 3000\n",
+	})
+	h := srv.Handler()
+	fake.PVCs = map[string]string{"app-data": "Bound"}
+	generated := generateSpec(t, h, token, spaceID, seeded.project.ID, map[string]any{})
+	patchSpecVolumes(t, h, token, generated)
+	confirmed := confirmSpec(t, h, token, generated.Spec.ID)
+	for _, want := range []string{
+		"persistentVolumeClaim:",
+		"claimName: app-data",
+		"volumeMounts:",
+		"mountPath: /var/lib/app",
+		"subPath: tenant-a",
+	} {
+		if !strings.Contains(confirmed.Manifest, want) {
+			t.Fatalf("manifest missing %q:\n%s", want, confirmed.Manifest)
+		}
+	}
+	dep := deployPlan(t, h, token, confirmed.Plan.PlanHash)
+	if dep.Status != model.DeploySucceeded {
+		t.Fatalf("deployment = %+v", dep)
+	}
+	if fake.AppliedCount != 1 || !strings.Contains(fake.AppliedManifest, "claimName: app-data") {
+		t.Fatalf("applied manifest = %s", fake.AppliedManifest)
+	}
+}
+
+func TestM3PVCNotBoundAbortsBeforeApply(t *testing.T) {
+	st := newM2Store()
+	srv, token, spaceID, seeded, fake := newM3Server(t, st, map[string]string{
+		"Dockerfile": "FROM node:20\nEXPOSE 3000\n",
+	})
+	h := srv.Handler()
+	fake.PVCs = map[string]string{"app-data": "Pending"}
+	generated := generateSpec(t, h, token, spaceID, seeded.project.ID, map[string]any{})
+	_, patched := patchSpecVolumes(t, h, token, generated)
+	confirmed := confirmSpec(t, h, token, patched.ID)
+	dep := deployPlan(t, h, token, confirmed.Plan.PlanHash)
+	if dep.Status != model.DeployFailed || dep.ErrorCode != deploy.ErrPVCNotBound {
+		t.Fatalf("deployment = %+v", dep)
+	}
+	if fake.AppliedCount != 0 {
+		t.Fatalf("apply must not run when PVC is not bound, count=%d", fake.AppliedCount)
+	}
+	if fake.SecretEnsured {
+		t.Fatal("imagePullSecret must not be written before PVC preflight passes")
+	}
+}

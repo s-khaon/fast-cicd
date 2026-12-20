@@ -112,9 +112,28 @@ type k8sPodTemplate struct {
 }
 
 type k8sPodSpec struct {
+	Volumes          []k8sVolume               `yaml:"volumes,omitempty"`
 	Containers       []k8sContainer            `yaml:"containers"`
 	SecurityContext  k8sPodSecurity            `yaml:"securityContext"`
 	ImagePullSecrets []k8sLocalObjectReference `yaml:"imagePullSecrets,omitempty"`
+}
+
+// k8sVolume 只渲染 persistentVolumeClaim，因此不会出现 hostPath 等宿主访问。
+type k8sVolume struct {
+	Name                  string                   `yaml:"name"`
+	PersistentVolumeClaim k8sPersistentVolumeClaim `yaml:"persistentVolumeClaim"`
+}
+
+type k8sPersistentVolumeClaim struct {
+	ClaimName string `yaml:"claimName"`
+	ReadOnly  bool   `yaml:"readOnly,omitempty"`
+}
+
+type k8sVolumeMount struct {
+	Name      string `yaml:"name"`
+	MountPath string `yaml:"mountPath"`
+	SubPath   string `yaml:"subPath,omitempty"`
+	ReadOnly  bool   `yaml:"readOnly,omitempty"`
 }
 
 type k8sLocalObjectReference struct {
@@ -136,6 +155,7 @@ type k8sContainer struct {
 	ImagePullPolicy string             `yaml:"imagePullPolicy,omitempty"`
 	Ports           []k8sContainerPort `yaml:"ports,omitempty"`
 	Env             []k8sEnvVar        `yaml:"env,omitempty"`
+	VolumeMounts    []k8sVolumeMount   `yaml:"volumeMounts,omitempty"`
 	Resources       k8sResources       `yaml:"resources"`
 	ReadinessProbe  *k8sHTTPProbe      `yaml:"readinessProbe,omitempty"`
 	LivenessProbe   *k8sHTTPProbe      `yaml:"livenessProbe,omitempty"`
@@ -231,6 +251,7 @@ func buildDeployment(spec AppSpec, meta k8sMetadata, labels, annotations map[str
 		ImagePullPolicy: spec.Image.ImagePullPolicy,
 		Ports:           containerPorts,
 		Env:             envVars,
+		VolumeMounts:    buildVolumeMounts(spec.VolumeMounts),
 		Resources: k8sResources{
 			Requests: k8sResourceList{CPU: spec.Resources.Requests.CPU, Memory: spec.Resources.Requests.Memory},
 			Limits:   k8sResourceList{CPU: spec.Resources.Limits.CPU, Memory: spec.Resources.Limits.Memory},
@@ -249,6 +270,7 @@ func buildDeployment(spec AppSpec, meta k8sMetadata, labels, annotations map[str
 		progressDeadline = 300
 	}
 	podSpec := k8sPodSpec{
+		Volumes:         buildVolumes(spec.Volumes),
 		Containers:      []k8sContainer{container},
 		SecurityContext: k8sPodSecurity{RunAsNonRoot: true, SeccompProfile: k8sSeccompProfile{Type: "RuntimeDefault"}},
 	}
@@ -276,6 +298,51 @@ func buildDeployment(spec AppSpec, meta k8sMetadata, labels, annotations map[str
 	}
 }
 
+// buildVolumes 按 name 排序生成 Pod 级 PVC 引用，保证同一输入两次渲染字节一致。
+func buildVolumes(volumes []Volume) []k8sVolume {
+	if len(volumes) == 0 {
+		return nil
+	}
+	sorted := append([]Volume{}, volumes...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+	out := make([]k8sVolume, 0, len(sorted))
+	for _, v := range sorted {
+		out = append(out, k8sVolume{
+			Name: v.Name,
+			PersistentVolumeClaim: k8sPersistentVolumeClaim{
+				ClaimName: v.PersistentVolumeClaim.ClaimName,
+				ReadOnly:  v.PersistentVolumeClaim.ReadOnly,
+			},
+		})
+	}
+	return out
+}
+
+// buildVolumeMounts 按 mountPath、再按 name 排序生成容器挂载。
+func buildVolumeMounts(mounts []VolumeMount) []k8sVolumeMount {
+	if len(mounts) == 0 {
+		return nil
+	}
+	sorted := append([]VolumeMount{}, mounts...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].MountPath != sorted[j].MountPath {
+			return sorted[i].MountPath < sorted[j].MountPath
+		}
+		return sorted[i].Name < sorted[j].Name
+	})
+	out := make([]k8sVolumeMount, 0, len(sorted))
+	for _, m := range sorted {
+		out = append(out, k8sVolumeMount{
+			Name:      m.Name,
+			MountPath: m.MountPath,
+			SubPath:   m.SubPath,
+			ReadOnly:  m.ReadOnly,
+		})
+	}
+	return out
+}
+
+// toK8sProbe 把 AppSpec 探针转换为固定 HTTP GET 探针。
 func toK8sProbe(probe *Probe) *k8sHTTPProbe {
 	if probe == nil {
 		return nil

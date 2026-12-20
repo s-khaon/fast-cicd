@@ -128,8 +128,9 @@ M1 为每个凭证记录允许的用途，使用前逐项校验；类型与默�
 | ingresses | `networking.k8s.io` | get, list, watch, create, update, patch, delete |
 | configmaps | `core` | get, list, watch, create, update, patch, delete |
 | secrets | `core` | get, list, watch, create, update, patch, delete |
+| persistentvolumeclaims | `core` | get（只读，部署前校验引用的 PVC） |
 
-平台通过 `SelfSubjectAccessReview` 逐项检查（共 35 项），并额外以空 namespace 检查禁止项。
+平台通过 `SelfSubjectAccessReview` 逐项检查（共 36 项），并额外以空 namespace 检查禁止项。
 
 ### 创建最小权限 SA（示例）
 
@@ -155,6 +156,9 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["ingresses"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -224,14 +228,14 @@ namespace 列表通常被拒绝，此时接口返回 `limited=true` 且只显示
 - plan 在确认时生成，包含 `plan_hash`、`app_spec_hash`、`image_digest`、target、namespace、manifest 与 diff。
 - `plan_hash` 绑定签发时间，重新确认得到新 plan；字段改动、新 revision 或重新确认都会把旧 plan 标记为失效。
 - plan 默认 30 分钟过期；每次部署前重新校验 plan 未过期、未使用、未失效且操作者仍有权限，并在同一个事务中原子占用。
-- 渲染清单固定注入 `runAsNonRoot`、`allowPrivilegeEscalation: false` 与 `seccompProfile: RuntimeDefault`；不接受用户透传 securityContext/volumes。
+- 渲染清单固定注入 `runAsNonRoot`、`allowPrivilegeEscalation: false` 与 `seccompProfile: RuntimeDefault`；不接受用户透传 securityContext。`volumes` 只接受对已有 PVC 的引用（`persistentVolumeClaim`），拒绝 hostPath/NFS/emptyDir/secret/configMap 等来源。
 
 ## 部署执行（M3）
 
 - 部署只使用 target 上登记的 `kube_deploy` 凭证（namespace 级 kubeconfig 或 SA token），不读取控制面容器的全局 kubeconfig，也不使用 ClusterRole。
 - 凭证在数据库中以 AES-GCM 密文保存，执行时才解密到内存；不写日志、不返回 API、不进入 AI prompt。
 - server-side apply 只提交渲染器生成的 Deployment/Service/Ingress，不接受用户直接提交 YAML；`FieldManager` 固定为 `fast-cicd`。
-- 预检在 apply 前完成：namespace 可见性、所需 verb、ResourceQuota、Ingress host 冲突、仓库可达性与 imagePullSecret；失败即中止，避免半部署。
+- 预检在 apply 前完成：namespace 可见性、所需 verb、ResourceQuota、Ingress host 冲突、仓库可达性与 imagePullSecret；AppSpec 引用的 PVC 只做只读 `get` 并校验 `Bound`；失败即中止，避免半部署。
 - imagePullSecret 由平台写入目标 namespace（`fast-cicd-registry`），内容只来自项目的 `registry_push` 凭证；该 Secret 可被同 namespace 内其他 Pod 引用，建议 namespace 按应用隔离。
 - 回滚重新渲染历史 AppSpec + 历史 digest 并 apply，不重新构建、不接受任意镜像覆盖；回滚同样走完整预检。
 - Pod 日志仅采集部署相关 label 的 Pod，截断到 64KiB，写入 `deployment_event`；日志可能包含业务输出，按敏感数据管理。

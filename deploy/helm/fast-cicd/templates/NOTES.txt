@@ -25,9 +25,11 @@
    kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "fast-cicd.fullname" . }} -c control-plane --tail=50
 
 4. 接入 K3s（只接受 namespace 级 ServiceAccount）
-   请为目标 namespace 创建专用 SA，并只授予 deployments/services/ingresses/configmaps/secrets 的读写权限；
+   请为目标 namespace 创建专用 SA，并只授予 deployments/services/ingresses/configmaps/secrets 的读写权限，
+   以及 persistentvolumeclaims 的 get（只读，用于部署前校验 AppSpec 引用的已有 PVC）；
+   平台不会创建或删除 PVC，有状态应用请先用 kubectl apply 建好 PVC。
    平台会通过 SelfSubjectAccessReview 自检，cluster-admin 或具备节点/namespace 写权限的凭证会被拒绝。
-   详见仓库 docs/security.md。
+   详见仓库 docs/security.md 与 docs/storage.md。
 
 5. 安全提示
    - M0 未提供改密 API；请在安装时通过 secrets.bootstrapPassword 指定强密码，并妥善保管。

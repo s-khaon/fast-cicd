@@ -9,6 +9,7 @@
 - 默认 StorageClass（K3s 自带 `local-path`）与 IngressClass `traefik`
 - 一个 Harbor 或兼容 OCI Distribution 的镜像仓库（构建产物需要推送）
 - 一个可解析的域名（示例统一使用 `fast-cicd.example.com`）
+- 有状态应用请先建 PVC：在目标 namespace 创建并确认 `Bound`，平台只引用、不创建/删除
 
 ```bash
 HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
@@ -140,4 +141,5 @@ kubectl -n fast-cicd delete pvc -l app.kubernetes.io/name=fast-cicd
 - [15 分钟演示](demo.md)
 - [K3s 安装说明](install-k3s.md)
 - [部署与回滚](deploy.md)
+- [存储卷（有状态应用请先建 PVC）](storage.md)
 - [安全模型与最小权限](security.md)
