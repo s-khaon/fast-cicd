@@ -19,6 +19,18 @@ var (
 	ErrNotFound = errors.New("资源不存在")
 	// ErrConflict 表示唯一约束冲突（邮箱、slug、成员重复等）。
 	ErrConflict = errors.New("资源冲突")
+
+	// 邀请相关错误由 API 映射为稳定错误码。
+	ErrInvitationInvalid         = errors.New("邀请无效")
+	ErrInvitationExpired         = errors.New("邀请已过期")
+	ErrInvitationRevoked         = errors.New("邀请已撤销")
+	ErrInvitationAccepted        = errors.New("邀请已接受")
+	ErrInvitationNotPending      = errors.New("邀请不是待接受状态")
+	ErrInvitationEmailMismatch   = errors.New("邀请邮箱不匹配")
+	ErrInvitationAlreadyExists   = errors.New("该邮箱已有待接受邀请")
+	ErrInvitationUserAlready     = errors.New("该邮箱已注册")
+	ErrInvitationAlreadyMember   = errors.New("已经是空间成员")
+	ErrInvitationUserUnavailable = errors.New("邀请接受者不可用")
 )
 
 // CreateUserParams 描述新建用户所需字段。
@@ -26,6 +38,23 @@ type CreateUserParams struct {
 	Email        string
 	PasswordHash string
 	DisplayName  string
+}
+
+// RegisterWithInvitationParams 描述通过邀请注册并加入空间所需的字段。
+type RegisterWithInvitationParams struct {
+	TokenHash    string
+	Email        string
+	PasswordHash string
+	DisplayName  string
+	RequestID    string
+}
+
+// AcceptInvitationParams 描述登录用户接受邀请所需的字段。
+type AcceptInvitationParams struct {
+	TokenHash string
+	UserID    uuid.UUID
+	Email     string
+	RequestID string
 }
 
 // Store 是 API 层依赖的最小持久化接口。
@@ -45,6 +74,14 @@ type Store interface {
 	GetMembership(ctx context.Context, spaceID, userID uuid.UUID) (model.Membership, error)
 	AddMember(ctx context.Context, spaceID, userID uuid.UUID, role string) (model.Member, error)
 	ListMembers(ctx context.Context, spaceID uuid.UUID) ([]model.Member, error)
+
+	CreateInvitation(ctx context.Context, inv model.Invitation) (model.Invitation, error)
+	ListInvitations(ctx context.Context, spaceID uuid.UUID) ([]model.Invitation, error)
+	GetInvitationByTokenHash(ctx context.Context, tokenHash string) (model.Invitation, error)
+	RevokeInvitation(ctx context.Context, spaceID, id uuid.UUID) (model.Invitation, error)
+	ResendInvitation(ctx context.Context, spaceID, id uuid.UUID, tokenHash string, expiresAt time.Time) (model.Invitation, error)
+	AcceptInvitation(ctx context.Context, p AcceptInvitationParams) (model.Invitation, model.Member, error)
+	RegisterWithInvitation(ctx context.Context, p RegisterWithInvitationParams) (model.User, model.Invitation, model.Member, error)
 
 	CreateCredential(ctx context.Context, c model.Credential) (model.Credential, error)
 	ListCredentials(ctx context.Context, spaceID uuid.UUID) ([]model.Credential, error)

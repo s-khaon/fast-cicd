@@ -88,6 +88,31 @@ type Member struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+// 邀请状态（由数据库字段推导，不单独落库）。
+const (
+	InvitationPending  = "pending"
+	InvitationAccepted = "accepted"
+	InvitationExpired  = "expired"
+	InvitationRevoked  = "revoked"
+)
+
+// Invitation 对应 invitation 表。TokenHash 永不序列化到 API。
+type Invitation struct {
+	ID            uuid.UUID  `json:"id"`
+	SpaceID       uuid.UUID  `json:"space_id"`
+	Email         string     `json:"email"`
+	Role          string     `json:"role"`
+	TokenHash     string     `json:"-"`
+	InvitedBy     uuid.UUID  `json:"invited_by"`
+	InvitedByName string     `json:"invited_by_name,omitempty"`
+	ExpiresAt     time.Time  `json:"expires_at"`
+	AcceptedAt    *time.Time `json:"accepted_at,omitempty"`
+	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	LastSentAt    time.Time  `json:"last_sent_at"`
+	Status        string     `json:"status"`
+}
+
 // Credential 对应 credential 表；PayloadEnc 永不序列化到 API。
 type Credential struct {
 	ID          uuid.UUID  `json:"id"`

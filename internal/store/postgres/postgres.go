@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -217,6 +218,273 @@ func (p *Postgres) ListMembers(ctx context.Context, spaceID uuid.UUID) ([]model.
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+const invitationSelect = `
+	SELECT i.id, i.space_id, i.email, i.role, i.token_hash, i.invited_by,
+	       COALESCE(u.display_name, ''), i.expires_at, i.accepted_at, i.revoked_at,
+	       i.created_at, i.last_sent_at,
+	       CASE
+	           WHEN i.accepted_at IS NOT NULL THEN 'accepted'
+	           WHEN i.revoked_at IS NOT NULL THEN 'revoked'
+	           WHEN i.expires_at <= now() THEN 'expired'
+	           ELSE 'pending'
+	       END
+	FROM invitation i
+	JOIN "user" u ON u.id = i.invited_by`
+
+func scanInvitation(row pgx.Row) (model.Invitation, error) {
+	var inv model.Invitation
+	err := row.Scan(&inv.ID, &inv.SpaceID, &inv.Email, &inv.Role, &inv.TokenHash, &inv.InvitedBy,
+		&inv.InvitedByName, &inv.ExpiresAt, &inv.AcceptedAt, &inv.RevokedAt,
+		&inv.CreatedAt, &inv.LastSentAt, &inv.Status)
+	return inv, mapErr(err)
+}
+
+func (p *Postgres) getInvitation(ctx context.Context, id uuid.UUID) (model.Invitation, error) {
+	return scanInvitation(p.pool.QueryRow(ctx, invitationSelect+` WHERE i.id = $1`, id))
+}
+
+func (p *Postgres) CreateInvitation(ctx context.Context, inv model.Invitation) (model.Invitation, error) {
+	if inv.ID == uuid.Nil {
+		inv.ID = uuid.New()
+	}
+	var id uuid.UUID
+	err := p.pool.QueryRow(ctx, `
+		INSERT INTO invitation (id, space_id, email, role, token_hash, invited_by, expires_at, last_sent_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+		RETURNING id`,
+		inv.ID, inv.SpaceID, inv.Email, inv.Role, inv.TokenHash, inv.InvitedBy, inv.ExpiresAt).Scan(&id)
+	if err != nil {
+		if errors.Is(mapErr(err), store.ErrConflict) {
+			return model.Invitation{}, store.ErrInvitationAlreadyExists
+		}
+		return model.Invitation{}, mapErr(err)
+	}
+	return p.getInvitation(ctx, id)
+}
+
+func (p *Postgres) ListInvitations(ctx context.Context, spaceID uuid.UUID) ([]model.Invitation, error) {
+	rows, err := p.pool.Query(ctx, invitationSelect+`
+		WHERE i.space_id = $1
+		ORDER BY i.created_at DESC`, spaceID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+
+	out := []model.Invitation{}
+	for rows.Next() {
+		inv, err := scanInvitation(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, inv)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) GetInvitationByTokenHash(ctx context.Context, tokenHash string) (model.Invitation, error) {
+	return scanInvitation(p.pool.QueryRow(ctx, invitationSelect+` WHERE i.token_hash = $1`, tokenHash))
+}
+
+func (p *Postgres) RevokeInvitation(ctx context.Context, spaceID, id uuid.UUID) (model.Invitation, error) {
+	var updated uuid.UUID
+	err := p.pool.QueryRow(ctx, `
+		UPDATE invitation SET revoked_at = now()
+		WHERE id = $1 AND space_id = $2 AND accepted_at IS NULL AND revoked_at IS NULL
+		RETURNING id`, id, spaceID).Scan(&updated)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			var exists bool
+			if qerr := p.pool.QueryRow(ctx, `SELECT true FROM invitation WHERE id = $1 AND space_id = $2`, id, spaceID).Scan(&exists); qerr != nil {
+				return model.Invitation{}, mapErr(qerr)
+			}
+			return model.Invitation{}, store.ErrInvitationNotPending
+		}
+		return model.Invitation{}, mapErr(err)
+	}
+	return p.getInvitation(ctx, updated)
+}
+
+func (p *Postgres) ResendInvitation(ctx context.Context, spaceID, id uuid.UUID, tokenHash string, expiresAt time.Time) (model.Invitation, error) {
+	var updated uuid.UUID
+	err := p.pool.QueryRow(ctx, `
+		UPDATE invitation
+		SET token_hash = $3, expires_at = $4, last_sent_at = now()
+		WHERE id = $1 AND space_id = $2 AND accepted_at IS NULL AND revoked_at IS NULL
+		RETURNING id`, id, spaceID, tokenHash, expiresAt).Scan(&updated)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			var exists bool
+			if qerr := p.pool.QueryRow(ctx, `SELECT true FROM invitation WHERE id = $1 AND space_id = $2`, id, spaceID).Scan(&exists); qerr != nil {
+				return model.Invitation{}, mapErr(qerr)
+			}
+			return model.Invitation{}, store.ErrInvitationNotPending
+		}
+		return model.Invitation{}, mapErr(err)
+	}
+	return p.getInvitation(ctx, updated)
+}
+
+// lockInvitation 在事务内锁定邀请并做状态/邮箱校验。
+func lockInvitation(ctx context.Context, tx pgx.Tx, tokenHash, email string) (model.Invitation, error) {
+	var inv model.Invitation
+	err := tx.QueryRow(ctx, `
+		SELECT id, space_id, email, role, token_hash, invited_by, expires_at, accepted_at, revoked_at, created_at, last_sent_at
+		FROM invitation WHERE token_hash = $1 FOR UPDATE`, tokenHash).
+		Scan(&inv.ID, &inv.SpaceID, &inv.Email, &inv.Role, &inv.TokenHash, &inv.InvitedBy,
+			&inv.ExpiresAt, &inv.AcceptedAt, &inv.RevokedAt, &inv.CreatedAt, &inv.LastSentAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.Invitation{}, store.ErrInvitationInvalid
+		}
+		return model.Invitation{}, mapErr(err)
+	}
+	switch {
+	case inv.AcceptedAt != nil:
+		return model.Invitation{}, store.ErrInvitationAccepted
+	case inv.RevokedAt != nil:
+		return model.Invitation{}, store.ErrInvitationRevoked
+	case !inv.ExpiresAt.After(time.Now()):
+		return model.Invitation{}, store.ErrInvitationExpired
+	case !strings.EqualFold(inv.Email, strings.TrimSpace(email)):
+		return model.Invitation{}, store.ErrInvitationEmailMismatch
+	}
+	return inv, nil
+}
+
+func insertTxAudit(ctx context.Context, tx pgx.Tx, e model.AuditEvent) error {
+	_, err := tx.Exec(ctx, `
+		INSERT INTO audit_event (space_id, actor_id, action, resource_type, resource_id, result, request_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		e.SpaceID, e.ActorID, e.Action, e.ResourceType, e.ResourceID, e.Result, e.RequestID)
+	return err
+}
+
+// addMemberTx 插入 membership 并返回成员视图；已是成员时返回 ErrInvitationAlreadyMember。
+func addMemberTx(ctx context.Context, tx pgx.Tx, spaceID, userID uuid.UUID, role string) (model.Member, model.User, error) {
+	var user model.User
+	err := tx.QueryRow(ctx, `
+		SELECT id, email, password_hash, display_name, status, is_platform_admin, created_at, updated_at
+		FROM "user" WHERE id = $1`, userID).
+		Scan(&user.ID, &user.Email, &user.PasswordHash, &user.DisplayName, &user.Status, &user.IsPlatformAdmin, &user.CreatedAt, &user.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.Member{}, model.User{}, store.ErrInvitationUserUnavailable
+		}
+		return model.Member{}, model.User{}, mapErr(err)
+	}
+	var member model.Member
+	err = tx.QueryRow(ctx, `
+		INSERT INTO membership (space_id, user_id, role) VALUES ($1, $2, $3)
+		RETURNING user_id, role, created_at`, spaceID, userID, role).
+		Scan(&member.UserID, &member.Role, &member.CreatedAt)
+	if err != nil {
+		if errors.Is(mapErr(err), store.ErrConflict) {
+			return model.Member{}, model.User{}, store.ErrInvitationAlreadyMember
+		}
+		return model.Member{}, model.User{}, mapErr(err)
+	}
+	member.Email = user.Email
+	member.DisplayName = user.DisplayName
+	return member, user, nil
+}
+
+func (p *Postgres) AcceptInvitation(ctx context.Context, in store.AcceptInvitationParams) (model.Invitation, model.Member, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return model.Invitation{}, model.Member{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	inv, err := lockInvitation(ctx, tx, in.TokenHash, in.Email)
+	if err != nil {
+		return model.Invitation{}, model.Member{}, err
+	}
+	member, _, err := addMemberTx(ctx, tx, inv.SpaceID, in.UserID, inv.Role)
+	if err != nil {
+		return model.Invitation{}, model.Member{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE invitation SET accepted_at = now() WHERE id = $1`, inv.ID); err != nil {
+		return model.Invitation{}, model.Member{}, err
+	}
+	now := time.Now()
+	inv.AcceptedAt = &now
+	inv.Status = model.InvitationAccepted
+	spaceID := inv.SpaceID
+	actor := in.UserID
+	events := []model.AuditEvent{
+		{SpaceID: &spaceID, ActorID: &actor, Action: "invitation.accepted", ResourceType: "invitation", ResourceID: inv.ID.String(), Result: "SUCCESS", RequestID: in.RequestID},
+		{SpaceID: &spaceID, ActorID: &actor, Action: "member.added", ResourceType: "membership", ResourceID: in.UserID.String(), Result: "SUCCESS", RequestID: in.RequestID},
+	}
+	for _, e := range events {
+		if err := insertTxAudit(ctx, tx, e); err != nil {
+			return model.Invitation{}, model.Member{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.Invitation{}, model.Member{}, err
+	}
+	return inv, member, nil
+}
+
+func (p *Postgres) RegisterWithInvitation(ctx context.Context, in store.RegisterWithInvitationParams) (model.User, model.Invitation, model.Member, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return model.User{}, model.Invitation{}, model.Member{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	inv, err := lockInvitation(ctx, tx, in.TokenHash, in.Email)
+	if err != nil {
+		return model.User{}, model.Invitation{}, model.Member{}, err
+	}
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT true FROM "user" WHERE email = $1`, strings.ToLower(strings.TrimSpace(in.Email))).Scan(&exists); err == nil {
+		return model.User{}, model.Invitation{}, model.Member{}, store.ErrInvitationUserAlready
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return model.User{}, model.Invitation{}, model.Member{}, mapErr(err)
+	}
+
+	var user model.User
+	err = tx.QueryRow(ctx, `
+		INSERT INTO "user" (email, password_hash, display_name)
+		VALUES ($1, $2, $3)
+		RETURNING id, email, password_hash, display_name, status, is_platform_admin, created_at, updated_at`,
+		strings.ToLower(strings.TrimSpace(in.Email)), in.PasswordHash, in.DisplayName).
+		Scan(&user.ID, &user.Email, &user.PasswordHash, &user.DisplayName, &user.Status, &user.IsPlatformAdmin, &user.CreatedAt, &user.UpdatedAt)
+	if err != nil {
+		if errors.Is(mapErr(err), store.ErrConflict) {
+			return model.User{}, model.Invitation{}, model.Member{}, store.ErrInvitationUserAlready
+		}
+		return model.User{}, model.Invitation{}, model.Member{}, mapErr(err)
+	}
+	member, _, err := addMemberTx(ctx, tx, inv.SpaceID, user.ID, inv.Role)
+	if err != nil {
+		return model.User{}, model.Invitation{}, model.Member{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE invitation SET accepted_at = now() WHERE id = $1`, inv.ID); err != nil {
+		return model.User{}, model.Invitation{}, model.Member{}, err
+	}
+	now := time.Now()
+	inv.AcceptedAt = &now
+	inv.Status = model.InvitationAccepted
+	spaceID := inv.SpaceID
+	actor := user.ID
+	events := []model.AuditEvent{
+		{SpaceID: &spaceID, ActorID: &actor, Action: "invitation.accepted", ResourceType: "invitation", ResourceID: inv.ID.String(), Result: "SUCCESS", RequestID: in.RequestID},
+		{SpaceID: &spaceID, ActorID: &actor, Action: "member.added", ResourceType: "membership", ResourceID: user.ID.String(), Result: "SUCCESS", RequestID: in.RequestID},
+	}
+	for _, e := range events {
+		if err := insertTxAudit(ctx, tx, e); err != nil {
+			return model.User{}, model.Invitation{}, model.Member{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.User{}, model.Invitation{}, model.Member{}, err
+	}
+	return user, inv, member, nil
 }
 
 func (p *Postgres) CreateCredential(ctx context.Context, c model.Credential) (model.Credential, error) {
