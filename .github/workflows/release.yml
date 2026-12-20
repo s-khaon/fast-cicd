@@ -75,7 +75,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
       - name: build control plane
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
@@ -92,7 +92,7 @@ jobs:
             org.opencontainers.image.licenses=Apache-2.0
           provenance: false
       - name: build runner
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile.runner
