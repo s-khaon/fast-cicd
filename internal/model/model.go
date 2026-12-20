@@ -219,6 +219,7 @@ type Project struct {
 	ID                   uuid.UUID  `json:"id"`
 	SpaceID              uuid.UUID  `json:"space_id"`
 	Name                 string     `json:"name"`
+	AppName              string     `json:"app_name"`
 	SourceKind           string     `json:"source_kind"`
 	RepoRef              string     `json:"repo_ref"`
 	DockerfilePath       string     `json:"dockerfile_path"`

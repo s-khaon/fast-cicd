@@ -46,6 +46,35 @@ func (m *m2Store) CreateDeployment(_ context.Context, d model.Deployment) (model
 	return d, nil
 }
 
+// CreateDeploymentFromPlan 模拟真实存储的原子语义：占用 plan、拒绝并发部署、分配 revision。
+func (m *m2Store) CreateDeploymentFromPlan(ctx context.Context, d model.Deployment) (model.Deployment, error) {
+	if m.createDeployErr != nil {
+		return model.Deployment{}, m.createDeployErr
+	}
+	plan, ok := m.plans[d.PlanHash]
+	if !ok || plan.ID != d.PlanID || plan.UsedAt != nil {
+		return model.Deployment{}, store.ErrPlanAlreadyUsed
+	}
+	for _, existing := range m.deployments {
+		if existing.TargetID == d.TargetID && existing.Namespace == d.Namespace && existing.AppName == d.AppName &&
+			(existing.Status == model.DeployQueued || existing.Status == model.DeployDeploying) {
+			return model.Deployment{}, store.ErrDeployInProgress
+		}
+	}
+	now := time.Unix(1000, 0)
+	plan.UsedAt = &now
+	m.plans[d.PlanHash] = plan
+	revision := 1
+	for _, existing := range m.deployments {
+		if existing.TargetID == d.TargetID && existing.Namespace == d.Namespace &&
+			existing.AppName == d.AppName && existing.Revision >= revision {
+			revision = existing.Revision + 1
+		}
+	}
+	d.Revision = revision
+	return m.CreateDeployment(ctx, d)
+}
+
 func (m *m2Store) GetDeployment(_ context.Context, id uuid.UUID) (model.Deployment, error) {
 	d, ok := m.deployments[id]
 	if !ok {

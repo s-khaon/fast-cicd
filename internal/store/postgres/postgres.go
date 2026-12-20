@@ -150,20 +150,26 @@ func (p *Postgres) TransferSpaceOwner(ctx context.Context, spaceID, newOwnerID u
 	if currentOwner == newOwnerID {
 		return p.GetSpace(ctx, spaceID)
 	}
-	tag, err := tx.Exec(ctx, `
-		UPDATE membership m
-		SET role = 'owner', role_id = (SELECT id FROM role WHERE space_id IS NULL AND name = 'owner')
-		WHERE m.space_id = $1 AND m.user_id = $2`, spaceID, newOwnerID)
-	if err != nil {
+	// 新 owner 必须是空间成员；先校验再调整角色，避免部分变更。
+	var newMemberExists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT true FROM membership WHERE space_id = $1 AND user_id = $2 FOR UPDATE`,
+		spaceID, newOwnerID).Scan(&newMemberExists); err != nil {
 		return model.Space{}, mapErr(err)
 	}
-	if tag.RowsAffected() == 0 {
-		return model.Space{}, store.ErrNotFound
-	}
+	// 顺序必须是「先降旧 owner、再升新 owner」：
+	// membership_one_owner 是 (space_id) WHERE role_id = owner 的唯一部分索引，
+	// 先升新 owner 会在同一空间出现两个 owner 而违反唯一键。
 	if _, err := tx.Exec(ctx, `
 		UPDATE membership m
 		SET role = 'admin', role_id = (SELECT id FROM role WHERE space_id IS NULL AND name = 'admin')
 		WHERE m.space_id = $1 AND m.user_id = $2`, spaceID, currentOwner); err != nil {
+		return model.Space{}, mapErr(err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE membership m
+		SET role = 'owner', role_id = (SELECT id FROM role WHERE space_id IS NULL AND name = 'owner')
+		WHERE m.space_id = $1 AND m.user_id = $2`, spaceID, newOwnerID); err != nil {
 		return model.Space{}, mapErr(err)
 	}
 	var s model.Space
@@ -915,12 +921,12 @@ func (p *Postgres) ListStateTransitions(ctx context.Context, resourceType string
 	return out, rows.Err()
 }
 
-const projectColumns = `id, space_id, name, source_kind, repo_ref, dockerfile_path, target_id,
+const projectColumns = `id, space_id, name, app_name, source_kind, repo_ref, dockerfile_path, target_id,
 	source_credential_id, registry_credential_id, image_repository, status, created_at, updated_at`
 
 func scanProject(row pgx.Row) (model.Project, error) {
 	var p model.Project
-	err := row.Scan(&p.ID, &p.SpaceID, &p.Name, &p.SourceKind, &p.RepoRef, &p.DockerfilePath,
+	err := row.Scan(&p.ID, &p.SpaceID, &p.Name, &p.AppName, &p.SourceKind, &p.RepoRef, &p.DockerfilePath,
 		&p.TargetID, &p.SourceCredentialID, &p.RegistryCredentialID, &p.ImageRepository,
 		&p.Status, &p.CreatedAt, &p.UpdatedAt)
 	return p, mapErr(err)
@@ -934,11 +940,11 @@ func (p *Postgres) CreateProject(ctx context.Context, project model.Project, sc 
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	row := tx.QueryRow(ctx, `
-		INSERT INTO project (id, space_id, name, source_kind, repo_ref, dockerfile_path, target_id,
+		INSERT INTO project (id, space_id, name, app_name, source_kind, repo_ref, dockerfile_path, target_id,
 			source_credential_id, registry_credential_id, image_repository, status)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 		RETURNING `+projectColumns,
-		project.ID, project.SpaceID, project.Name, project.SourceKind, project.RepoRef,
+		project.ID, project.SpaceID, project.Name, project.AppName, project.SourceKind, project.RepoRef,
 		project.DockerfilePath, project.TargetID, project.SourceCredentialID,
 		project.RegistryCredentialID, project.ImageRepository, project.Status)
 	created, err := scanProject(row)
@@ -1536,6 +1542,99 @@ func (p *Postgres) CreateDeployment(ctx context.Context, d model.Deployment) (mo
 func (p *Postgres) GetDeployment(ctx context.Context, deploymentID uuid.UUID) (model.Deployment, error) {
 	row := p.pool.QueryRow(ctx, `SELECT `+deploymentColumns+` FROM deployment WHERE id = $1`, deploymentID)
 	return scanDeployment(row)
+}
+
+// deployActiveWindow 内 QUEUED/DEPLOYING 的部署视为进行中；更早的残留记录不再阻塞新部署。
+const deployActiveWindow = 30 * time.Minute
+
+func deployLockKey(targetID uuid.UUID, namespace string) string {
+	return "fast-cicd:deploy:" + targetID.String() + ":" + namespace
+}
+
+// CreateDeploymentFromPlan 在 (target_id, namespace) 的 advisory lock 内原子完成：
+// 占用 deploy_plan、校验无进行中的部署、计算 revision、写入 deployment。
+// 并发部署时返回 ErrDeployLocked / ErrDeployInProgress，由 API 映射为 409，避免 500。
+func (p *Postgres) CreateDeploymentFromPlan(ctx context.Context, d model.Deployment) (model.Deployment, error) {
+	if len(d.AppSpecJSON) == 0 {
+		d.AppSpecJSON = json.RawMessage(`{}`)
+	}
+	if len(d.HealthResult) == 0 {
+		d.HealthResult = json.RawMessage(`{}`)
+	}
+
+	conn, err := p.pool.Acquire(ctx)
+	if err != nil {
+		return model.Deployment{}, err
+	}
+	defer conn.Release()
+
+	key := deployLockKey(d.TargetID, d.Namespace)
+	var locked bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, key).Scan(&locked); err != nil {
+		return model.Deployment{}, fmt.Errorf("获取部署锁: %w", err)
+	}
+	if !locked {
+		return model.Deployment{}, store.ErrDeployLocked
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, key)
+	}()
+
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return model.Deployment{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE deploy_plan SET used_at = now()
+		WHERE id = $1 AND used_at IS NULL AND invalidated_at IS NULL`, d.PlanID)
+	if err != nil {
+		return model.Deployment{}, mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return model.Deployment{}, store.ErrPlanAlreadyUsed
+	}
+
+	var active int
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*) FROM deployment
+		WHERE target_id = $1 AND namespace = $2 AND app_name = $3
+		  AND status IN ('QUEUED', 'DEPLOYING')
+		  AND updated_at > now() - make_interval(secs => $4)`,
+		d.TargetID, d.Namespace, d.AppName, int(deployActiveWindow.Seconds())).Scan(&active); err != nil {
+		return model.Deployment{}, mapErr(err)
+	}
+	if active > 0 {
+		return model.Deployment{}, store.ErrDeployInProgress
+	}
+
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(MAX(revision), 0) + 1 FROM deployment
+		WHERE target_id = $1 AND namespace = $2 AND app_name = $3`,
+		d.TargetID, d.Namespace, d.AppName).Scan(&d.Revision); err != nil {
+		return model.Deployment{}, mapErr(err)
+	}
+
+	row := tx.QueryRow(ctx, `
+		INSERT INTO deployment (space_id, project_id, spec_id, plan_id, plan_hash, target_id,
+			namespace, app_name, revision, image_digest, status, error_code, error_detail,
+			app_spec_json, manifest_yaml, health_result, log_ref, rollback_of)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+		RETURNING `+deploymentColumns,
+		d.SpaceID, d.ProjectID, d.SpecID, d.PlanID, d.PlanHash, d.TargetID, d.Namespace, d.AppName,
+		d.Revision, d.ImageDigest, d.Status, d.ErrorCode, d.ErrorDetail, d.AppSpecJSON, d.ManifestYAML,
+		d.HealthResult, d.LogRef, d.RollbackOf)
+	created, err := scanDeployment(row)
+	if err != nil {
+		return model.Deployment{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.Deployment{}, err
+	}
+	return created, nil
 }
 
 func (p *Postgres) ListDeploymentsByProject(ctx context.Context, projectID uuid.UUID, limit int) ([]model.Deployment, error) {

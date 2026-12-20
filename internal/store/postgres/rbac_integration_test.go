@@ -93,8 +93,9 @@ func TestRBACIntegration(t *testing.T) {
 		t.Fatalf("DeleteRole: %v", err)
 	}
 
-	// owner 唯一索引兜底。
-	_, err = st.pool.Exec(ctx, `INSERT INTO membership (space_id, user_id, role) VALUES ($1, $2, 'owner')`, space.ID, dev.ID)
+	// owner 唯一索引兜底（0011 起按 role_id 判定）。
+	_, err = st.pool.Exec(ctx, `INSERT INTO membership (space_id, user_id, role, role_id)
+		VALUES ($1, $2, 'owner', (SELECT id FROM role WHERE space_id IS NULL AND name = 'owner'))`, space.ID, dev.ID)
 	if err == nil {
 		t.Fatal("second owner insert should fail")
 	}

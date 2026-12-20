@@ -39,6 +39,12 @@ var (
 	ErrRoleAssigned     = errors.New("角色已分配给成员，不能删除")
 	ErrRoleOwner        = errors.New("owner 角色不可删除或变更")
 	ErrRoleNotGrantable = errors.New("包含不可授予的权限")
+
+	// 部署并发控制：同一 (target, namespace, app) 同时只允许一个进行中的部署。
+	ErrDeployInProgress = errors.New("同一应用已有进行中的部署")
+	ErrDeployLocked     = errors.New("部署锁被占用")
+	// ErrPlanAlreadyUsed 表示 DeployPlan 已被占用（映射为 CONFLICT）。
+	ErrPlanAlreadyUsed = fmt.Errorf("plan 已被使用: %w", ErrConflict)
 )
 
 // CreateUserParams 描述新建用户所需字段。
@@ -168,6 +174,9 @@ type Store interface {
 	UseDeployPlan(ctx context.Context, planID uuid.UUID) (bool, error)
 
 	CreateDeployment(ctx context.Context, d model.Deployment) (model.Deployment, error)
+	// CreateDeploymentFromPlan 在 (target_id, namespace) advisory lock 内原子占用 plan、
+	// 校验无进行中的部署、计算 revision 并写入 deployment。
+	CreateDeploymentFromPlan(ctx context.Context, d model.Deployment) (model.Deployment, error)
 	GetDeployment(ctx context.Context, deploymentID uuid.UUID) (model.Deployment, error)
 	ListDeploymentsByProject(ctx context.Context, projectID uuid.UUID, limit int) ([]model.Deployment, error)
 	NextRevision(ctx context.Context, targetID uuid.UUID, namespace, appName string) (int, error)
