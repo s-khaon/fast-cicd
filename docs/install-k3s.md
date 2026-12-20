@@ -73,7 +73,12 @@ helm install fast-cicd ./deploy/helm/fast-cicd \
 | `backup.preUpgrade.enabled` | `false` | Helm 升级前备份 hook；失败会阻断 upgrade，生产建议开启 |
 | `runner.mode` | `internal` | `internal` 部署 Runner；`external` 使用集群外 Runner；`disabled` 不部署 |
 | `runner.image.repository` | `ghcr.io/s-khaon/fast-cicd-runner` | 内网/CCR 时覆盖为镜像仓库地址 |
-| `runner.env.httpProxy` / `httpsProxy` | 空 | 拉取基础镜像与依赖使用的代理 |
+| `replicaCount` | `1` | 生产建议 `2`；2 副本自动启用 PDB（minAvailable 1）与软打散，详见 [operations.md](operations.md) |
+| `proxy.httpProxy` / `httpsProxy` | 空 | **控制面**访问 GitHub/GitLab/AI/SMTP 的出网代理，与 `runner.env` 分离 |
+| `proxy.noProxy` | 自动 | 留空时覆盖 `localhost,127.0.0.1,.svc,.cluster.local,kubernetes.default.svc,<release>,<release>-postgres` |
+| `metrics.enabled` / `metrics.port` | `true` / `9090` | `/metrics` Service 端口 |
+| `metrics.serviceMonitor.enabled` | `false` | 集群已装 Prometheus Operator CRD 时启用 |
+| `runner.env.httpProxy` / `httpsProxy` | 空 | 拉取基础镜像与依赖使用的代理（只影响 Runner） |
 | `runner.env.noProxy` | `localhost,127.0.0.1,.svc,.cluster.local` | 推送 Harbor 时 Runner 会自动追加 registry 主机 |
 | `runner.mirrors` | `{}` | 例：`--set 'runner.mirrors.docker\.io[0]=https://mirror.example.com'` |
 | `runner.insecureRegistry` | `false` | Harbor 自签证书调试用，生产应安装 CA |

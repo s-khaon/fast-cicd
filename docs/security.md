@@ -50,7 +50,9 @@ M1 为每个凭证记录允许的用途，使用前逐项校验；类型与默�
 - **始终拒绝**环回、链路本地、组播、未指定地址、保留网段与云元数据地址（含 `169.254.169.254`、`100.100.100.200`、`168.63.129.16` 等），白名单也不能放行。
 - **私网/共享地址、HTTP、非默认端口必须命中显式白名单** `security.allowed_outbound_hosts`，格式为 `host:port` 或 `CIDR:port`，逗号分隔。
 - 域名先解析再逐项校验；真正建连时**重新解析并校验**，并使用已校验的 IP 直连，防止 DNS rebinding。TLS SNI/证书仍按原主机名校验。
-- **不跟随重定向**（`3xx` 直接按失败处理），不读取 `HTTP(S)_PROXY` 环境代理，调用方无法通过自定义请求头影响出站请求。
+- **不跟随重定向**（`3xx` 直接按失败处理），调用方无法通过自定义请求头影响出站请求。
+- 未配置控制面代理时**不读取环境代理**；显式配置 `proxy.*` 后目标仍需先通过上述白名单，只有管理员配置的代理端点本身按信任处理。代理凭证只用于连接，不写入日志与错误信息。
+- **项目创建、凭证校验、分支读取与构建快照**都走同一个 `newSourceProvider`，SSH 也用同一白名单与重新解析拨号；Runner 只从控制面拉取源码快照，不直接访问 GitLab/SSH 地址，无法绕过校验。
 - 凭证连接测试超时 12 秒、拨号 5 秒；失败只返回分类错误码与可操作提示，不返回解析到的 IP 或内部网络细节。
 - `/credentials/test` 按用户 + IP 双维度限流（10 次/分钟）。
 - **已保存凭证测试时只能使用凭证内保存的 `base_url`/`host`**，请求体中的同名字段一律忽略，避免共享 token 被发到攻击者服务器；创建凭证时同样执行出站校验。
@@ -92,8 +94,16 @@ M1 为每个凭证记录允许的用途，使用前逐项校验；类型与默�
 
 ## 代理与 NO_PROXY
 
-- 拉取依赖与基础镜像继承 Runner 的 `HTTP_PROXY`/`HTTPS_PROXY`。
-- 推送 Harbor 时，Runner 会把当前 registry 主机追加进 `NO_PROXY`/`no_proxy`，避免推送被代理拦截。
+控制面出网代理与 Runner 构建代理是**两套独立配置**，不要混用：
+
+| 用途 | 配置位置 | 影响范围 |
+| --- | --- | --- |
+| 控制面访问 GitHub/GitLab/AI/SMTP | Helm `proxy.httpProxy` / `proxy.httpsProxy` / `proxy.noProxy`，注入控制面容器 | 控制面 API 进程 |
+| 构建层拉依赖/基础镜像、推送 Harbor | Helm `runner.env.httpProxy` / `httpsProxy` / `noProxy` | 只影响 Runner |
+
+- 控制面 `noProxy` 留空时自动覆盖 `localhost,127.0.0.1,.svc,.cluster.local,kubernetes.default.svc,<release>,<release>-postgres`；如镜像仓库、外部 PG 也在集群内，请显式追加，避免内部流量绕进代理。
+- Runner 推送 Harbor 时会把当前 registry 主机追加进 `NO_PROXY`/`no_proxy`，避免推送被代理拦截。
+- 代理凭证通过 Kubernetes Secret/`--set-file` 注入，不要写进 values、Dockerfile 或日志；平台不会回显代理 URL 中的用户名密码。
 - 若 Harbor 使用自签证书，优先在 Runner 信任链中安装 CA；`FAST_CICD_REGISTRY_INSECURE=true` 仅用于调试，会降级 digest 回读为 HTTP。
 
 ## 构建产物与 imagePullSecret
