@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -27,9 +28,9 @@ var (
 	ErrInvitationAccepted        = errors.New("邀请已接受")
 	ErrInvitationNotPending      = errors.New("邀请不是待接受状态")
 	ErrInvitationEmailMismatch   = errors.New("邀请邮箱不匹配")
-	ErrInvitationAlreadyExists   = errors.New("该邮箱已有待接受邀请")
-	ErrInvitationUserAlready     = errors.New("该邮箱已注册")
-	ErrInvitationAlreadyMember   = errors.New("已经是空间成员")
+	ErrInvitationAlreadyExists   = fmt.Errorf("该邮箱已有待接受邀请: %w", ErrConflict)
+	ErrInvitationUserAlready     = fmt.Errorf("该邮箱已注册: %w", ErrConflict)
+	ErrInvitationAlreadyMember   = fmt.Errorf("已经是空间成员: %w", ErrConflict)
 	ErrInvitationUserUnavailable = errors.New("邀请接受者不可用")
 )
 
