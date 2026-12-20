@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fast-cicd/fast-cicd/internal/netproxy"
 )
 
 // Config 是 SMTP 配置。Password 只从环境变量/Secret 注入，禁止写入日志。
@@ -25,6 +27,8 @@ type Config struct {
 	Password string
 	From     string
 	TLS      bool
+	// Proxy 是控制面出网代理（HTTP CONNECT）；与 Runner 构建代理分离。
+	Proxy netproxy.Config
 }
 
 // 发送错误分类：API 用稳定错误码告诉管理员下一步该改什么。
@@ -96,16 +100,19 @@ func (s *smtpSender) Send(ctx context.Context, to, subject, body string) error {
 		return sendError(KindSend, "邮件头非法", nil)
 	}
 	addr := net.JoinHostPort(s.cfg.Host, strconv.Itoa(s.cfg.Port))
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	var conn net.Conn
-	var err error
-	if s.cfg.TLS && s.cfg.Port == 465 {
-		conn, err = tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: s.cfg.Host, MinVersion: tls.VersionTLS12})
-	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", addr)
-	}
+	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	conn, err := s.cfg.Proxy.DialContext(dialCtx, "tcp", addr)
 	if err != nil {
 		return sendError(KindConnect, "连接 SMTP 失败", err)
+	}
+	if s.cfg.TLS && s.cfg.Port == 465 {
+		tlsConn := tls.Client(conn, &tls.Config{ServerName: s.cfg.Host, MinVersion: tls.VersionTLS12})
+		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
+			_ = conn.Close()
+			return sendError(KindTLS, "SMTP TLS 握手失败", err)
+		}
+		conn = tlsConn
 	}
 	client, err := smtp.NewClient(conn, s.cfg.Host)
 	if err != nil {

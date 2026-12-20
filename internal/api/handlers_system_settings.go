@@ -99,6 +99,7 @@ func (s *Server) handleTestSystemEmail(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusInternalServerError, CodeInternal, "邮件发送器未初始化")
 		return
 	}
+	cfg.Proxy = s.proxy
 	sender := s.mailSender(cfg)
 	if sender == nil {
 		writeError(w, r, http.StatusBadRequest, CodeSMTPNotConfigured, "SMTP 未启用或未配置 host / 发件人，请先保存邮件设置")

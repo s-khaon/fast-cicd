@@ -357,6 +357,7 @@ func (s *Server) selectAIProvider(ctx context.Context, choice string) (ai.Provid
 		if cfg.Timeout > 0 {
 			timeout = cfg.Timeout
 		}
+		cfg.HTTPClient = s.controlPlaneHTTPClient(timeout)
 		provider := s.aiFactory(cfg)
 		switch strings.ToLower(strings.TrimSpace(choice)) {
 		case "auto", "":

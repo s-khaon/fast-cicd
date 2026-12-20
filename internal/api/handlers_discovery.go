@@ -89,7 +89,7 @@ func (s *Server) handleDetectProject(w http.ResponseWriter, r *http.Request) {
 		s.writeKubeError(w, r, err)
 		return
 	}
-	provider, err := s.sourceFactory(source.Config{
+	provider, err := s.newSourceProvider(r.Context(), source.Config{
 		Kind:       kind,
 		Endpoint:   strings.TrimSpace(req.Endpoint),
 		RepoRef:    strings.TrimSpace(req.Repo),

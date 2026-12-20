@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fast-cicd/fast-cicd/internal/netproxy"
 )
 
 const (
@@ -72,6 +74,11 @@ type Config struct {
 	SelfLiteRepository string
 	SelfLiteReadyzURL  string
 
+	// 控制面出网代理（GitHub/GitLab/AI/SMTP）；与 Runner 构建代理完全独立。
+	HTTPProxy  string
+	HTTPSProxy string
+	NoProxy    string
+
 	// 成员邀请：PublicURL 用于生成邀请链接；SMTP 未配置时只返回链接。
 	PublicURL    string
 	SMTPHost     string
@@ -80,6 +87,16 @@ type Config struct {
 	SMTPPassword string
 	SMTPFrom     string
 	SMTPTLS      bool
+}
+
+// envFirst 读取第一个非空环境变量，用于同时兼容大小写代理变量。
+func envFirst(getenv func(string) string, keys ...string) string {
+	for _, key := range keys {
+		if v := strings.TrimSpace(getenv(key)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // Load 读取并校验环境变量。getenv 便于测试注入。
@@ -108,6 +125,9 @@ func Load(getenv func(string) string) (Config, error) {
 		SelfLiteDeployment: defaultSelfLiteDeployment,
 		SelfLiteTimeout:    defaultSelfLiteTimeout,
 		SelfLiteRepository: defaultSelfLiteRepository,
+		HTTPProxy:          envFirst(getenv, "HTTP_PROXY", "http_proxy"),
+		HTTPSProxy:         envFirst(getenv, "HTTPS_PROXY", "https_proxy"),
+		NoProxy:            envFirst(getenv, "NO_PROXY", "no_proxy"),
 		PublicURL:          strings.TrimRight(strings.TrimSpace(getenv("FAST_CICD_PUBLIC_URL")), "/"),
 		SMTPHost:           strings.TrimSpace(getenv("FAST_CICD_SMTP_HOST")),
 		SMTPPort:           587,
@@ -288,6 +308,11 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if (cfg.SMTPUsername == "") != (cfg.SMTPPassword == "") {
 		return Config{}, errors.New("FAST_CICD_SMTP_USERNAME 与 FAST_CICD_SMTP_PASSWORD 必须同时配置")
+	}
+
+	proxyCfg := netproxy.Config{HTTPProxy: cfg.HTTPProxy, HTTPSProxy: cfg.HTTPSProxy, NoProxy: cfg.NoProxy}
+	if err := proxyCfg.Validate(); err != nil {
+		return Config{}, err
 	}
 
 	if cfg.SelfLiteEnabled {

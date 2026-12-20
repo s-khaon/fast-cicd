@@ -10,6 +10,8 @@ import (
 	"io"
 	"net"
 	"strings"
+
+	"github.com/fast-cicd/fast-cicd/internal/netguard"
 )
 
 // 错误码与 M1 验收保持一致。
@@ -21,6 +23,8 @@ const (
 	CodeHostKeyMismatch = "HOST_KEY_MISMATCH"
 	CodeInvalidConfig   = "SOURCE_CONFIG_INVALID"
 	CodeNotGitRepo      = "SOURCE_NOT_GIT"
+	// CodeOutboundDenied 表示源码地址被出站白名单/地址策略拒绝（SSRF 防护）。
+	CodeOutboundDenied = "OUTBOUND_DENIED"
 )
 
 // Error 是源码接入的可分类错误。
@@ -33,6 +37,22 @@ func (e *Error) Error() string { return e.Message }
 
 // NewError 构造源码接入错误。
 func NewError(code, message string) *Error { return &Error{Code: code, Message: message} }
+
+// guardError 把 netguard 的可分类错误转换为源码错误码，保留面向用户的提示。
+func guardError(err error) error {
+	if e, ok := netguard.AsError(err); ok {
+		return NewError(CodeOutboundDenied, e.Message)
+	}
+	return NewError(CodeOutboundDenied, "源码地址未通过出站校验")
+}
+
+// transportError 保留 netguard 的分类错误，其余按调用方给出的网络错误返回。
+func transportError(err error, code, message string) error {
+	if _, ok := netguard.AsError(err); ok {
+		return guardError(err)
+	}
+	return NewError(code, message)
+}
 
 // AsError 将错误转换为 *Error。
 func AsError(err error) *Error {
@@ -49,6 +69,17 @@ type Config struct {
 	RepoRef    string
 	Path       string
 	Credential json.RawMessage
+	// Validator 是控制面统一出站校验器；为空时按默认策略（仅公网 HTTPS 默认端口）。
+	// 项目创建、校验、分支读取与构建快照都必须经过它，Runner 不直接访问源码地址。
+	Validator *netguard.Validator
+}
+
+// guard 返回可用的出站校验器，避免调用方忘记注入时静默放开。
+func (c Config) guard() *netguard.Validator {
+	if c.Validator != nil {
+		return c.Validator
+	}
+	return netguard.New(nil)
 }
 
 // Provider 是只读源码适配器。

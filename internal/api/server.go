@@ -27,8 +27,10 @@ import (
 	"github.com/fast-cicd/fast-cicd/internal/deploy"
 	"github.com/fast-cicd/fast-cicd/internal/kube"
 	"github.com/fast-cicd/fast-cicd/internal/mail"
+	"github.com/fast-cicd/fast-cicd/internal/metrics"
 	"github.com/fast-cicd/fast-cicd/internal/model"
 	"github.com/fast-cicd/fast-cicd/internal/netguard"
+	"github.com/fast-cicd/fast-cicd/internal/netproxy"
 	"github.com/fast-cicd/fast-cicd/internal/settings"
 	"github.com/fast-cicd/fast-cicd/internal/source"
 	"github.com/fast-cicd/fast-cicd/internal/store"
@@ -82,6 +84,13 @@ type Server struct {
 	maxSnapshot   int64
 	buildTimeout  time.Duration
 	runnerLease   time.Duration
+
+	// proxy 是控制面出网代理，与 Runner 构建代理分离。
+	proxy netproxy.Config
+	// metrics 是进程内 HTTP 指标；业务计数从数据库聚合，多副本可加总。
+	metrics *metrics.Registry
+	// instanceID 标识当前控制面副本，用于部署租约与选主身份。
+	instanceID string
 
 	// aiProvider 仅用于测试注入；生产从 settings 构造。
 	aiProvider ai.Provider
@@ -160,6 +169,9 @@ func New(cfg config.Config, st store.Store, log *slog.Logger, build BuildInfo) (
 		maxSnapshot:   cfg.MaxSnapshotSize,
 		buildTimeout:  cfg.BuildTimeout,
 		runnerLease:   cfg.RunnerLease,
+		proxy:         netproxy.Config{HTTPProxy: cfg.HTTPProxy, HTTPSProxy: cfg.HTTPSProxy, NoProxy: cfg.NoProxy},
+		metrics:       metrics.New(),
+		instanceID:    instanceIdentity(),
 
 		planTTL: cfg.PlanTTL,
 
@@ -245,7 +257,26 @@ func (s *Server) outboundValidator(ctx context.Context) *netguard.Validator {
 		}
 		rules = nil
 	}
-	return netguard.New(rules)
+	return netguard.New(rules, netguard.WithProxy(s.proxy))
+}
+
+// newSourceProvider 统一给源码适配器注入出站白名单与代理配置；
+// 项目创建、校验、分支读取与构建快照都走这里，避免 Runner 绕过控制面校验。
+func (s *Server) newSourceProvider(ctx context.Context, cfg source.Config) (source.Provider, error) {
+	cfg.Validator = s.outboundValidator(ctx)
+	return s.sourceFactory(cfg)
+}
+
+// controlPlaneHTTPClient 供 AI/SMTP 等控制面外部依赖使用；
+// 未配置代理时显式禁用环境代理，避免容器宿主代理意外接管。
+func (s *Server) controlPlaneHTTPClient(timeout time.Duration) *http.Client {
+	transport := &http.Transport{
+		Proxy:                 s.proxy.ProxyFunc(),
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: timeout,
+		ForceAttemptHTTP2:     true,
+	}
+	return &http.Client{Transport: transport, Timeout: timeout}
 }
 
 // Handler 返回完整路由。
@@ -253,9 +284,11 @@ func (s *Server) Handler() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	r.Use(s.recoverer)
+	r.Use(s.observeHTTPMetrics)
 	r.Use(s.accessLog)
 	r.Use(s.securityHeaders)
 
+	r.Get("/metrics", s.handleMetrics)
 	r.Get("/healthz", s.handleHealthz)
 	r.Get("/readyz", s.handleReadyz)
 	r.Get("/", s.handleConsoleAsset("web/index.html", "text/html; charset=utf-8"))
@@ -415,6 +448,28 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 			}
 		}()
 		next.ServeHTTP(w, r)
+	})
+}
+
+// observeHTTPMetrics 只记录 chi 路由模板，避免把实体 ID、邀请 token 等写入标签。
+func (s *Server) observeHTTPMetrics(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		next.ServeHTTP(ww, r)
+		if s.metrics == nil {
+			return
+		}
+		route := "unmatched"
+		if rctx := chi.RouteContext(r.Context()); rctx != nil {
+			if pattern := strings.TrimSpace(rctx.RoutePattern()); pattern != "" {
+				route = pattern
+			}
+		}
+		if route == "/metrics" {
+			return
+		}
+		s.metrics.ObserveHTTP(route, r.Method, ww.Status(), time.Since(start))
 	})
 }
 

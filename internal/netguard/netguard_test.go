@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/fast-cicd/fast-cicd/internal/netproxy"
 )
 
 func ipv4(a, b, c, d byte) netip.Addr {
@@ -274,6 +276,49 @@ func TestHTTPClientDoesNotFollowRedirects(t *testing.T) {
 	}
 	if resp.Header.Get("Location") == "" {
 		t.Fatal("redirect response should be returned as-is")
+	}
+}
+
+func TestHTTPClientUsesConfiguredProxy(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "blocked.example" {
+			t.Errorf("proxy got host %q, want blocked.example", r.Host)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("proxied"))
+	}))
+	defer proxy.Close()
+
+	v := New(nil, WithProxy(netproxy.Config{HTTPProxy: proxy.URL}))
+	resp, err := v.NewHTTPClient(2 * time.Second).Get("http://blocked.example/")
+	if err != nil {
+		t.Fatalf("request through proxy: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+}
+
+func TestHTTPClientHonorsNoProxy(t *testing.T) {
+	proxyCalled := false
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		proxyCalled = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxy.Close()
+
+	v := New(nil,
+		WithProxy(netproxy.Config{HTTPProxy: proxy.URL, NoProxy: "blocked.example"}),
+		WithResolver(resolverFor(ipv4(198, 51, 100, 40))),
+		WithDial(func(context.Context, string, string) (net.Conn, error) {
+			return nil, fmt.Errorf("direct dial refused")
+		}))
+	if _, err := v.NewHTTPClient(2 * time.Second).Get("http://blocked.example/"); err == nil {
+		t.Fatal("direct connection should fail in this test")
+	}
+	if proxyCalled {
+		t.Fatal("NO_PROXY host must bypass proxy")
 	}
 }
 

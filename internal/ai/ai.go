@@ -12,6 +12,7 @@ package ai
 import (
 	"context"
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/fast-cicd/fast-cicd/internal/appspec"
@@ -72,6 +73,8 @@ type Config struct {
 	Model    string
 	APIKey   string
 	Timeout  time.Duration
+	// HTTPClient 由控制面注入，用于统一应用出网代理；为空时使用直连客户端。
+	HTTPClient *http.Client
 }
 
 // New 根据配置返回 Provider：未配置 endpoint 时使用确定性 Mock。
@@ -82,7 +85,11 @@ func New(cfg Config) Provider {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 20 * time.Second
 	}
-	return &HTTPProvider{cfg: cfg, client: newHTTPClient(cfg.Timeout)}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = newHTTPClient(cfg.Timeout)
+	}
+	return &HTTPProvider{cfg: cfg, client: client}
 }
 
 // MissingFields 返回规则阶段置信度不足的必填字段。

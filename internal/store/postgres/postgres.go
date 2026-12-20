@@ -1277,14 +1277,35 @@ func (p *Postgres) ListBuildsByProject(ctx context.Context, projectID uuid.UUID,
 	return out, rows.Err()
 }
 
+// maxBuildClaimAttempts 是同一构建被 Runner 领取的上限；连续租约过期说明 Runner
+// 无法稳定执行该任务，收敛为失败而不是无限重领。
+const maxBuildClaimAttempts = 3
+
+// ClaimBuild 领取 QUEUED，或重新领取租约已过期的 BUILDING/PUSHING（Runner 崩溃）。
+// 过期且超过重试上限的构建先收敛为 BUILD_LEASE_EXPIRED。
 func (p *Postgres) ClaimBuild(ctx context.Context, runnerID string, lease time.Duration) (model.Build, bool, error) {
+	if _, err := p.pool.Exec(ctx, `
+		UPDATE build
+		SET status='FAILED', error_code='BUILD_LEASE_EXPIRED',
+			error_detail='Runner 租约连续过期，构建已回收为失败，请重新触发',
+			finished_at=now(), lease_expires_at=NULL, updated_at=now()
+		WHERE status IN ('BUILDING', 'PUSHING')
+		  AND lease_expires_at IS NOT NULL AND lease_expires_at < now()
+		  AND claim_count >= $1`, maxBuildClaimAttempts); err != nil {
+		return model.Build{}, false, mapErr(err)
+	}
+
 	row := p.pool.QueryRow(ctx, `
 		UPDATE build
 		SET status='BUILDING', runner_id=$1, lease_expires_at=now() + make_interval(secs => $2),
+			claim_count=claim_count + 1,
 			started_at=COALESCE(started_at, now()), updated_at=now()
 		WHERE id = (
-			SELECT id FROM build WHERE status='QUEUED'
-			ORDER BY created_at
+			SELECT id FROM build
+			WHERE status='QUEUED'
+			   OR (status IN ('BUILDING', 'PUSHING')
+			       AND lease_expires_at IS NOT NULL AND lease_expires_at < now())
+			ORDER BY (status <> 'QUEUED'), created_at
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
 		)
@@ -1422,6 +1443,37 @@ func (p *Postgres) ListArtifactsByBuild(ctx context.Context, buildID uuid.UUID) 
 			return nil, err
 		}
 		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// MetricsCounts 聚合 /metrics 所需的数据库计数（跨副本一致）。
+// 错误码只统计最近 24 小时，避免标签随时间无限增长。
+func (p *Postgres) MetricsCounts(ctx context.Context) (map[string]int64, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT 'build.status.' || status, count(*) FROM build GROUP BY status
+		UNION ALL
+		SELECT 'deployment.status.' || status, count(*) FROM deployment GROUP BY status
+		UNION ALL
+		SELECT 'build.error.' || error_code, count(*) FROM build
+		WHERE error_code <> '' AND finished_at > now() - interval '24 hours'
+		GROUP BY error_code
+		UNION ALL
+		SELECT 'deployment.error.' || error_code, count(*) FROM deployment
+		WHERE error_code <> '' AND finished_at > now() - interval '24 hours'
+		GROUP BY error_code`)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var key string
+		var value int64
+		if err := rows.Scan(&key, &value); err != nil {
+			return nil, err
+		}
+		out[key] = value
 	}
 	return out, rows.Err()
 }
@@ -1794,11 +1846,51 @@ func (p *Postgres) UpdateDeploymentStatus(ctx context.Context, deploymentID uuid
 			health_result = COALESCE($6, health_result),
 			started_at = CASE WHEN $7 THEN now() ELSE started_at END,
 			finished_at = CASE WHEN $8 THEN now() ELSE finished_at END,
+			lease_expires_at = CASE WHEN $8 THEN NULL ELSE lease_expires_at END,
 			updated_at = now()
 		WHERE id = $1 AND status = $2
 		RETURNING `+deploymentColumns,
 		deploymentID, from, to, errorCode, errorDetail, health, started, finished)
 	return scanDeployment(row)
+}
+
+// StartDeploymentLease 标记当前控制面实例持有部署执行权；进程崩溃后租约自然过期。
+func (p *Postgres) StartDeploymentLease(ctx context.Context, deploymentID uuid.UUID, owner string, lease time.Duration) error {
+	_, err := p.pool.Exec(ctx, `
+		UPDATE deployment
+		SET owner_id=$2, lease_expires_at=now() + make_interval(secs => $3), updated_at=now()
+		WHERE id=$1 AND status='DEPLOYING'`, deploymentID, owner, int(lease.Seconds()))
+	return mapErr(err)
+}
+
+// RenewDeploymentLease 续约；返回 false 表示执行权已丢失（被回收或改派）。
+func (p *Postgres) RenewDeploymentLease(ctx context.Context, deploymentID uuid.UUID, owner string, lease time.Duration) (bool, error) {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE deployment
+		SET lease_expires_at=now() + make_interval(secs => $3), updated_at=now()
+		WHERE id=$1 AND owner_id=$2 AND status='DEPLOYING'`,
+		deploymentID, owner, int(lease.Seconds()))
+	if err != nil {
+		return false, mapErr(err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// RecoverExpiredDeployments 把租约过期的 DEPLOYING 收敛为可重试失败。
+// 0012 会为升级前的 DEPLOYING 回填 2 分钟租约，因此空租约等同于“无人持有”，
+// 可以立即回收；仍在执行的旧实例最多获得迁移时的短暂宽限。
+func (p *Postgres) RecoverExpiredDeployments(ctx context.Context) (int64, error) {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE deployment
+		SET status='FAILED', error_code='DEPLOY_INTERRUPTED',
+			error_detail='部署执行租约已过期（控制面重启或实例失联），请重新部署',
+			finished_at=now(), lease_expires_at=NULL, owner_id='', updated_at=now()
+		WHERE status='DEPLOYING'
+		  AND (lease_expires_at IS NULL OR lease_expires_at < now())`)
+	if err != nil {
+		return 0, mapErr(err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 func (p *Postgres) LatestSuccessfulDeployment(ctx context.Context, targetID uuid.UUID, namespace, appName string, beforeRevision int) (model.Deployment, error) {

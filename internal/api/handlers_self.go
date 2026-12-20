@@ -366,15 +366,19 @@ func (s *Server) StartSelfReconciler(ctx context.Context) {
 		return
 	}
 	go func() {
-		s.reconcileSelfUpgrades(ctx)
-		ticker := time.NewTicker(3 * time.Second)
+		elector := newLeaseElector(s.selfKube, s.selfNamespace,
+			s.selfDeployment+"-self-upgrade", s.instanceID, s.log)
+		// 只有 leader 执行 reconciler；非 leader 每 5 秒尝试续约/抢占。
+		ticker := time.NewTicker(leaseRenewInterval)
 		defer ticker.Stop()
 		for {
+			if elector.tryAcquire(ctx) {
+				s.reconcileSelfUpgrades(ctx)
+			}
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				s.reconcileSelfUpgrades(ctx)
 			}
 		}
 	}()

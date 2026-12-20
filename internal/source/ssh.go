@@ -15,6 +15,8 @@ import (
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
+
+	"github.com/fast-cicd/fast-cicd/internal/netguard"
 )
 
 type sshPayload struct {
@@ -88,14 +90,29 @@ func newSSH(cfg Config) (Provider, error) {
 		return nil, NewError(CodeHostKeyMismatch, "必须提供 known_hosts 或 host_key，拒绝不校验主机指纹")
 	}
 
+	guard := cfg.guard()
+	checkCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	// SSH 与 GitLab 使用同一出站白名单：私网/自定义端口必须显式加白名单，
+	// 环回、元数据地址始终拒绝。
+	if _, _, _, err := guard.CheckHostPort(checkCtx, cfg.Endpoint); err != nil {
+		if knownFile != "" {
+			os.Remove(knownFile)
+		}
+		return nil, guardError(err)
+	}
+
 	addr := cfg.Endpoint
 	if _, _, err := net.SplitHostPort(addr); err != nil {
 		addr = net.JoinHostPort(addr, "22")
 	}
-	conn, err := net.DialTimeout("tcp", addr, 15*time.Second)
+	conn, err := guard.DialContext(checkCtx, "tcp", addr)
 	if err != nil {
 		if knownFile != "" {
 			os.Remove(knownFile)
+		}
+		if e, ok := netguard.AsError(err); ok {
+			return nil, guardError(e)
 		}
 		return nil, NewError(CodeUnreachable, "SSH 主机不可达: "+err.Error())
 	}

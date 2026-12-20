@@ -95,6 +95,7 @@ func (s *Server) inviteMailer(ctx context.Context) (mail.Sender, bool) {
 	if !enabled {
 		return nil, false
 	}
+	cfg.Proxy = s.proxy
 	sender := s.mailSender(cfg)
 	if sender == nil {
 		return nil, false

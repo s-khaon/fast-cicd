@@ -426,6 +426,7 @@ func runServe() error {
 		return err
 	}
 	server.StartSelfReconciler(ctx)
+	server.StartDeploymentReconciler(ctx)
 
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,
@@ -478,9 +479,18 @@ func bootstrapAdmin(ctx context.Context, st store.Store, cfg config.Config, log 
 			DisplayName:  "Administrator",
 		})
 		if err != nil {
-			return err
+			// 多副本同时启动时另一个副本可能已创建；冲突后按邮箱读取，保持幂等。
+			if !errors.Is(err, store.ErrConflict) {
+				return err
+			}
+			user, err = st.GetUserByEmail(ctx, cfg.BootstrapEmail)
+			if err != nil {
+				return err
+			}
+			log.Info("bootstrap admin created by another replica", "email", user.Email)
+		} else {
+			log.Info("bootstrap admin created", "email", user.Email)
 		}
-		log.Info("bootstrap admin created", "email", user.Email)
 	} else {
 		user, err = st.GetUserByEmail(ctx, cfg.BootstrapEmail)
 		if err != nil {
@@ -506,12 +516,33 @@ func bootstrapAdmin(ctx context.Context, st store.Store, cfg config.Config, log 
 	if len(spaces) > 0 {
 		return nil
 	}
-	space, err := st.CreateSpaceWithOwner(ctx, "Personal", "personal-"+uuid.NewString()[:8], model.SpacePersonal, user.ID)
-	if err != nil {
-		return err
+	// slug 由用户 ID 推导，配合 0012 的 personal 唯一索引：多副本竞争时只有一个成功，
+	// 其他副本通过冲突分支读取已创建的空间，不会产生重复个人空间。
+	slug := "personal-" + strings.ToLower(user.ID.String()[:8])
+	for attempt := 0; attempt < 3; attempt++ {
+		space, err := st.CreateSpaceWithOwner(ctx, "Personal", slug, model.SpacePersonal, user.ID)
+		if err == nil {
+			log.Info("personal space created", "space_id", space.ID)
+			return nil
+		}
+		if !errors.Is(err, store.ErrConflict) {
+			return err
+		}
+		spaces, listErr := st.ListSpacesForUser(ctx, user.ID)
+		if listErr != nil {
+			return listErr
+		}
+		if len(spaces) > 0 {
+			log.Info("personal space already created by another replica", "space_id", spaces[0].ID)
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
-	log.Info("personal space created", "space_id", space.ID)
-	return nil
+	return errors.New("创建个人空间冲突且未找到已存在空间，请检查数据库唯一约束")
 }
 
 // runSelfUpgrade 是自升级 Job 与平台管理员授权入口。

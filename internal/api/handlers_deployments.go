@@ -171,6 +171,15 @@ func (s *Server) executeDeployment(ctx context.Context, deployment model.Deploym
 		return
 	}
 	s.deploymentTransition(runCtx, current, "", model.DeployDeploying, actor)
+	if leaseStore, ok := s.store.(deploymentLeaseStore); ok {
+		if err := leaseStore.StartDeploymentLease(runCtx, current.ID, s.instanceID, deploymentLeaseDuration); err != nil {
+			s.log.Warn("start deployment lease failed", "deployment_id", current.ID, "error", err)
+		} else {
+			leaseDone := make(chan struct{})
+			defer close(leaseDone)
+			go s.renewDeploymentLease(runCtx, leaseStore, current.ID, cancel, leaseDone)
+		}
+	}
 	s.addDeployEvent(runCtx, current.ID, "PREFLIGHT", "开始部署预检")
 
 	if s.deployDryRun {

@@ -12,6 +12,7 @@ package netguard
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -21,6 +22,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fast-cicd/fast-cicd/internal/netproxy"
 )
 
 // 错误码：稳定契约，API 层映射为可操作的提示，不包含内部地址细节。
@@ -221,9 +224,11 @@ func (r Rule) String() string {
 
 // Validator 是并发安全的出站校验器。
 type Validator struct {
-	rules    []Rule
-	resolver func(context.Context, string) ([]netip.Addr, error)
-	dial     func(context.Context, string, string) (net.Conn, error)
+	rules     []Rule
+	resolver  func(context.Context, string) ([]netip.Addr, error)
+	dial      func(context.Context, string, string) (net.Conn, error)
+	proxy     netproxy.Config
+	tlsConfig *tls.Config
 }
 
 // Option 覆盖默认解析器/拨号器，便于测试与定制。
@@ -244,6 +249,23 @@ func WithDial(fn func(context.Context, string, string) (net.Conn, error)) Option
 		if fn != nil {
 			v.dial = fn
 		}
+	}
+}
+
+// WithTLSConfig 覆盖 TLS 配置，便于测试自签证书仓库或定制 CA。
+func WithTLSConfig(cfg *tls.Config) Option {
+	return func(v *Validator) {
+		if cfg != nil {
+			v.tlsConfig = cfg
+		}
+	}
+}
+
+// WithProxy 注入控制面出网代理；目标地址仍会先经过白名单与地址校验，
+// 只有代理自身端点不做目标白名单匹配（代理由平台管理员显式配置）。
+func WithProxy(cfg netproxy.Config) Option {
+	return func(v *Validator) {
+		v.proxy = cfg
 	}
 }
 
@@ -378,20 +400,23 @@ func (v *Validator) DialContext(ctx context.Context, network, address string) (n
 	return nil, newError(CodeDialFailed, "无法连接到目标地址，请检查端口、网络与白名单")
 }
 
-// NewHTTPClient 返回拒绝重定向、禁用环境代理、使用统一拨号的客户端。
+// NewHTTPClient 返回拒绝重定向、使用统一拨号的客户端。
+// 未配置控制面代理时不读取环境代理；配置代理时目标仍需先通过 CheckURL，
+// 拨号阶段对代理端点放行、对其他地址重新解析并校验。
 func (v *Validator) NewHTTPClient(timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = defaultHTTPTimeout
 	}
+	proxyFunc := v.proxy.ProxyFunc()
 	transport := &http.Transport{
-		// 显式留空：不读取 HTTP(S)_PROXY，避免被环境代理绕过校验。
-		Proxy:                  nil,
-		DialContext:            v.DialContext,
+		Proxy:                  proxyFunc,
+		DialContext:            v.dialForTransport,
 		TLSHandshakeTimeout:    5 * time.Second,
 		ResponseHeaderTimeout:  timeout,
 		MaxResponseHeaderBytes: 1 << 20,
 		DisableKeepAlives:      true,
 		ForceAttemptHTTP2:      true,
+		TLSClientConfig:        v.tlsConfig,
 	}
 	return &http.Client{
 		Transport: transport,
@@ -401,6 +426,29 @@ func (v *Validator) NewHTTPClient(timeout time.Duration) *http.Client {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+// dialForTransport 区分“直连目标”与“连接管理员配置的代理端点”。
+func (v *Validator) dialForTransport(ctx context.Context, network, address string) (net.Conn, error) {
+	if v.isProxyEndpoint(address) {
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, network, address)
+	}
+	return v.DialContext(ctx, network, address)
+}
+
+func (v *Validator) isProxyEndpoint(address string) bool {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return false
+	}
+	candidate := net.JoinHostPort(strings.ToLower(host), port)
+	for _, endpoint := range v.proxy.ProxyEndpoints() {
+		if strings.EqualFold(endpoint, candidate) {
+			return true
+		}
+	}
+	return false
 }
 
 func portOf(u *url.URL) (int, error) {

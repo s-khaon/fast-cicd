@@ -60,7 +60,7 @@ func (s *Server) writeSourceError(w http.ResponseWriter, r *http.Request, err er
 	e := source.AsError(err)
 	status := http.StatusUnprocessableEntity
 	switch e.Code {
-	case source.CodeInvalidConfig:
+	case source.CodeInvalidConfig, source.CodeOutboundDenied:
 		status = http.StatusBadRequest
 	case source.CodePathNotFound:
 		status = http.StatusNotFound
@@ -116,7 +116,7 @@ func kubeError(code, message string) error {
 
 func (s *Server) projectSource(ctx context.Context, project model.Project, sc model.SourceConnection, user *model.User) (source.Provider, error) {
 	if project.SourceKind == model.SourceDemo {
-		return s.sourceFactory(source.Config{
+		return s.newSourceProvider(ctx, source.Config{
 			Kind:     model.SourceDemo,
 			Endpoint: "embedded://demo-node",
 			RepoRef:  "demo-node",
@@ -130,7 +130,7 @@ func (s *Server) projectSource(ctx context.Context, project model.Project, sc mo
 	if err != nil {
 		return nil, err
 	}
-	return s.sourceFactory(source.Config{
+	return s.newSourceProvider(ctx, source.Config{
 		Kind:       project.SourceKind,
 		Endpoint:   sc.Endpoint,
 		RepoRef:    project.RepoRef,
@@ -275,7 +275,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	provider, err := s.sourceFactory(source.Config{
+	provider, err := s.newSourceProvider(r.Context(), source.Config{
 		Kind:       req.SourceKind,
 		Endpoint:   strings.TrimSpace(req.Endpoint),
 		RepoRef:    strings.TrimSpace(req.RepoRef),

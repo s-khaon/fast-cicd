@@ -37,6 +37,12 @@ type fakeStore struct {
 	auditEvents     []model.AuditEvent
 	settings        map[string]model.SystemSetting
 	onboarding      map[string]model.OnboardingState
+	metricCounts    map[string]int64
+}
+
+// MetricsCounts 让 /metrics 在 fake 环境也能输出可断言的业务计数。
+func (f *fakeStore) MetricsCounts(context.Context) (map[string]int64, error) {
+	return f.metricCounts, nil
 }
 
 func (f *fakeStore) Ping(context.Context) error { return nil }

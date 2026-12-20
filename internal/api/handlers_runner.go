@@ -247,7 +247,7 @@ func (s *Server) handleRunnerSnapshot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	provider, err := s.sourceFactory(source.Config{
+	provider, err := s.newSourceProvider(r.Context(), source.Config{
 		Kind:       cfg.SourceKind,
 		Endpoint:   cfg.Endpoint,
 		RepoRef:    cfg.RepoRef,
@@ -375,7 +375,8 @@ func (s *Server) handleRunnerHeartbeat(w http.ResponseWriter, r *http.Request) {
 	cancel, err := s.store.HeartbeatBuild(r.Context(), bid, req.RunnerID, s.runnerLease)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			writeJSON(w, http.StatusOK, map[string]bool{"cancel_requested": false})
+			// 租约已过期并被回收/改派：要求旧 Runner 停止，避免继续占用构建槽位。
+			writeJSON(w, http.StatusOK, map[string]bool{"cancel_requested": true})
 			return
 		}
 		s.writeStoreError(w, r, err)
@@ -385,6 +386,7 @@ func (s *Server) handleRunnerHeartbeat(w http.ResponseWriter, r *http.Request) {
 }
 
 type runnerResult struct {
+	RunnerID    string   `json:"runner_id"`
 	Status      string   `json:"status"`
 	ErrorCode   string   `json:"error_code"`
 	ErrorDetail string   `json:"error_detail"`
@@ -433,6 +435,11 @@ func (s *Server) handleRunnerResult(w http.ResponseWriter, r *http.Request) {
 	}
 	if isTerminalBuild(build.Status) {
 		writeJSON(w, http.StatusOK, build)
+		return
+	}
+	// 租约过期后构建可能已被其他 Runner 重领；旧 Runner 的结果不能覆盖新执行。
+	if req.RunnerID != "" && build.RunnerID != "" && req.RunnerID != build.RunnerID {
+		writeError(w, r, http.StatusConflict, "BUILD_LEASE_LOST", "构建租约已失效，结果被忽略")
 		return
 	}
 

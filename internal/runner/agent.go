@@ -35,6 +35,8 @@ type Config struct {
 	RegistryInsecure bool
 	// RegistryMirrors 按 host 指定拉取镜像的镜像源，用于受限网络下的依赖拉取。
 	RegistryMirrors map[string][]string
+	// HealthAddr 是探针监听地址；为空表示不启动探针端口。
+	HealthAddr string
 }
 
 // Task 与内部 API 的任务结构一致。
@@ -58,6 +60,7 @@ type Task struct {
 }
 
 type resultPayload struct {
+	RunnerID    string   `json:"runner_id,omitempty"`
 	Status      string   `json:"status"`
 	ErrorCode   string   `json:"error_code,omitempty"`
 	ErrorDetail string   `json:"error_detail,omitempty"`
@@ -73,6 +76,7 @@ type Agent struct {
 	cfg    Config
 	log    *slog.Logger
 	client *http.Client
+	health healthState
 }
 
 // New 构造 Runner。
@@ -85,6 +89,9 @@ func New(cfg Config, log *slog.Logger) *Agent {
 	}
 	if cfg.MaxSnapshotBytes <= 0 {
 		cfg.MaxSnapshotBytes = 200 << 20
+	}
+	if cfg.HealthAddr == "" {
+		cfg.HealthAddr = ":8081"
 	}
 	return &Agent{
 		cfg:    cfg,
@@ -101,7 +108,12 @@ func (a *Agent) Run(ctx context.Context) error {
 	if err := os.MkdirAll(a.cfg.WorkDir, 0o700); err != nil {
 		return err
 	}
+	if err := a.startHealthServer(ctx); err != nil {
+		return err
+	}
 	a.log.Info("runner started", "runner_id", a.cfg.RunnerID, "control_plane", a.cfg.ControlPlaneURL)
+	a.health.ready.Store(true)
+	a.health.touch()
 	for {
 		select {
 		case <-ctx.Done():
@@ -114,6 +126,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			sleep(ctx, a.cfg.PollInterval)
 			continue
 		}
+		a.health.touch()
 		if task == nil {
 			sleep(ctx, a.cfg.PollInterval)
 			continue
@@ -414,6 +427,7 @@ func (a *Agent) heartbeat(ctx context.Context, task *Task, cancel context.Cancel
 			callCtx, c := context.WithTimeout(context.Background(), 10*time.Second)
 			resp, err := a.postJSON(callCtx, "/internal/v1/builds/"+task.BuildID+"/heartbeat", map[string]string{"runner_id": a.cfg.RunnerID})
 			if err == nil {
+				a.health.touch()
 				var out struct {
 					Cancel bool `json:"cancel_requested"`
 				}
@@ -443,6 +457,7 @@ func (a *Agent) reportSuccess(task *Task, digest string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	resp, err := a.postJSON(ctx, "/internal/v1/builds/"+task.BuildID+"/result", resultPayload{
+		RunnerID:   a.cfg.RunnerID,
 		Status:     "SUCCEEDED",
 		Digest:     digest,
 		Tags:       task.Tags,
@@ -461,6 +476,7 @@ func (a *Agent) reportFailure(ctx context.Context, task *Task, code, detail stri
 	callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	resp, err := a.postJSON(callCtx, "/internal/v1/builds/"+task.BuildID+"/result", resultPayload{
+		RunnerID:    a.cfg.RunnerID,
 		Status:      "FAILED",
 		ErrorCode:   code,
 		ErrorDetail: detail,
