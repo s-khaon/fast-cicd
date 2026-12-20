@@ -13,13 +13,13 @@ secrets:
 
 image:
   repository: registry.example.com/fast-cicd/fast-cicd
-  tag: "0.1.4"
+  tag: "0.1.5"
 
 runner:
   mode: internal
   image:
     repository: registry.example.com/fast-cicd/fast-cicd-runner
-    tag: "0.1.4"
+    tag: "0.1.5"
 
 ingress:
   enabled: true

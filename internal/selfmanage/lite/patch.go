@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 )
@@ -82,6 +83,34 @@ func UpgradeLock(d *appsv1.Deployment) string {
 	return d.Annotations[AnnotationUpgradeLock]
 }
 
+// UpgradeLockUntil 读取锁过期时间；缺失或非法时 ok=false。
+func UpgradeLockUntil(d *appsv1.Deployment) (time.Time, bool) {
+	if d == nil {
+		return time.Time{}, false
+	}
+	raw := d.Annotations[AnnotationLockUntil]
+	if raw == "" {
+		return time.Time{}, false
+	}
+	until, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return until, true
+}
+
+// LockActive 判断锁是否仍然有效；没有过期时间的旧锁按有效处理。
+func LockActive(d *appsv1.Deployment, now time.Time) bool {
+	if UpgradeLock(d) == "" {
+		return false
+	}
+	until, ok := UpgradeLockUntil(d)
+	if !ok {
+		return true
+	}
+	return now.Before(until)
+}
+
 // PreviousImages 读取旧 image 注解。
 func PreviousImages(d *appsv1.Deployment) (map[string]string, error) {
 	if d == nil {
@@ -146,10 +175,12 @@ func BuildApplyPatch(d *appsv1.Deployment, toImage, planHash, lock string) ([]by
 	if d.Annotations == nil {
 		ops = append(ops, patchOp{Op: "add", Path: "/metadata/annotations", Value: map[string]string{}})
 	}
+	lockUntil := time.Now().UTC().Add(LockTTL).Format(time.RFC3339)
 	ops = append(ops,
 		patchOp{Op: "add", Path: annotationPath(AnnotationPreviousImages), Value: previous},
 		patchOp{Op: "add", Path: annotationPath(AnnotationAppliedPlan), Value: planHash},
 		patchOp{Op: "add", Path: annotationPath(AnnotationUpgradeLock), Value: lock},
+		patchOp{Op: "add", Path: annotationPath(AnnotationLockUntil), Value: lockUntil},
 	)
 	return json.Marshal(ops)
 }
@@ -179,13 +210,23 @@ func BuildRollbackPatch(d *appsv1.Deployment, previous map[string]string) ([]byt
 	if _, ok := d.Annotations[AnnotationUpgradeLock]; ok {
 		ops = append(ops, patchOp{Op: "remove", Path: annotationPath(AnnotationUpgradeLock)})
 	}
+	if _, ok := d.Annotations[AnnotationLockUntil]; ok {
+		ops = append(ops, patchOp{Op: "remove", Path: annotationPath(AnnotationLockUntil)})
+	}
 	return json.Marshal(ops)
 }
 
-// BuildUnlockPatch 删除升级锁；成功路径保留 applied-plan 供幂等与审计。
+// BuildUnlockPatch 删除升级锁及过期时间；成功路径保留 applied-plan 供幂等与审计。
 func BuildUnlockPatch(d *appsv1.Deployment) ([]byte, error) {
-	if _, ok := d.Annotations[AnnotationUpgradeLock]; !ok {
+	ops := make([]patchOp, 0, 2)
+	if _, ok := d.Annotations[AnnotationUpgradeLock]; ok {
+		ops = append(ops, patchOp{Op: "remove", Path: annotationPath(AnnotationUpgradeLock)})
+	}
+	if _, ok := d.Annotations[AnnotationLockUntil]; ok {
+		ops = append(ops, patchOp{Op: "remove", Path: annotationPath(AnnotationLockUntil)})
+	}
+	if len(ops) == 0 {
 		return nil, nil
 	}
-	return json.Marshal([]patchOp{{Op: "remove", Path: annotationPath(AnnotationUpgradeLock)}})
+	return json.Marshal(ops)
 }

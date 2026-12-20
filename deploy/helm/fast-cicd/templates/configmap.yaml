@@ -28,4 +28,5 @@ data:
   FAST_CICD_SELF_LITE_DEPLOYMENT: {{ include "fast-cicd.selfLiteDeployment" . | quote }}
   FAST_CICD_SELF_LITE_TIMEOUT: {{ .Values.selfManagement.lite.timeout | quote }}
   FAST_CICD_SELF_LITE_REPOSITORY: {{ .Values.selfManagement.lite.repository | quote }}
+  FAST_CICD_SELF_LITE_READYZ_URL: {{ printf "http://%s.%s.svc:%v/readyz" (include "fast-cicd.fullname" .) .Release.Namespace .Values.service.port | quote }}
 {{- end }}

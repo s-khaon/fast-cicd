@@ -26,6 +26,7 @@ const (
 	AnnotationPreviousImages = "fast-cicd.io/lite-previous-images"
 	AnnotationAppliedPlan    = "fast-cicd.io/lite-applied-plan"
 	AnnotationUpgradeLock    = "fast-cicd.io/lite-upgrade-lock"
+	AnnotationLockUntil      = "fast-cicd.io/lite-upgrade-lock-until"
 
 	// Job 注解与标签。
 	AnnotationUpgradeID = "fast-cicd.io/upgrade-id"
@@ -79,11 +80,12 @@ type Plan struct {
 	ToDigest   string    `json:"to_digest"`
 	PlanHash   string    `json:"plan_hash"`
 	Timeout    string    `json:"timeout"`
+	ReadyZURL  string    `json:"readyz_url,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 }
 
 // NewPlan 校验目标镜像并生成确定性 plan hash（包含 upgrade id，避免重复计划冲突）。
-func NewPlan(id uuid.UUID, namespace, deployment, fromImage, toImage, repository string, createdAt time.Time, timeout time.Duration) (Plan, error) {
+func NewPlan(id uuid.UUID, namespace, deployment, fromImage, toImage, repository, readyzURL string, createdAt time.Time, timeout time.Duration) (Plan, error) {
 	if id == uuid.Nil {
 		return Plan{}, errors.New("upgrade id 不能为空")
 	}
@@ -119,6 +121,7 @@ func NewPlan(id uuid.UUID, namespace, deployment, fromImage, toImage, repository
 		FromDigest: "",
 		ToDigest:   toTag,
 		Timeout:    timeout.String(),
+		ReadyZURL:  strings.TrimSpace(readyzURL),
 		CreatedAt:  createdAt.UTC().Truncate(time.Microsecond),
 	}
 	if fromIsDigest {
@@ -175,6 +178,7 @@ func (p Plan) computeHash() string {
 		p.ToImage,
 		p.FromDigest,
 		p.ToDigest,
+		p.ReadyZURL,
 		strconv.FormatInt(p.CreatedAt.UnixMicro(), 10),
 	}, "|")
 	sum := sha256.Sum256([]byte(preimage))

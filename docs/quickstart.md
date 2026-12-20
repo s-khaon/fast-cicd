@@ -18,7 +18,7 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 
 ```bash
 helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
-  --version 0.1.4 \
+  --version 0.1.5 \
   --namespace fast-cicd --create-namespace \
   --set ingress.host=fast-cicd.example.com
 ```
@@ -27,10 +27,10 @@ helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
 
 ```bash
 # 1. 构建并推送镜像（只在这一步需要 Docker/BuildKit）
-docker build -t registry.example.com/fast-cicd/fast-cicd:0.1.4 .
-docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:0.1.4 .
-docker push registry.example.com/fast-cicd/fast-cicd:0.1.4
-docker push registry.example.com/fast-cicd/fast-cicd-runner:0.1.4
+docker build -t registry.example.com/fast-cicd/fast-cicd:0.1.5 .
+docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:0.1.5 .
+docker push registry.example.com/fast-cicd/fast-cicd:0.1.5
+docker push registry.example.com/fast-cicd/fast-cicd-runner:0.1.5
 
 # 2. 安装
 helm install fast-cicd ./deploy/helm/fast-cicd \
@@ -75,7 +75,7 @@ curl -fsS http://fast-cicd.example.com/api/v1/version
 ```bash
 # Helm：复用已有 Secret，不会轮换主密钥
 helm upgrade fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
-  --version 0.1.4 -n fast-cicd --reuse-values
+  --version 0.1.5 -n fast-cicd --reuse-values
 # 或本地 chart
 helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd \
   -f examples/helm/values-quickstart.yaml --reuse-values
@@ -98,7 +98,7 @@ helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd --reuse-values \
 - 私有仓库请配置 `imagePullSecrets`，chart 会把它挂到 upgrader SA，Job 也会复制当前 Deployment 的 pull secrets。
 - 只换镜像，不改副本/资源/Env/探针/Ingress；结构变更仍用 Helm。
 - 失败会自动把两个 image 换回旧值；`kubectl -n fast-cicd logs job/<job-name>` 可看 Job 日志。
-- **若仍从 0.1.2 首次升级，必须先执行一次 `helm install/upgrade`**；从 0.1.3 起可直接在页面自升级到 0.1.4。
+- **0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.5；0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。
 - **Helm 升级会覆盖镜像**：每次 `helm upgrade` 后 image 会回到 chart values，需要在页面重新应用期望 digest。
 - 非平台管理员访问 `/api/v1/self/*` 返回 403；授权：
 

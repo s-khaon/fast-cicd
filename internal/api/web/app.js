@@ -1643,12 +1643,14 @@ function renderPlatform() {
       </div>
     </div>`;
 
-  const warn = notice("warn", "本页只替换 migrate 与 control-plane 两个 image，不改副本/资源/Env/探针/Ingress；结构变更请用 Helm。注意：Helm 升级会覆盖镜像。若仍从 0.1.2 首次升级，必须先执行一次 helm install/upgrade；0.1.3 起可在页面自升级到 0.1.4。");
+  const warn = notice("warn", "本页只替换 migrate 与 control-plane 两个 image，不改副本/资源/Env/探针/Ingress；结构变更请用 Helm。注意：Helm 升级会覆盖镜像。0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 helm upgrade 到 0.1.4。");
+  const securityWarn = notice("warn", "安全边界：dispatcher 的 create jobs 仍是高权限，可间接运行任意镜像/引用 SA 或 Secret；生产请启用 PSA restricted、准入策略（jobPolicy）、NetworkPolicy，并对 create jobs 做审计告警。当前没有独立 audience 的 projected token。");
 
   const planForm = `<div class="card">
       <div class="card-head"><div><div class="card-title">新版本</div><div class="card-sub">只接受同仓库 digest：${esc(info.repository || "repo")}@sha256:&lt;64hex&gt;</div></div></div>
       <div class="card-body">
         ${warn}
+        ${securityWarn}
         <form class="stack-form" data-form="self-plan">
           <label class="field">目标镜像 digest
             <input name="image" class="input mono" placeholder="${esc(info.repository || "registry/repo")}@sha256:..." autocomplete="off" required ${canPlan ? "" : "disabled"}>

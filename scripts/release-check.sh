@@ -77,7 +77,7 @@ if command -v helm >/dev/null 2>&1; then
     && info "helm template 通过" || err "helm template 失败"
 
   # P1-lite 渲染断言：关闭时零残留；开启时 upgrader SA 继承 imagePullSecrets；
-  # 自定义 deployment 时 Job/SA 使用同一后缀。
+  # namespace/deployment 只允许留空或等于实际值，其他值必须 fail。
   off_render="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0)"
   if printf '%s' "${off_render}" | grep -q 'self-dispatch\|self-upgrader'; then
     err "selfManagement.lite=false 仍渲染了自升级对象"
@@ -98,13 +98,37 @@ if command -v helm >/dev/null 2>&1; then
   else
     err "upgrader SA 未继承 imagePullSecrets"
   fi
-  custom_render="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0 \
+  if helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0 \
     --set selfManagement.lite.enabled=true \
-    --set selfManagement.lite.deployment=custom-fast-cicd)"
-  if printf '%s' "${custom_render}" | grep -q 'name: custom-fast-cicd-self-upgrader'; then
-    info "自定义 deployment 的 upgrader SA 命名一致"
+    --set selfManagement.lite.namespace=fast-cicd >/dev/null 2>&1; then
+    info "lite.namespace 等于安装 namespace 时允许"
   else
-    err "自定义 deployment 的 upgrader SA 命名不一致"
+    err "lite.namespace 等于安装 namespace 时不应失败"
+  fi
+  if ns_out="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0 \
+    --set selfManagement.lite.enabled=true \
+    --set selfManagement.lite.namespace=other-ns 2>&1)"; then
+    err "lite.namespace 与安装 namespace 不同时必须失败"
+  elif printf '%s' "${ns_out}" | grep -q 'must be empty or equal'; then
+    info "lite.namespace 不同时 chart fail"
+  else
+    err "lite.namespace fail 信息不明确"
+  fi
+  if helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0 \
+    --set selfManagement.lite.enabled=true \
+    --set selfManagement.lite.deployment=fast-cicd >/dev/null 2>&1; then
+    info "lite.deployment 等于 fullname 时允许"
+  else
+    err "lite.deployment 等于 fullname 时不应失败"
+  fi
+  if dep_out="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0 \
+    --set selfManagement.lite.enabled=true \
+    --set selfManagement.lite.deployment=custom-fast-cicd 2>&1)"; then
+    err "lite.deployment 不等于 fullname 时必须失败"
+  elif printf '%s' "${dep_out}" | grep -q 'must be empty or equal'; then
+    info "lite.deployment 不同时 chart fail"
+  else
+    err "lite.deployment fail 信息不明确"
   fi
 else
   warn "未安装 helm，跳过 chart 校验"

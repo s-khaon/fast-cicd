@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -69,6 +70,7 @@ type Config struct {
 	SelfLiteDeployment string
 	SelfLiteTimeout    time.Duration
 	SelfLiteRepository string
+	SelfLiteReadyzURL  string
 }
 
 // Load 读取并校验环境变量。getenv 便于测试注入。
@@ -106,6 +108,9 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if raw := strings.TrimSpace(getenv("FAST_CICD_SELF_LITE_REPOSITORY")); raw != "" {
 		cfg.SelfLiteRepository = raw
+	}
+	if raw := strings.TrimSpace(getenv("FAST_CICD_SELF_LITE_READYZ_URL")); raw != "" {
+		cfg.SelfLiteReadyzURL = raw
 	}
 	if cfg.Addr == "" {
 		cfg.Addr = defaultAddr
@@ -238,8 +243,8 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if v := strings.TrimSpace(getenv("FAST_CICD_SELF_LITE_TIMEOUT")); v != "" {
 		d, err := time.ParseDuration(v)
-		if err != nil || d < 5*time.Minute || d > 25*time.Minute {
-			return Config{}, errors.New("FAST_CICD_SELF_LITE_TIMEOUT 必须在 5m 到 25m 之间（Job activeDeadline 为 30m）")
+		if err != nil || d < 5*time.Minute || d > 45*time.Minute {
+			return Config{}, errors.New("FAST_CICD_SELF_LITE_TIMEOUT 必须在 5m 到 45m 之间（Job activeDeadline = timeout + 5m，上限 60m）")
 		}
 		cfg.SelfLiteTimeout = d
 	}
@@ -252,6 +257,12 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 		if !validDNSLabel(cfg.SelfLiteDeployment) {
 			return Config{}, errors.New("FAST_CICD_SELF_LITE_DEPLOYMENT 不是合法 Deployment 名")
+		}
+		if cfg.SelfLiteReadyzURL != "" {
+			u, err := url.Parse(cfg.SelfLiteReadyzURL)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return Config{}, errors.New("FAST_CICD_SELF_LITE_READYZ_URL 必须是 http(s) URL")
+			}
 		}
 	}
 

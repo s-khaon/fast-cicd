@@ -1,0 +1,39 @@
+{{- if and .Values.selfManagement.lite.enabled .Values.selfManagement.lite.jobPolicy.enabled }}
+# SPDX-License-Identifier: Apache-2.0
+# 可选护栏：只允许带 self-image-upgrader 标签的 Job 使用 upgrader SA。
+# 需要 K8s 1.30+ / 支持 ValidatingAdmissionPolicy 的 K3s；不支持时保持 jobPolicy.enabled=false。
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ printf "%s-%s-self-upgrade-job" (include "fast-cicd.fullname" .) .Release.Namespace | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "fast-cicd.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["jobs"]
+  validations:
+    - expression: 'object.spec.template.spec.serviceAccountName == "{{ include "fast-cicd.selfUpgraderServiceAccountName" . }}"'
+      message: "self-upgrade Job 只能使用 upgrader ServiceAccount"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ printf "%s-%s-self-upgrade-job" (include "fast-cicd.fullname" .) .Release.Namespace | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "fast-cicd.labels" . | nindent 4 }}
+spec:
+  policyName: {{ printf "%s-%s-self-upgrade-job" (include "fast-cicd.fullname" .) .Release.Namespace | trunc 63 | trimSuffix "-" }}
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+    objectSelector:
+      matchLabels:
+        app.kubernetes.io/component: self-image-upgrader
+{{- end }}

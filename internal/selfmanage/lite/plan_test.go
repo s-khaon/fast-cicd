@@ -20,7 +20,7 @@ const (
 func TestNewPlanValid(t *testing.T) {
 	id := uuid.New()
 	now := time.Date(2026, 12, 20, 10, 0, 0, 123456000, time.UTC)
-	plan, err := NewPlan(id, "fast-cicd", "fast-cicd", testFrom, testTo, testRepo, now, 20*time.Minute)
+	plan, err := NewPlan(id, "fast-cicd", "fast-cicd", testFrom, testTo, testRepo, "", now, 20*time.Minute)
 	if err != nil {
 		t.Fatalf("NewPlan: %v", err)
 	}
@@ -47,7 +47,7 @@ func TestNewPlanValid(t *testing.T) {
 }
 
 func TestNewPlanRejectsBareTag(t *testing.T) {
-	_, err := NewPlan(uuid.New(), "ns", "dep", testFrom, testRepo+":v0.1.3", testRepo, time.Now(), 20*time.Minute)
+	_, err := NewPlan(uuid.New(), "ns", "dep", testFrom, testRepo+":v0.1.3", testRepo, "", time.Now(), 20*time.Minute)
 	if err == nil || !strings.Contains(err.Error(), ErrInvalidImage) {
 		t.Fatalf("err = %v, want INVALID_IMAGE", err)
 	}
@@ -55,7 +55,7 @@ func TestNewPlanRejectsBareTag(t *testing.T) {
 
 func TestNewPlanRejectsCrossRepository(t *testing.T) {
 	other := "docker.io/evil/fast-cicd@" + testDigest
-	_, err := NewPlan(uuid.New(), "ns", "dep", testFrom, other, testRepo, time.Now(), 20*time.Minute)
+	_, err := NewPlan(uuid.New(), "ns", "dep", testFrom, other, testRepo, "", time.Now(), 20*time.Minute)
 	if err == nil || !strings.Contains(err.Error(), ErrCrossRepository) {
 		t.Fatalf("err = %v, want CROSS_REPOSITORY", err)
 	}
@@ -63,7 +63,7 @@ func TestNewPlanRejectsCrossRepository(t *testing.T) {
 
 func TestNewPlanRejectsMalformedDigest(t *testing.T) {
 	for _, digest := range []string{"sha256:abc", "sha256:" + strings.Repeat("Z", 64), "md5:" + strings.Repeat("a", 64)} {
-		if _, err := NewPlan(uuid.New(), "ns", "dep", testFrom, testRepo+"@"+digest, testRepo, time.Now(), 20*time.Minute); err == nil {
+		if _, err := NewPlan(uuid.New(), "ns", "dep", testFrom, testRepo+"@"+digest, testRepo, "", time.Now(), 20*time.Minute); err == nil {
 			t.Fatalf("digest %q should be rejected", digest)
 		}
 	}
@@ -71,11 +71,11 @@ func TestNewPlanRejectsMalformedDigest(t *testing.T) {
 
 func TestPlanHashChangesWithUpgradeID(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	a, err := NewPlan(uuid.New(), "ns", "dep", testFrom, testTo, testRepo, now, 20*time.Minute)
+	a, err := NewPlan(uuid.New(), "ns", "dep", testFrom, testTo, testRepo, "", now, 20*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := NewPlan(uuid.New(), "ns", "dep", testFrom, testTo, testRepo, now, 20*time.Minute)
+	b, err := NewPlan(uuid.New(), "ns", "dep", testFrom, testTo, testRepo, "", now, 20*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestPlanHashChangesWithUpgradeID(t *testing.T) {
 }
 
 func TestParsePlanRejectsUnknownField(t *testing.T) {
-	plan, err := NewPlan(uuid.New(), "ns", "dep", testFrom, testTo, testRepo, time.Now(), 20*time.Minute)
+	plan, err := NewPlan(uuid.New(), "ns", "dep", testFrom, testTo, testRepo, "", time.Now(), 20*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}

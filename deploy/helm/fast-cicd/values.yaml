@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# fast-cicd v0.1.4 默认 values。所有密钥为空时由 Helm 首次安装生成并复用。
+# fast-cicd v0.1.5 默认 values。所有密钥为空时由 Helm 首次安装生成并复用。
 
 image:
   repository: ghcr.io/fast-cicd/fast-cicd
@@ -154,15 +154,20 @@ serviceAccount:
 
 # P1-lite 平台镜像自升级：Helm 仍拥有 Deployment/Service/Ingress/ConfigMap/SA/RBAC/Secret/PG。
 # 开启后控制面只获得“创建/查询 Job”的 dispatcher 权限；Job 内 upgrader 仅能 patch 两个 image。
-# 关闭时渲染结果与 v0.1.2 完全一致。
+# 关闭时不渲染自升级对象；主 SA Role 已移除未使用的 secrets 读权限。
 selfManagement:
   lite:
     enabled: false
     # 只允许把镜像换成同仓库的 digest，拒绝跨仓库与裸 tag。
     # 留空时从当前 control-plane 镜像推导；跨仓库仍会被拒绝。
     repository: ""
-    # 留空时使用 .Release.Namespace / fullname。
+    # 必须留空或等于安装 namespace；P1-lite 只支持同 namespace，其他值会被 chart 拒绝。
     namespace: ""
+    # 必须留空或等于实际 Deployment 名（fullname）；P1-lite 只支持 chart 自身的 Deployment。
     deployment: ""
-    # Job 内 rollout 等待上限；超时后自动回滚。
+    # Job 内 rollout 等待上限；Job activeDeadlineSeconds = timeout + 5m（30m–60m）。
     timeout: 20m
+    # 可选：限制本 namespace 内自升级 Job 只能使用 upgrader SA。
+    # 需要集群支持 ValidatingAdmissionPolicy（K8s 1.30+ / 较新 K3s）；不支持时请保持 false。
+    jobPolicy:
+      enabled: false

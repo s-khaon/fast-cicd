@@ -23,10 +23,14 @@ const (
 	// UpgraderServiceAccountSuffix 与 Helm 中 upgrader SA 命名保持一致。
 	UpgraderServiceAccountSuffix = "-self-upgrader"
 
-	jobActiveDeadline = int64(1800)
-	jobTTLAfterFinish = int32(86400)
-	jobBackoffLimit   = int32(2)
-	maxPlanEnvBytes   = 32 * 1024
+	jobMinActiveDeadline = int64(1800)
+	jobMaxActiveDeadline = int64(3600)
+	jobTTLAfterFinish    = int32(86400)
+	jobBackoffLimit      = int32(2)
+	maxPlanEnvBytes      = 32 * 1024
+
+	// LockTTL 必须覆盖 Job 最长 activeDeadline（60m）并留出回滚余量。
+	LockTTL = 75 * time.Minute
 )
 
 // BuildJob 构造只读部署、只 patch 两个 image 的升级 Job。
@@ -59,7 +63,7 @@ func BuildJob(upgraderImage string, plan Plan, pullSecrets []corev1.LocalObjectR
 	allowEscalation := false
 	readOnlyRoot := true
 
-	deadline := jobActiveDeadline
+	deadline := JobActiveDeadline(plan)
 	ttl := jobTTLAfterFinish
 	backoff := jobBackoffLimit
 
@@ -126,9 +130,29 @@ func BuildJob(upgraderImage string, plan Plan, pullSecrets []corev1.LocalObjectR
 	}, nil
 }
 
-// JobReadyzURL 返回控制面 Service 的就绪检查地址；默认 Service 与 Deployment 同名。
+// JobActiveDeadline 返回 Job 的 activeDeadlineSeconds：timeout + 5m，限制在 30m–60m。
+func JobActiveDeadline(plan Plan) int64 {
+	seconds := int64((PlanTimeoutOrDefault(plan) + 5*time.Minute).Seconds())
+	if seconds < jobMinActiveDeadline {
+		return jobMinActiveDeadline
+	}
+	if seconds > jobMaxActiveDeadline {
+		return jobMaxActiveDeadline
+	}
+	return seconds
+}
+
+// JobReadyzURL 返回控制面 Service 的就绪检查地址；默认 Service 与 Deployment 同名、80 端口。
 func JobReadyzURL(namespace, deployment string) string {
 	return fmt.Sprintf("http://%s.%s.svc/readyz", deployment, namespace)
+}
+
+// PlanReadyzURL 优先使用计划中的 readyz_url，兼容旧计划的默认 80 端口。
+func PlanReadyzURL(plan Plan) string {
+	if plan.ReadyZURL != "" {
+		return plan.ReadyZURL
+	}
+	return JobReadyzURL(plan.Namespace, plan.Deployment)
 }
 
 // PlanTimeoutOrDefault 返回计划的 rollout 超时。

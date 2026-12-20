@@ -70,7 +70,7 @@ func Run(ctx context.Context, opts RunOptions) Result {
 	}
 	readyz := opts.ReadyZ
 	if readyz == nil {
-		readyz = defaultReadyz(JobReadyzURL(plan.Namespace, plan.Deployment))
+		readyz = defaultReadyz(PlanReadyzURL(plan))
 	}
 
 	d, err := opts.Client.AppsV1().Deployments(plan.Namespace).Get(ctx, plan.Deployment, metav1.GetOptions{})
@@ -79,8 +79,9 @@ func Run(ctx context.Context, opts RunOptions) Result {
 		return Result{ErrorCode: ErrPreconditionChanged, Message: "读取 Deployment 失败: " + err.Error(), ExitCode: ExitPrecondition}
 	}
 
-	// 幂等：Job 重跑时若目标计划已应用。
-	if AppliedPlan(d) == plan.PlanHash {
+	// 幂等：目标计划已应用且两个 image 仍是目标值。
+	// Helm upgrade 可能重置 image 但保留 applied-plan 注解，此时不能误报成功。
+	if AppliedPlan(d) == plan.PlanHash && BothImagesEqual(d, plan.ToImage) {
 		log.Info("plan already applied, checking health")
 		if rolloutHealthy(d) {
 			if err := readyzWithRetry(ctx, readyz, poll, 30*time.Second); err == nil {
@@ -107,7 +108,10 @@ func Run(ctx context.Context, opts RunOptions) Result {
 		}
 	}
 	if lock := UpgradeLock(d); lock != "" && lock != JobName(plan.PlanHash) {
-		return Result{ErrorCode: ErrPreconditionChanged, Message: "Deployment 已有升级锁: " + lock, ExitCode: ExitPrecondition}
+		if LockActive(d, time.Now()) {
+			return Result{ErrorCode: ErrPreconditionChanged, Message: "Deployment 已有升级锁: " + lock, ExitCode: ExitPrecondition}
+		}
+		log.Warn("ignoring expired upgrade lock", "lock", lock)
 	}
 
 	applied, err := applyWithRetry(ctx, opts.Client, plan, log)
@@ -147,7 +151,7 @@ func applyWithRetry(ctx context.Context, client kubernetes.Interface, plan Plan,
 		if err != nil {
 			return nil, err
 		}
-		if AppliedPlan(d) == plan.PlanHash {
+		if AppliedPlan(d) == plan.PlanHash && BothImagesEqual(d, plan.ToImage) {
 			return d, nil
 		}
 		if !BothImagesEqual(d, plan.FromImage) {

@@ -83,6 +83,7 @@ type Server struct {
 	selfDeployment string
 	selfTimeout    time.Duration
 	selfRepository string
+	selfReadyzURL  string
 	selfPlanTTL    time.Duration
 }
 
@@ -152,6 +153,7 @@ func New(cfg config.Config, st store.Store, log *slog.Logger, build BuildInfo) (
 		selfDeployment: cfg.SelfLiteDeployment,
 		selfTimeout:    cfg.SelfLiteTimeout,
 		selfRepository: cfg.SelfLiteRepository,
+		selfReadyzURL:  cfg.SelfLiteReadyzURL,
 		selfPlanTTL:    cfg.PlanTTL,
 	}
 	srv.enableSelfClient()

@@ -82,8 +82,8 @@ func TestBuildApplyPatchOnlyImagesAndAnnotations(t *testing.T) {
 	if replaces != 2 {
 		t.Fatalf("replace 数量 = %d，应为 2", replaces)
 	}
-	if annotationAdds != 3 {
-		t.Fatalf("注解 add 数量 = %d，应为 3", annotationAdds)
+	if annotationAdds != 4 {
+		t.Fatalf("注解 add 数量 = %d，应为 4（含 lock-until）", annotationAdds)
 	}
 	for _, forbidden := range []string{"replicas", "resources", "env", "volumeMounts", "livenessProbe", "serviceAccountName"} {
 		if strings.Contains(string(raw), forbidden) {
@@ -118,6 +118,7 @@ func TestBuildRollbackPatch(t *testing.T) {
 	d.Annotations = map[string]string{
 		AnnotationAppliedPlan: strings.Repeat("c", 64),
 		AnnotationUpgradeLock: "job",
+		AnnotationLockUntil:   "2030-01-01T00:00:00Z",
 	}
 	raw, err := BuildRollbackPatch(d, map[string]string{"migrate": testFrom, "control-plane": testFrom})
 	if err != nil {
@@ -138,11 +139,30 @@ func TestBuildRollbackPatch(t *testing.T) {
 			removes++
 		}
 	}
-	if replaces != 2 || removes != 2 {
-		t.Fatalf("replaces=%d removes=%d", replaces, removes)
+	if replaces != 2 || removes != 3 {
+		t.Fatalf("replaces=%d removes=%d，应为 2/3（applied-plan 与两个锁注解）", replaces, removes)
 	}
 	if !strings.Contains(string(raw), AnnotationPreviousImages) {
 		// 回滚不应改写 previous-images 注解。
+	}
+}
+
+func TestBuildUnlockPatchRemovesBothLockAnnotations(t *testing.T) {
+	d := testDeployment()
+	d.Annotations = map[string]string{
+		AnnotationUpgradeLock: "job",
+		AnnotationLockUntil:   "2030-01-01T00:00:00Z",
+	}
+	raw, err := BuildUnlockPatch(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ops []patchOp
+	if err := json.Unmarshal(raw, &ops); err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 2 {
+		t.Fatalf("unlock ops = %+v", ops)
 	}
 }
 

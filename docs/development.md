@@ -134,8 +134,9 @@ export FAST_CICD_DEPLOY_POLL=2s        # 轮询间隔（500ms–30s）
 export FAST_CICD_SELF_LITE_ENABLED=false
 export FAST_CICD_SELF_LITE_NAMESPACE=fast-cicd
 export FAST_CICD_SELF_LITE_DEPLOYMENT=fast-cicd
-export FAST_CICD_SELF_LITE_TIMEOUT=20m          # 5m–25m
+export FAST_CICD_SELF_LITE_TIMEOUT=20m          # 5m–45m；Job activeDeadline = timeout + 5m（30m–60m）
 export FAST_CICD_SELF_LITE_REPOSITORY=   # 留空从当前 control-plane 镜像推导；跨仓库会被拒绝
+export FAST_CICD_SELF_LITE_READYZ_URL=   # 留空用 http://<deployment>.<ns>.svc/readyz；非 80 端口请显式配置
 ```
 
 `lite` 包的 fake clientset 测试覆盖成功、迁移失败、ImagePullBackOff、rollout 超时、回滚失败与幂等重跑；`self-upgrade image` 在 Pod 外会以 `NOT_IN_CLUSTER` 明确拒绝。

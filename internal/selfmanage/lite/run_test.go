@@ -6,6 +6,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -205,6 +208,111 @@ func TestRunRollbackFailure(t *testing.T) {
 	res := runPlan(t, cs, 150*time.Millisecond)
 	if res.ExitCode != ExitRollbackFailed || res.ErrorCode != ErrRollbackFailed {
 		t.Fatalf("result = %+v", res)
+	}
+}
+
+func TestRunIgnoresExpiredLock(t *testing.T) {
+	d := fakeDeployment()
+	d.Annotations = map[string]string{
+		AnnotationUpgradeLock: "other-job",
+		AnnotationLockUntil:   time.Now().Add(-time.Minute).UTC().Format(time.RFC3339),
+	}
+	cs := fake.NewSimpleClientset(d)
+	plan := testPlan(t)
+	markHealthyWhen(t, cs, plan.ToImage)
+	res := Run(context.Background(), RunOptions{
+		Client: cs, Plan: plan, Poll: 5 * time.Millisecond, Timeout: 2 * time.Second,
+		ReadyZ: func(context.Context) error { return nil },
+	})
+	if res.ExitCode != ExitSuccess {
+		t.Fatalf("过期锁应被忽略: %+v", res)
+	}
+}
+
+func TestRunBlocksActiveLock(t *testing.T) {
+	d := fakeDeployment()
+	d.Annotations = map[string]string{
+		AnnotationUpgradeLock: "other-job",
+		AnnotationLockUntil:   time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+	}
+	cs := fake.NewSimpleClientset(d)
+	res := Run(context.Background(), RunOptions{
+		Client: cs, Plan: testPlan(t), Poll: 5 * time.Millisecond, Timeout: time.Second,
+		ReadyZ: func(context.Context) error { return nil },
+	})
+	if res.ExitCode != ExitPrecondition {
+		t.Fatalf("有效锁应阻止升级: %+v", res)
+	}
+}
+
+func TestRunAppliedPlanButImageResetIsNotSuccess(t *testing.T) {
+	plan := testPlan(t)
+	d := fakeDeployment()
+	d.Spec.Template.Spec.InitContainers[0].Image = testRepo + ":v9.9.9"
+	d.Spec.Template.Spec.Containers[0].Image = testRepo + ":v9.9.9"
+	healthyStatus(d, 1)
+	d.Annotations = map[string]string{AnnotationAppliedPlan: plan.PlanHash}
+	cs := fake.NewSimpleClientset(d)
+	res := Run(context.Background(), RunOptions{
+		Client: cs, Plan: plan, Poll: 5 * time.Millisecond, Timeout: time.Second,
+		ReadyZ: func(context.Context) error { return nil },
+	})
+	if res.ExitCode != ExitPrecondition {
+		t.Fatalf("镜像已重置时不能误报成功: %+v", res)
+	}
+}
+
+func TestRunReappliesAfterHelmReset(t *testing.T) {
+	plan := testPlan(t)
+	d := fakeDeployment()
+	healthyStatus(d, 1)
+	d.Annotations = map[string]string{
+		AnnotationAppliedPlan:    plan.PlanHash,
+		AnnotationPreviousImages: `{"migrate":"` + testFrom + `","control-plane":"` + testFrom + `"}`,
+	}
+	cs := fake.NewSimpleClientset(d)
+	markHealthyWhen(t, cs, plan.ToImage)
+	res := Run(context.Background(), RunOptions{
+		Client: cs, Plan: plan, Poll: 5 * time.Millisecond, Timeout: 2 * time.Second,
+		ReadyZ: func(context.Context) error { return nil },
+	})
+	if res.ExitCode != ExitSuccess {
+		t.Fatalf("Helm 重置后应重新应用: %+v", res)
+	}
+	got, _ := cs.AppsV1().Deployments("fast-cicd").Get(context.Background(), "fast-cicd", metav1.GetOptions{})
+	if !BothImagesEqual(got, plan.ToImage) {
+		t.Fatalf("images = %+v", got.Spec.Template.Spec)
+	}
+}
+
+func TestRunUsesPlanReadyzURL(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	plan := testPlan(t)
+	plan.ReadyZURL = srv.URL + "/readyz"
+	// ReadyZ 为空时 Run 必须走 plan.readyz_url。
+	plan.PlanHash = plan.ComputeHash()
+
+	d := fakeDeployment()
+	d.Spec.Template.Spec.InitContainers[0].Image = plan.ToImage
+	d.Spec.Template.Spec.Containers[0].Image = plan.ToImage
+	healthyStatus(d, 1)
+	d.Annotations = map[string]string{AnnotationAppliedPlan: plan.PlanHash}
+	cs := fake.NewSimpleClientset(d)
+
+	res := Run(context.Background(), RunOptions{
+		Client: cs, Plan: plan, Poll: 5 * time.Millisecond, Timeout: time.Second,
+	})
+	if res.ExitCode != ExitSuccess {
+		t.Fatalf("result = %+v", res)
+	}
+	if hits.Load() == 0 {
+		t.Fatal("应请求 plan.readyz_url")
 	}
 }
 

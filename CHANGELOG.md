@@ -5,6 +5,27 @@
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-20
+
+按 K3s 运维验证报告加固自升级护栏、超时、readyz 与锁恢复。
+
+### Fixed
+
+- `selfManagement.lite.namespace` 只允许留空或等于安装 namespace，其他值由 chart `fail`；RBAC 统一使用 `selfLiteNamespace`。
+- `selfManagement.lite.deployment` 只允许留空或等于 chart Deployment 名；不再接受导致 404 的自定义目标。
+- 文案明确：0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4。
+- 控制面主 SA Role 移除未使用的 `secrets` 读权限；文档承认 `create jobs` 的提权边界，并提供可选 `jobPolicy` ValidatingAdmissionPolicy。
+- Job `activeDeadlineSeconds = timeout + 5m`（30m–60m），timeout 恢复 5m–45m。
+- 新增 `FAST_CICD_SELF_LITE_READYZ_URL`，chart 注入 `http://<fullname>.<ns>.svc:<service.port>/readyz`；Plan 携带 `readyz_url`。
+- 升级锁新增 `lite-upgrade-lock-until`，过期锁自动忽略，unlock/回滚同时清理两个注解。
+- 幂等成功分支要求两个 image 仍等于目标镜像，避免 Helm 重置后重放旧 Job 误报成功。
+
+### Notes
+
+- 控制面仍使用 dispatcher SA 的默认挂载 token，不是独立 audience 的 projected token；权限集中在控制面进程。
+- ValidatingAdmissionPolicy 需要 K8s 1.30+，K3s 不支持时保持 `selfManagement.lite.jobPolicy.enabled=false`。
+- 真实 K3s 的私有镜像拉取、RBAC、rollout/回滚与锁过期仍需现场验证。
+
 ## [0.1.4] - 2026-12-20
 
 修复真实 K3s 上私有镜像与默认仓库的两个问题。

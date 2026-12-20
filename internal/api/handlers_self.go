@@ -142,7 +142,7 @@ func (s *Server) handleSelfPlan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	plan, err := lite.NewPlan(uuid.New(), s.selfNamespace, s.selfDeployment, migrate,
-		strings.TrimSpace(req.Image), repository, s.now(), s.selfTimeout)
+		strings.TrimSpace(req.Image), repository, s.selfReadyzURL, s.now(), s.selfTimeout)
 	if err != nil {
 		status, code := selfValidationStatus(err)
 		writeError(w, r, status, code, err.Error())
@@ -246,6 +246,7 @@ func (s *Server) handleSelfConfirm(w http.ResponseWriter, r *http.Request) {
 		ToDigest:   upgrade.ToDigest,
 		PlanHash:   upgrade.PlanHash,
 		Timeout:    s.selfTimeout.String(),
+		ReadyZURL:  s.selfReadyzURL,
 		CreatedAt:  upgrade.CreatedAt,
 	}
 	if err := plan.Validate(); err != nil {

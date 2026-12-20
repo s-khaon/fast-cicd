@@ -144,6 +144,23 @@ func TestSelfLiteDefaultsDisabled(t *testing.T) {
 	}
 }
 
+func TestSelfLiteReadyzURLValidation(t *testing.T) {
+	env := validEnv()
+	env["FAST_CICD_SELF_LITE_ENABLED"] = "true"
+	env["FAST_CICD_SELF_LITE_READYZ_URL"] = "http://fast-cicd.fast-cicd.svc:8080/readyz"
+	if _, err := load(env); err != nil {
+		t.Fatalf("合法 readyz URL 应通过: %v", err)
+	}
+	for _, bad := range []string{"fast-cicd.fast-cicd.svc/readyz", "ftp://example.com/readyz"} {
+		env := validEnv()
+		env["FAST_CICD_SELF_LITE_ENABLED"] = "true"
+		env["FAST_CICD_SELF_LITE_READYZ_URL"] = bad
+		if _, err := load(env); err == nil {
+			t.Fatalf("readyz URL %q 应被拒绝", bad)
+		}
+	}
+}
+
 func TestSelfLiteEnabledWithoutRepository(t *testing.T) {
 	env := validEnv()
 	env["FAST_CICD_SELF_LITE_ENABLED"] = "true"
