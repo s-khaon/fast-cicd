@@ -419,7 +419,7 @@ function pager(key, total, page, size) {
 }
 
 function table(headers, rows, empty = "暂无数据", dense = false) {
-  const head = headers.map((h) => (typeof h === "string" ? `<th scope="col">${h}</th>` : `<th scope="col" class="${h.cls || ""}">${h.label}</th>`)).join("");
+  const head = headers.map((h) => (typeof h === "string" ? h : `<th scope="col" class="${h.cls || ""}">${h.label}</th>`)).join("");
   const body = rows.length
     ? rows.map((cells) => `<tr>${cells.join("")}</tr>`).join("")
     : `<tr><td colspan="${headers.length}">${esc(empty)}</td></tr>`;
@@ -427,7 +427,7 @@ function table(headers, rows, empty = "暂无数据", dense = false) {
 }
 
 function td(content, cls = "") { return `<td class="${cls}">${content}</td>`; }
-function th(label, cls = "") { return `<th class="${cls}">${label}</th>`; }
+function th(label, cls = "") { return `<th scope="col" class="${cls}">${label}</th>`; }
 
 function pageHead(title, sub, actions = "") {
   return `<div class="page-head">
