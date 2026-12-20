@@ -58,7 +58,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token := s.sessions.Issue(user.ID.String(), s.now().Unix())
+	s.setSessionCookie(w, user.ID.String())
+	s.auditAs(r, &user.ID, nil, "auth.login", "user", user.ID.String(), "SUCCESS")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":       user,
+		"expires_at": s.now().Add(s.cfg.SessionTTL).UTC(),
+	})
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, userID string) {
+	token := s.sessions.Issue(userID, s.now().Unix())
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
 		Value:    token,
@@ -67,11 +76,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Secure:   s.cfg.CookieSecure,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(s.cfg.SessionTTL.Seconds()),
-	})
-	s.auditAs(r, &user.ID, nil, "auth.login", "user", user.ID.String(), "SUCCESS")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"user":       user,
-		"expires_at": s.now().Add(s.cfg.SessionTTL).UTC(),
 	})
 }
 
@@ -179,8 +183,8 @@ func (s *Server) handleAddMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := strings.ToLower(strings.TrimSpace(req.Email))
-	if email == "" {
-		writeError(w, r, http.StatusBadRequest, CodeValidation, "邮箱不能为空")
+	if email == "" || len(email) > 254 || !strings.Contains(email, "@") {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "邮箱不能为空且必须合法")
 		return
 	}
 	if req.Role != model.RoleOwner && req.Role != model.RoleMember && req.Role != model.RoleViewer {
@@ -188,21 +192,61 @@ func (s *Server) handleAddMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	targetUser, err := s.store.GetUserByEmail(r.Context(), email)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, r, http.StatusNotFound, CodeNotFound, "该邮箱尚未注册，M0 不支持邀请")
+	if err == nil {
+		member, addErr := s.store.AddMember(r.Context(), sid, targetUser.ID, req.Role)
+		if addErr != nil {
+			if errors.Is(addErr, store.ErrConflict) {
+				writeError(w, r, http.StatusConflict, CodeAlreadyMember, "该用户已经是空间成员")
+				return
+			}
+			s.writeStoreError(w, r, addErr)
 			return
 		}
+		s.audit(r, &sid, "member.added", "membership", targetUser.ID.String(), "SUCCESS")
+		writeJSON(w, http.StatusCreated, map[string]any{"status": "added", "member": member})
+		return
+	}
+	if !errors.Is(err, store.ErrNotFound) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	member, err := s.store.AddMember(r.Context(), sid, targetUser.ID, req.Role)
+
+	// 未注册邮箱：创建邀请。邀请角色禁止 owner，避免通过邮件提升为空间所有者。
+	if req.Role == model.RoleOwner {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "owner 角色只能直接添加已注册用户，邀请仅支持 member 或 viewer")
+		return
+	}
+	token, tokenHash, err := newInviteToken()
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	s.audit(r, &sid, "member.add", "membership", targetUser.ID.String(), "SUCCESS")
-	writeJSON(w, http.StatusCreated, member)
+	user := userFrom(r.Context())
+	inv, err := s.store.CreateInvitation(r.Context(), model.Invitation{
+		SpaceID:   sid,
+		Email:     email,
+		Role:      req.Role,
+		TokenHash: tokenHash,
+		InvitedBy: user.ID,
+		ExpiresAt: s.now().Add(inviteTTL),
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrInvitationAlreadyExists) || errors.Is(err, store.ErrConflict) {
+			writeError(w, r, http.StatusConflict, CodeInvitationAlreadyExists, "该邮箱已有未结束的邀请（可能已过期），请在邀请列表撤销或直接重发")
+			return
+		}
+		s.writeInvitationError(w, r, err)
+		return
+	}
+	s.audit(r, &sid, "invitation.created", "invitation", inv.ID.String(), "SUCCESS")
+	inviteURL := s.inviteURL(r, token)
+	emailSent := s.sendInviteEmail(r, inv, inviteURL)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"status":     "invited",
+		"invitation": inv,
+		"invite_url": inviteURL,
+		"email_sent": emailSent,
+	})
 }
 
 func makeSlug(name string) string {

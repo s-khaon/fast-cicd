@@ -25,6 +25,7 @@ import (
 	"github.com/fast-cicd/fast-cicd/internal/crypto"
 	"github.com/fast-cicd/fast-cicd/internal/deploy"
 	"github.com/fast-cicd/fast-cicd/internal/kube"
+	"github.com/fast-cicd/fast-cicd/internal/mail"
 	"github.com/fast-cicd/fast-cicd/internal/model"
 	"github.com/fast-cicd/fast-cicd/internal/source"
 	"github.com/fast-cicd/fast-cicd/internal/store"
@@ -36,6 +37,7 @@ var consoleAssets embed.FS
 const (
 	sessionCookie = "fc_session"
 	maxBodyBytes  = 1 << 20
+	inviteTTL     = 72 * time.Hour
 )
 
 type ctxKey int
@@ -53,14 +55,17 @@ type BuildInfo struct {
 
 // Server 聚合 HTTP 依赖。
 type Server struct {
-	cfg      config.Config
-	store    store.Store
-	sessions *auth.SessionManager
-	enc      *crypto.Encryptor
-	log      *slog.Logger
-	build    BuildInfo
-	now      func() time.Time
-	probe    func(context.Context, kube.AuthPayload, string) (*kube.Result, error)
+	cfg       config.Config
+	store     store.Store
+	sessions  *auth.SessionManager
+	enc       *crypto.Encryptor
+	log       *slog.Logger
+	build     BuildInfo
+	now       func() time.Time
+	probe     func(context.Context, kube.AuthPayload, string) (*kube.Result, error)
+	mailer    mail.Sender
+	publicURL string
+	limiter   *ipRateLimiter
 
 	sourceFactory func(source.Config) (source.Provider, error)
 	maxSnapshot   int64
@@ -120,14 +125,24 @@ func New(cfg config.Config, st store.Store, log *slog.Logger, build BuildInfo) (
 		cfg.DeployPoll = 2 * time.Second
 	}
 	srv := &Server{
-		cfg:      cfg,
-		store:    st,
-		sessions: sessions,
-		enc:      enc,
-		log:      log,
-		build:    build,
-		now:      time.Now,
-		probe:    kube.Probe,
+		cfg:       cfg,
+		store:     st,
+		sessions:  sessions,
+		enc:       enc,
+		log:       log,
+		build:     build,
+		now:       time.Now,
+		probe:     kube.Probe,
+		publicURL: cfg.PublicURL,
+		limiter:   newIPRateLimiter(),
+		mailer: mail.New(mail.Config{
+			Host:     cfg.SMTPHost,
+			Port:     cfg.SMTPPort,
+			Username: cfg.SMTPUsername,
+			Password: cfg.SMTPPassword,
+			From:     cfg.SMTPFrom,
+			TLS:      cfg.SMTPTLS,
+		}),
 
 		sourceFactory: source.New,
 		maxSnapshot:   cfg.MaxSnapshotSize,
@@ -205,6 +220,9 @@ func (s *Server) Handler() http.Handler {
 		r.Use(s.requireJSON)
 		r.Get("/version", s.handleVersion)
 		r.Post("/auth/login", s.handleLogin)
+		r.With(s.rateLimit("register", 10, time.Minute)).Post("/auth/register", s.handleRegister)
+		r.With(s.rateLimit("invite-view", 60, time.Minute)).Get("/invitations/{token}", s.handleGetInvitation)
+		r.With(s.rateLimit("invite-accept", 20, time.Minute), s.requireAuth).Post("/invitations/{token}/accept", s.handleAcceptInvitation)
 
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireAuth)
@@ -216,7 +234,10 @@ func (s *Server) Handler() http.Handler {
 
 			r.Route("/spaces/{sid}", func(r chi.Router) {
 				r.With(s.requireRole(model.RoleViewer)).Get("/members", s.handleListMembers)
-				r.With(s.requireRole(model.RoleOwner)).Post("/members", s.handleAddMember)
+				r.With(s.requireRole(model.RoleOwner), s.rateLimit("member-add", 30, time.Minute)).Post("/members", s.handleAddMember)
+				r.With(s.requireRole(model.RoleOwner)).Get("/invitations", s.handleListInvitations)
+				r.With(s.requireRole(model.RoleOwner)).Delete("/invitations/{iid}", s.handleRevokeInvitation)
+				r.With(s.requireRole(model.RoleOwner), s.rateLimit("invite-resend", 30, time.Minute)).Post("/invitations/{iid}/resend", s.handleResendInvitation)
 
 				r.With(s.requireRole(model.RoleMember)).Get("/credentials", s.handleListCredentials)
 				r.With(s.requireRole(model.RoleOwner)).Post("/credentials", s.handleCreateCredential)
@@ -321,10 +342,15 @@ func (s *Server) accessLog(next http.Handler) http.Handler {
 		if u := userFrom(r.Context()); u != nil {
 			actor = u.ID.String()
 		}
+		// 邀请 token 属于一次性凭证，访问日志只保留路由模板。
+		path := r.URL.Path
+		if strings.HasPrefix(path, "/api/v1/invitations/") {
+			path = "/api/v1/invitations/{token}"
+		}
 		s.log.Info("http request",
 			"request_id", middleware.GetReqID(r.Context()),
 			"method", r.Method,
-			"path", r.URL.Path,
+			"path", path,
 			"status", ww.Status(),
 			"bytes", ww.BytesWritten(),
 			"duration_ms", time.Since(start).Milliseconds(),

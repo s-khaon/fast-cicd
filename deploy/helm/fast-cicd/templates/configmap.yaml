@@ -7,6 +7,7 @@ metadata:
   labels:
     {{- include "fast-cicd.labels" . | nindent 4 }}
 data:
+{{- $smtp := .Values.config.smtp | default dict }}
   FAST_CICD_ADDR: {{ .Values.config.addr | quote }}
   FAST_CICD_LOG_LEVEL: {{ .Values.config.logLevel | quote }}
   FAST_CICD_COOKIE_SECURE: {{ .Values.config.cookieSecure | quote }}
@@ -22,6 +23,12 @@ data:
   FAST_CICD_DEPLOY_TIMEOUT: {{ .Values.config.deployTimeout | quote }}
   FAST_CICD_DEPLOY_POLL: {{ .Values.config.deployPoll | quote }}
   FAST_CICD_DEPLOY_DRY_RUN: {{ .Values.config.deployDryRun | quote }}
+  FAST_CICD_PUBLIC_URL: {{ .Values.config.publicURL | default "" | quote }}
+  FAST_CICD_SMTP_HOST: {{ $smtp.host | default "" | quote }}
+  FAST_CICD_SMTP_PORT: {{ $smtp.port | default 587 | quote }}
+  FAST_CICD_SMTP_USERNAME: {{ $smtp.username | default "" | quote }}
+  FAST_CICD_SMTP_FROM: {{ $smtp.from | default "" | quote }}
+  FAST_CICD_SMTP_TLS: {{ if hasKey $smtp "tls" }}{{ $smtp.tls | quote }}{{ else }}"true"{{ end }}
 {{- $lite := include "fast-cicd.selfLite" . | fromYaml }}
 {{- if $lite.enabled }}
   FAST_CICD_SELF_LITE_ENABLED: "true"

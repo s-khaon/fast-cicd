@@ -71,6 +71,15 @@ type Config struct {
 	SelfLiteTimeout    time.Duration
 	SelfLiteRepository string
 	SelfLiteReadyzURL  string
+
+	// 成员邀请：PublicURL 用于生成邀请链接；SMTP 未配置时只返回链接。
+	PublicURL    string
+	SMTPHost     string
+	SMTPPort     int
+	SMTPUsername string
+	SMTPPassword string
+	SMTPFrom     string
+	SMTPTLS      bool
 }
 
 // Load 读取并校验环境变量。getenv 便于测试注入。
@@ -99,6 +108,13 @@ func Load(getenv func(string) string) (Config, error) {
 		SelfLiteDeployment: defaultSelfLiteDeployment,
 		SelfLiteTimeout:    defaultSelfLiteTimeout,
 		SelfLiteRepository: defaultSelfLiteRepository,
+		PublicURL:          strings.TrimRight(strings.TrimSpace(getenv("FAST_CICD_PUBLIC_URL")), "/"),
+		SMTPHost:           strings.TrimSpace(getenv("FAST_CICD_SMTP_HOST")),
+		SMTPPort:           587,
+		SMTPUsername:       strings.TrimSpace(getenv("FAST_CICD_SMTP_USERNAME")),
+		SMTPPassword:       getenv("FAST_CICD_SMTP_PASSWORD"),
+		SMTPFrom:           strings.TrimSpace(getenv("FAST_CICD_SMTP_FROM")),
+		SMTPTLS:            true,
 	}
 	if raw := strings.TrimSpace(getenv("FAST_CICD_SELF_LITE_NAMESPACE")); raw != "" {
 		cfg.SelfLiteNamespace = raw
@@ -248,6 +264,32 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 		cfg.SelfLiteTimeout = d
 	}
+	if cfg.PublicURL != "" {
+		u, err := url.Parse(cfg.PublicURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return Config{}, errors.New("FAST_CICD_PUBLIC_URL 必须是 http(s) URL")
+		}
+	}
+	if v := strings.TrimSpace(getenv("FAST_CICD_SMTP_PORT")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 65535 {
+			return Config{}, errors.New("FAST_CICD_SMTP_PORT 必须是 1-65535 的整数")
+		}
+		cfg.SMTPPort = n
+	}
+	if v := strings.TrimSpace(getenv("FAST_CICD_SMTP_TLS")); v != "" {
+		cfg.SMTPTLS = v == "true" || v == "1"
+	}
+	if cfg.SMTPHost != "" && cfg.SMTPFrom == "" {
+		return Config{}, errors.New("配置 FAST_CICD_SMTP_HOST 时必须同时配置 FAST_CICD_SMTP_FROM")
+	}
+	if cfg.SMTPFrom != "" && !strings.Contains(cfg.SMTPFrom, "@") {
+		return Config{}, errors.New("FAST_CICD_SMTP_FROM 不是合法邮箱")
+	}
+	if (cfg.SMTPUsername == "") != (cfg.SMTPPassword == "") {
+		return Config{}, errors.New("FAST_CICD_SMTP_USERNAME 与 FAST_CICD_SMTP_PASSWORD 必须同时配置")
+	}
+
 	if cfg.SelfLiteEnabled {
 		if err := validateSelfLiteRepository(cfg.SelfLiteRepository); err != nil {
 			return Config{}, err

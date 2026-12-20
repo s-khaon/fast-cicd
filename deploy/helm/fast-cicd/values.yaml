@@ -38,10 +38,21 @@ config:
   deployPoll: 2s
   # M3 部署：dry-run 不访问集群，直接标记成功，只用于演示或缺少集群的环境。
   deployDryRun: false
+  # 对外访问地址，用于生成邀请链接；留空时按请求 Host/协议推导。
+  # 生产建议显式设置，例如 https://fast-cicd.example.com。
+  publicURL: ""
+  # 成员邀请邮件（可选）。host/from 都为空表示不启用 SMTP，只返回邀请链接。
+  smtp:
+    host: ""
+    port: 587
+    username: ""
+    from: ""
+    # true 时使用 STARTTLS（465 端口使用隐式 TLS）。
+    tls: true
 
 secrets:
   # 使用已有 Secret 时，需包含 key：master-key、session-secret、bootstrap-password、runner-token、database-url；
-  # 如启用云端 AI，可选包含 ai-api-key。
+  # 如启用云端 AI，可选包含 ai-api-key；如启用 SMTP，可选包含 smtp-password。
   existingSecret: ""
   # 32 字节主密钥的 base64；留空自动生成
   masterKey: ""
@@ -53,6 +64,8 @@ secrets:
   runnerToken: ""
   # 云端 AI 网关密钥；留空表示不注入，禁止写入 values 提交到仓库。
   aiApiKey: ""
+  # SMTP 密码；留空表示不注入（无认证或使用已有 Secret）。禁止提交真实密码。
+  smtpPassword: ""
 
 postgres:
   enabled: true
