@@ -4,14 +4,14 @@
 
 image:
   repository: registry.example.com/fast-cicd/fast-cicd
-  tag: "v0.1.7"
+  tag: "v0.1.8"
   pullPolicy: IfNotPresent
 
 runner:
   mode: internal
   image:
     repository: registry.example.com/fast-cicd/fast-cicd-runner
-    tag: "v0.1.7"
+    tag: "v0.1.8"
   env:
     httpProxy: http://proxy.example.com:3128
     httpsProxy: http://proxy.example.com:3128

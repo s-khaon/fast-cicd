@@ -18,28 +18,28 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 
 ```bash
 helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
-  --version 0.1.7 \
+  --version 0.1.8 \
   --namespace fast-cicd --create-namespace \
   --set ingress.host=fast-cicd.example.com
 ```
 
-默认镜像 tag 为 `v0.1.7`（`image.tag` / `runner.image.tag` 留空时取 `v<appVersion>`，与 release 推送的 `vX.Y.Z` 一致）。使用自建仓库或自定义版本时显式覆盖：
+默认镜像 tag 为 `v0.1.8`（`image.tag` / `runner.image.tag` 留空时取 `v<appVersion>`，与 release 推送的 `vX.Y.Z` 一致）。使用自建仓库或自定义版本时显式覆盖：
 
 ```bash
 helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
-  --version 0.1.7 -n fast-cicd --create-namespace \
-  --set image.repository=registry.example.com/fast-cicd/fast-cicd --set image.tag=v0.1.7 \
-  --set runner.image.repository=registry.example.com/fast-cicd/fast-cicd-runner --set runner.image.tag=v0.1.7
+  --version 0.1.8 -n fast-cicd --create-namespace \
+  --set image.repository=registry.example.com/fast-cicd/fast-cicd --set image.tag=v0.1.8 \
+  --set runner.image.repository=registry.example.com/fast-cicd/fast-cicd-runner --set runner.image.tag=v0.1.8
 ```
 
 ## 方式 B：本地 Helm chart（当前仓库）
 
 ```bash
 # 1. 构建并推送镜像（只在这一步需要 Docker/BuildKit）
-docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.7 .
-docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:v0.1.7 .
-docker push registry.example.com/fast-cicd/fast-cicd:v0.1.7
-docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.7
+docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.8 .
+docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:v0.1.8 .
+docker push registry.example.com/fast-cicd/fast-cicd:v0.1.8
+docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.8
 
 # 2. 安装
 helm install fast-cicd ./deploy/helm/fast-cicd \
@@ -48,7 +48,7 @@ helm install fast-cicd ./deploy/helm/fast-cicd \
   --set ingress.host=fast-cicd.example.com
 ```
 
-本地 chart 默认 tag 同为 `v0.1.7`；镜像地址或版本不同时用 `--set image.repository` / `--set image.tag` / `--set runner.image.repository` / `--set runner.image.tag` 覆盖。
+本地 chart 默认 tag 同为 `v0.1.8`；镜像地址或版本不同时用 `--set image.repository` / `--set image.tag` / `--set runner.image.repository` / `--set runner.image.tag` 覆盖。
 
 ## 方式 C：kustomize 离线
 
@@ -86,7 +86,7 @@ curl -fsS http://fast-cicd.example.com/api/v1/version
 ```bash
 # Helm：复用已有 Secret，不会轮换主密钥
 helm upgrade fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
-  --version 0.1.7 -n fast-cicd --reuse-values
+  --version 0.1.8 -n fast-cicd --reuse-values
 # 或本地 chart
 helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd \
   -f examples/helm/values-quickstart.yaml --reuse-values
@@ -115,7 +115,7 @@ helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd --reuse-values \
 - 私有仓库请配置 `imagePullSecrets`，chart 会把它挂到 upgrader SA，Job 也会复制当前 Deployment 的 pull secrets。
 - 只换镜像，不改副本/资源/Env/探针/Ingress；结构变更仍用 Helm。
 - 失败会自动把两个 image 换回旧值；`kubectl -n fast-cicd logs job/<job-name>` 可看 Job 日志。
-- **0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.7；0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。
+- **0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.8；0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。
 - **Helm 升级会覆盖镜像**：每次 `helm upgrade` 后 image 会回到 chart values，需要在页面重新应用期望 digest。
 - 非平台管理员访问 `/api/v1/self/*` 返回 403；授权：
 

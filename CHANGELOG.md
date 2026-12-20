@@ -5,6 +5,23 @@
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-20
+
+把成员邀请、运行期系统配置与 v3 引导层带上控制台，并让 chart 默认镜像 tag 与本版本 release 对齐。
+
+### Added
+
+- **空间邀请**（`0007_invitations.sql`）：owner 输入邮箱即可邀请尚未注册的成员，生成 72 小时有效、单次使用的链接邀请；被邀请人打开链接登录或注册（邮箱须与邀请一致）后接受邀请成为 `member` / `viewer`。支持撤销与重发，列表展示待处理邀请；已启用 SMTP 时自动发信，未启用时只返回邀请链接供复制。数据库只保存 token 的 SHA-256 哈希。
+- **系统配置页**（`0008_system_settings.sql`）：平台管理员在「设置与审计 → 系统配置」（`#/settings/system`）维护 `publicURL`、SMTP 邮件、AI 网关与运行限制（构建/部署超时等），保存后立即生效，无需重启控制面或修改 Helm values。读取顺序为 DB > 环境变量/Helm 种子 > 默认值；secret 类字段以 AES-GCM 加密落库且只写不读（API 仅返回是否已配置），并提供「发送测试邮件」。读写均写审计，只记录 key 与结果，不记录 value。
+- **v3 引导 P0**（`0009_onboarding_demo.sql`）：控制台新增快速开始路径、GitHub / GitLab / SSH 三类凭证向导（含连通性探测与推荐值）、内置 `demo-node` 示例来源、可随时打开的帮助层，以及按目标环境推荐的表单默认值；引导进度由凭证/项目/构建/部署数据推导，仅显式跳过或完成写入 `onboarding_state`。
+- `scripts/release-check.sh` 的默认镜像 tag 断言与文档：默认渲染的控制面/Runner 镜像必须为 `:v<version>`，显式 `image.tag` / `runner.image.tag` 仍可覆盖，显式写 `vX.Y.Z` 时不重复加 `v` 前缀。
+
+### Notes
+
+- 升级前请先备份数据库。`0007`–`0009` 迁移为单向变更（新增 `invitation`、`system_setting`、`onboarding_state` 及相关表），回滚应用版本不会撤销已执行的迁移。
+- 升级后在「系统配置」页确认 SMTP 与 `publicURL`：页面值优先于环境变量/Helm seeds，未确认前可继续使用原有环境变量。
+- chart 默认镜像 tag 现在是 `v0.1.8`（`image.tag` / `runner.image.tag` 留空时取 `v<appVersion>`）；使用自建仓库或固定版本时显式覆盖。
+
 ## [0.1.7] - 2026-12-20
 
 修复 chart 默认镜像 tag 与 release 产物不一致，并让 release 流水线同时产出控制面与 Runner 的多架构镜像。
@@ -134,6 +151,7 @@
 - 未修改任何 API、数据模型、迁移或部署/回滚逻辑。
 
 [Unreleased]: https://github.com/s-khaon/fast-cicd/compare/v0.1.6...HEAD
+[0.1.8]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.8
 [0.1.6]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.6
 [0.1.5]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.5
 [0.1.4]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.4
