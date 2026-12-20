@@ -97,7 +97,7 @@ async function api(path, options = {}) {
   if (text) {
     try { data = JSON.parse(text); } catch { data = { raw: text }; }
   }
-  if (res.status === 401) {
+  if (res.status === 401 && !options.silentAuth) {
     showLogin();
     throw new Error("登录已过期，请重新登录");
   }
@@ -118,6 +118,7 @@ const state = {
   targets: [],
   projects: [],
   members: [],
+  invitations: [],
   audit: [],
   errors: {},
   details: {},
@@ -143,6 +144,7 @@ const state = {
   selfError: "",
   selfTimer: null,
   selfCountdown: null,
+  invite: null,
 };
 
 function listState(key) {
@@ -197,12 +199,14 @@ function showLogin() {
   cleanupView();
   state.user = null;
   $("#app-panel").hidden = true;
+  $("#invite-panel").hidden = true;
   $("#login-panel").hidden = false;
   $("#login-password").value = "";
 }
 
 function showApp() {
   $("#login-panel").hidden = true;
+  $("#invite-panel").hidden = true;
   $("#app-panel").hidden = false;
 }
 
@@ -269,31 +273,25 @@ async function loadBase() {
   if (!state.space) return;
   const sid = state.space.id;
   state.errors = {};
-  const results = await Promise.allSettled([
-    api(`/spaces/${sid}/credentials`),
-    api(`/spaces/${sid}/targets`),
-    api(`/spaces/${sid}/projects`),
-    api(`/spaces/${sid}/members`),
-    api(`/spaces/${sid}/audit-events?limit=20`),
-  ]);
-  const names = ["credentials", "targets", "projects", "members", "audit"];
-  const setters = [
-    (v) => { state.creds = v.items || []; },
-    (v) => { state.targets = v.items || []; },
-    (v) => { state.projects = v.items || []; },
-    (v) => { state.members = v.items || []; },
-    (v) => { state.audit = v.items || []; },
+  const tasks = [
+    { name: "credentials", request: api(`/spaces/${sid}/credentials`), reset: () => { state.creds = []; }, set: (v) => { state.creds = v.items || []; } },
+    { name: "targets", request: api(`/spaces/${sid}/targets`), reset: () => { state.targets = []; }, set: (v) => { state.targets = v.items || []; } },
+    { name: "projects", request: api(`/spaces/${sid}/projects`), reset: () => { state.projects = []; }, set: (v) => { state.projects = v.items || []; } },
+    { name: "members", request: api(`/spaces/${sid}/members`), reset: () => { state.members = []; }, set: (v) => { state.members = v.items || []; } },
+    { name: "audit", request: api(`/spaces/${sid}/audit-events?limit=20`), reset: () => { state.audit = []; }, set: (v) => { state.audit = v.items || []; } },
   ];
+  if (state.space.role === "owner") {
+    tasks.push({ name: "invitations", request: api(`/spaces/${sid}/invitations`), reset: () => { state.invitations = []; }, set: (v) => { state.invitations = v.items || []; } });
+  } else {
+    state.invitations = [];
+  }
+  const results = await Promise.allSettled(tasks.map((task) => task.request));
   results.forEach((result, index) => {
     if (result.status === "fulfilled") {
-      setters[index](result.value);
+      tasks[index].set(result.value);
     } else {
-      state.errors[names[index]] = result.reason.message;
-      if (names[index] === "credentials") state.creds = [];
-      if (names[index] === "targets") state.targets = [];
-      if (names[index] === "projects") state.projects = [];
-      if (names[index] === "members") state.members = [];
-      if (names[index] === "audit") state.audit = [];
+      state.errors[tasks[index].name] = result.reason.message;
+      tasks[index].reset();
     }
   });
 }
@@ -329,6 +327,7 @@ function parseRoute() {
     return { name: "deployment", id: second, query };
   }
   if (first === "deploy") return { name: "deploy", query };
+  if (first === "invite" && second) return { name: "invite", token: second, query };
   if (first === "resources") return { name: "resources", tab: second || "credentials", query };
   if (first === "settings") return { name: "settings", tab: second || "members", query };
   return { name: "overview", unknown: true, query };
@@ -380,6 +379,10 @@ async function route() {
   if (parsed.unknown) {
     history.replaceState(null, "", "#/overview");
     parsed = { name: "overview", query: new URLSearchParams() };
+  }
+  if (parsed.name === "invite") {
+    await openInvite(parsed.token);
+    return;
   }
   if (!state.user) return;
   state.route = parsed;
@@ -1474,6 +1477,12 @@ function renderSettings(route) {
   return `${head}${tabs}<div class="stack" data-tab-panel>${body}</div>`;
 }
 
+function inviteStatusBadge(status) {
+  const tone = { pending: "info", accepted: "ok", expired: "warn", revoked: "muted" }[status] || "muted";
+  const label = { pending: "待接受", accepted: "已接受", expired: "已过期", revoked: "已撤销" }[status] || status;
+  return `<span class="badge ${tone}">${esc(label)}</span>`;
+}
+
 function renderMembers() {
   const owner = state.space && state.space.role === "owner";
   const rows = state.members.map((member) => [
@@ -1481,18 +1490,39 @@ function renderMembers() {
     td(`<span class="badge ${member.role === "owner" ? "ai" : "outline"}">${esc(member.role)}</span>`),
     td(esc(fmtTime(member.created_at)), "col-optional"),
   ]);
-  const form = owner ? `<form class="inline-form" data-form="member">
-      <label class="field grow">邮箱<input name="email" type="email" placeholder="member@example.com" required></label>
-      <label class="field">角色<select name="role"><option value="member">member</option><option value="viewer">viewer</option><option value="owner">owner</option></select></label>
-      <button class="btn primary" type="submit">添加成员</button>
-    </form>
-    <p class="hint">只支持添加已注册用户；邀请未注册用户（未开放）。</p>`
-    : notice("warn", "只有 owner 可以添加成员。");
-  return `<div class="card">
-      <div class="card-head"><div><div class="card-title">成员</div><div class="card-sub">共 ${state.members.length} 人</div></div><div class="right"><span class="badge outline">${esc(state.space ? state.space.role : "")}</span></div></div>
+  const inviteRows = state.invitations.map((invite) => {
+    const actionable = invite.status === "pending" || invite.status === "expired";
+    return [
+      td(`<span class="cell-title">${esc(invite.email)}</span><div class="cell-sub">邀请人 ${esc(invite.invited_by_name || "—")}</div>`),
+      td(`<span class="badge outline">${esc(invite.role)}</span>`),
+      td(inviteStatusBadge(invite.status)),
+      td(esc(fmtTime(invite.expires_at)), "col-optional"),
+      td(esc(fmtTime(invite.last_sent_at)), "col-optional"),
+      td(`<div class="actions">${actionable ? `<button class="btn sm" type="button" data-action="resend-invite" data-id="${invite.id}">重发</button><button class="btn sm danger" type="button" data-action="revoke-invite" data-id="${invite.id}">撤销</button>` : `<span class="hint">—</span>`}</div>`, "right"),
+    ];
+  });
+  const headAction = owner
+    ? `<button class="btn primary" type="button" data-action="member-drawer">添加成员</button>`
+    : `<span class="badge outline">${esc(state.space ? state.space.role : "")}</span>`;
+  const invites = owner ? `<div class="card">
+      <div class="card-head">
+        <div><div class="card-title">成员邀请</div><div class="card-sub">有效期 72 小时，单次使用；链接只在创建或重发时显示一次</div></div>
+        <div class="right"><span class="badge outline">${state.invitations.length} 条</span></div>
+      </div>
+      <div class="card-body tight">
+        ${state.errors.invitations ? notice("warn", "邀请列表加载失败：" + esc(state.errors.invitations)) : ""}
+        ${table([th("邮箱"), th("角色"), th("状态"), th("过期时间", "col-optional"), th("最近发送", "col-optional"), th("", "right")], inviteRows, "暂无邀请记录。未注册邮箱会在这里生成待接受邀请。")}
+      </div>
+      <div class="card-body"><p class="hint">未配置 SMTP 时不会发信，请复制邀请链接通过安全渠道发送；被邀请人必须使用同一邮箱登录或注册。</p></div>
+    </div>` : "";
+  return `<div class="stack">
+    <div class="card">
+      <div class="card-head"><div><div class="card-title">成员</div><div class="card-sub">共 ${state.members.length} 人</div></div><div class="right">${headAction}</div></div>
       <div class="card-body tight">${table([th("成员"), th("角色"), th("加入时间", "col-optional")], rows, "暂无成员信息。")}</div>
-      <div class="card-body">${form}</div>
-    </div>`;
+      ${owner ? "" : `<div class="card-body">${notice("warn", "只有 owner 可以添加成员或管理邀请。")}</div>`}
+    </div>
+    ${invites}
+  </div>`;
 }
 
 function renderRunners() {
@@ -2109,14 +2139,95 @@ function parseArgs(raw) {
   return out;
 }
 
+function openMemberModal() {
+  openModal("添加成员", `
+    <form id="member-form" data-form="member" class="stack-form">
+      <label class="field">邮箱<input name="email" type="email" placeholder="member@example.com" autocomplete="off" required></label>
+      <label class="field">角色<select name="role">
+        <option value="member">member</option>
+        <option value="viewer">viewer</option>
+        <option value="owner">owner（仅限已注册用户）</option>
+      </select></label>
+      <p class="hint">已注册邮箱会直接加入空间；未注册邮箱会创建 72 小时有效、单次使用的邀请。邀请角色不能是 owner。</p>
+    </form>`, `
+    <button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn primary" type="submit" form="member-form">提交</button>`);
+}
+
+async function copyInviteLink(url) {
+  if (!url) return;
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(url);
+    } else {
+      const input = document.createElement("textarea");
+      input.value = url;
+      input.className = "clipboard-helper";
+      document.body.append(input);
+      input.select();
+      const ok = document.execCommand("copy");
+      input.remove();
+      if (!ok) throw new Error("copy failed");
+    }
+    toast("邀请链接已复制", "ok");
+  } catch {
+    toast("复制失败，请手动选择链接复制", "err");
+  }
+}
+
+function showInviteResult(data, title = "邀请已创建") {
+  const link = data.invite_url || "";
+  const mail = data.email_sent
+    ? notice("ok", "邀请邮件已发送。")
+    : notice("warn", "未配置 SMTP，未发送邮件。请复制下方链接，通过安全渠道发送给被邀请人。");
+  openModal(title, `
+    <div class="stack">
+      ${mail}
+      <label class="field">邀请链接（仅显示一次）
+        <input id="invite-link" type="text" readonly value="${esc(link)}">
+      </label>
+      <p class="hint">链接 72 小时内有效、只能使用一次；重发会立即使旧链接失效。被邀请人的登录/注册邮箱必须与 ${esc(data.invitation ? data.invitation.email : "邀请邮箱")} 一致。</p>
+    </div>`, `
+    <button class="btn" type="button" data-action="close-modal">关闭</button>
+    <button class="btn primary" type="button" data-action="copy-invite" data-url="${esc(link)}">复制邀请链接</button>`);
+}
+
 async function submitMember(form) {
-  await api(`/spaces/${state.space.id}/members`, {
+  const data = await api(`/spaces/${state.space.id}/members`, {
     method: "POST",
     body: { email: form.email.value.trim(), role: form.role.value },
   });
-  toast("成员已添加", "ok");
+  closeModal();
   await loadBase();
   renderCurrent();
+  if (data && data.status === "invited") {
+    toast("邀请已创建", "ok");
+    showInviteResult(data);
+    return;
+  }
+  toast("成员已加入", "ok");
+}
+
+function confirmRevokeInvite(id) {
+  openModal("撤销邀请", `<p>撤销后该邀请链接立即失效，被邀请人将无法再接受。已加入的成员不受影响。</p>`, `
+    <button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn danger" type="button" data-action="do-revoke-invite" data-id="${esc(id)}">确认撤销</button>`);
+}
+
+async function revokeInvite(id) {
+  await api(`/spaces/${state.space.id}/invitations/${id}`, { method: "DELETE", body: {} });
+  closeModal();
+  toast("邀请已撤销", "ok");
+  await loadBase();
+  renderCurrent();
+}
+
+async function resendInvite(id) {
+  const data = await api(`/spaces/${state.space.id}/invitations/${id}/resend`, { method: "POST", body: {} });
+  await loadBase();
+  renderCurrent();
+  toast("邀请已重发，旧链接已失效", "ok");
+  showInviteResult(data, "邀请已重发");
 }
 
 async function submitSpace(form) {
@@ -2708,6 +2819,15 @@ async function handleAction(action, element) {
     case "delete-target": confirmDeleteTarget(element.dataset.id); break;
     case "do-delete-target": await deleteTarget(element.dataset.id); break;
     case "self-abort": await abortSelfUpgrade(element.dataset.id); break;
+    case "member-drawer": openMemberModal(); break;
+    case "copy-invite": await copyInviteLink(element.dataset.url); break;
+    case "revoke-invite": confirmRevokeInvite(element.dataset.id); break;
+    case "do-revoke-invite": await revokeInvite(element.dataset.id); break;
+    case "resend-invite": await resendInvite(element.dataset.id); break;
+    case "invite-accept": await acceptInvitation(); break;
+    case "invite-switch-account": await switchInviteAccount(); break;
+    case "invite-enter": await enterConsole(); break;
+    case "invite-refresh": await openInvite(state.invite ? state.invite.token : ""); break;
     default: break;
   }
 }
@@ -2745,6 +2865,8 @@ async function onSubmit(event) {
     else if (kind === "space") await submitSpace(form);
     else if (kind === "self-plan") await submitSelfPlan(form);
     else if (kind === "self-confirm") await submitSelfConfirm(form);
+    else if (kind === "invite-login") await submitInviteLogin(form);
+    else if (kind === "invite-register") await submitInviteRegister(form);
   } catch (err) {
     showApiError(err);
   } finally {
@@ -2820,6 +2942,195 @@ function onKeydown(event) {
   closeNav();
 }
 
+// ---------- 邀请接受页 ----------
+function inviteSummary(data) {
+  return `<div class="summary-list">
+    <div class="summary-row"><b>空间</b><span>${esc(data.space ? data.space.name : "—")}</span></div>
+    <div class="summary-row"><b>角色</b><span><span class="badge outline">${esc(data.role)}</span></span></div>
+    <div class="summary-row"><b>邀请人</b><span>${esc(data.invited_by || "—")}</span></div>
+    <div class="summary-row"><b>被邀请邮箱</b><span class="mono">${esc(data.email_masked)}</span></div>
+    <div class="summary-row"><b>有效期至</b><span>${esc(fmtTime(data.expires_at))}</span></div>
+  </div>`;
+}
+
+function inviteLoginForm() {
+  return `<div class="form-section-title">已有账号：登录后接受</div>
+    <form data-form="invite-login" class="login-form">
+      <label class="field"><span class="label">邮箱</span><input name="email" type="email" autocomplete="username" placeholder="必须与邀请邮箱一致" required></label>
+      <label class="field"><span class="label">密码</span><input name="password" type="password" autocomplete="current-password" required></label>
+      <button class="btn primary block" type="submit">登录并继续</button>
+    </form>`;
+}
+
+function inviteRegisterForm() {
+  return `<div class="form-section-title">首次使用：用邀请邮箱注册</div>
+    <form data-form="invite-register" class="login-form">
+      <label class="field"><span class="label">邮箱</span><input name="email" type="email" autocomplete="username" placeholder="必须与邀请邮箱一致" required></label>
+      <label class="field"><span class="label">显示名称</span><input name="display_name" autocomplete="nickname" placeholder="可留空"></label>
+      <label class="field"><span class="label">设置密码</span><input name="password" type="password" autocomplete="new-password" minlength="8" placeholder="至少 8 个字符" required></label>
+      <button class="btn primary block" type="submit">注册并接受邀请</button>
+    </form>
+    <p class="hint">注册仅在有效邀请下开放，邮箱必须与邀请一致；不会创建未受邀账号。</p>`;
+}
+
+function renderInvite() {
+  const card = $("#invite-card");
+  if (!card || !state.invite) return;
+  const { data, error, user, acceptError } = state.invite;
+  if (error) {
+    card.innerHTML = `<span class="badge err">邀请不可用</span>
+      <h2>无法打开邀请</h2>
+      <p class="sub">${esc(error.message || "邀请链接无效。")}</p>
+      ${error.code ? `<p class="hint">错误码：<span class="mono">${esc(error.code)}</span></p>` : ""}
+      <div class="form-actions"><a class="btn" href="#/overview">返回登录</a></div>`;
+    return;
+  }
+  if (!data) {
+    card.innerHTML = `<span class="badge ai">成员邀请</span><h2>正在加载邀请…</h2><p class="sub">请稍候。</p>`;
+    return;
+  }
+  const status = data.status;
+  let body = "";
+  if (status === "pending") {
+    body = `${inviteSummary(data)}
+      ${user ? `<div class="divider"></div>
+        ${notice("info", `当前登录：<b>${esc(user.email)}</b>。接受前会校验邮箱与邀请一致。`)}
+        <div class="form-actions">
+          <button class="btn primary" type="button" data-action="invite-accept">接受邀请</button>
+          <button class="btn ghost" type="button" data-action="invite-switch-account">不是该邮箱？切换账号</button>
+        </div>` : `<div class="divider"></div>${inviteLoginForm()}<div class="divider"></div>${inviteRegisterForm()}`}`;
+  } else if (status === "accepted") {
+    body = `${inviteSummary(data)}
+      <div class="divider"></div>
+      ${notice("ok", "该邀请已被接受，不能重复使用。")}
+      <div class="form-actions"><button class="btn primary" type="button" data-action="invite-enter">进入控制台</button></div>
+      ${user ? "" : `<div class="divider"></div>${inviteLoginForm()}`}`;
+  } else if (status === "expired") {
+    body = `${inviteSummary(data)}
+      <div class="divider"></div>
+      ${notice("warn", "邀请已过期（72 小时有效）。请联系空间管理员重发邀请，旧链接无法恢复。")}
+      <div class="form-actions"><a class="btn" href="#/overview">返回登录</a></div>`;
+  } else {
+    body = `${inviteSummary(data)}
+      <div class="divider"></div>
+      ${notice("err", "邀请已被撤销。请联系空间管理员重新邀请。")}
+      <div class="form-actions"><a class="btn" href="#/overview">返回登录</a></div>`;
+  }
+  if (acceptError) {
+    const extra = acceptError.code === "INVITATION_EMAIL_MISMATCH"
+      ? `<div class="form-actions"><button class="btn" type="button" data-action="invite-switch-account">切换账号</button></div>`
+      : acceptError.code === "MEMBER_ALREADY_EXISTS"
+        ? `<div class="form-actions"><button class="btn primary" type="button" data-action="invite-enter">进入控制台</button></div>`
+        : `<div class="form-actions"><button class="btn" type="button" data-action="invite-refresh">刷新邀请状态</button></div>`;
+    body += `${notice("err", `${esc(acceptError.message)}${acceptError.code ? ` <span class="mono">(${esc(acceptError.code)})</span>` : ""}`)}${extra}`;
+  }
+  card.innerHTML = `<span class="badge ai">成员邀请</span>
+    <h2>${esc(data.space ? data.space.name : "加入空间")}</h2>
+    <p class="sub">你被邀请以 <b>${esc(data.role)}</b> 身份加入，接受后即可访问该空间。</p>
+    <div class="stack">${body}</div>`;
+}
+
+async function openInvite(token) {
+  if (!token) {
+    showLogin();
+    return;
+  }
+  cleanupView();
+  state.invite = { token, data: null, error: null, user: null, acceptError: null };
+  $("#login-panel").hidden = true;
+  $("#app-panel").hidden = true;
+  $("#invite-panel").hidden = false;
+  renderInvite();
+  try {
+    state.invite.data = await api(`/invitations/${encodeURIComponent(token)}`, { silentAuth: true });
+  } catch (err) {
+    state.invite.error = err;
+  }
+  try {
+    const me = await api("/me", { silentAuth: true });
+    state.invite.user = me.user;
+    state.user = me.user;
+    state.spaces = me.spaces || [];
+  } catch {
+    state.invite.user = null;
+    state.user = null;
+  }
+  renderInvite();
+}
+
+async function submitInviteLogin(form) {
+  const token = state.invite ? state.invite.token : "";
+  await api("/auth/login", { method: "POST", body: { email: form.email.value.trim(), password: form.password.value } });
+  toast("已登录", "ok");
+  await openInvite(token);
+}
+
+async function submitInviteRegister(form) {
+  const token = state.invite ? state.invite.token : "";
+  await api("/auth/register", {
+    method: "POST",
+    body: {
+      email: form.email.value.trim(),
+      password: form.password.value,
+      display_name: form.display_name.value.trim(),
+      invite_token: token,
+    },
+  });
+  toast("注册成功，邀请已接受", "ok");
+  await openInvite(token);
+}
+
+async function acceptInvitation() {
+  if (!state.invite) return;
+  const token = state.invite.token;
+  try {
+    const data = await api(`/invitations/${encodeURIComponent(token)}/accept`, { method: "POST", body: {}, silentAuth: true });
+    toast("已加入空间", "ok");
+    await enterConsole(data.invitation ? data.invitation.space_id : "");
+  } catch (err) {
+    if (["INVITATION_EXPIRED", "INVITATION_REVOKED", "INVITATION_ALREADY_ACCEPTED"].includes(err.code)) {
+      await openInvite(token);
+      state.invite.acceptError = err;
+      renderInvite();
+      return;
+    }
+    state.invite.acceptError = err;
+    if (err.code === "AUTH_REQUIRED") {
+      state.invite.user = null;
+      state.user = null;
+    }
+    renderInvite();
+  }
+}
+
+async function switchInviteAccount() {
+  const token = state.invite ? state.invite.token : "";
+  try {
+    await api("/auth/logout", { method: "POST", body: {}, silentAuth: true });
+  } catch { /* 清除本地状态即可重新登录 */ }
+  state.user = null;
+  state.spaces = [];
+  state.space = null;
+  await openInvite(token);
+}
+
+async function enterConsole(spaceID) {
+  $("#invite-panel").hidden = true;
+  showApp();
+  try {
+    await loadMe();
+  } catch {
+    showLogin();
+    return;
+  }
+  if (spaceID) {
+    const target = state.spaces.find((item) => item.id === spaceID);
+    if (target) await selectSpace(target);
+  }
+  if (location.hash.startsWith("#/invite/")) history.replaceState(null, "", "#/overview");
+  await route();
+}
+
 // ---------- 登录 / 会话 ----------
 async function submitLogin(event) {
   event.preventDefault();
@@ -2857,7 +3168,9 @@ async function logout() {
   state.creds = [];
   state.targets = [];
   state.members = [];
+  state.invitations = [];
   state.audit = [];
+  state.invite = null;
   state.details = {};
   state.deps = {};
   state.buildData = null;
@@ -2890,12 +3203,23 @@ async function boot() {
   document.addEventListener("change", onChange);
   document.addEventListener("keydown", onKeydown);
   window.addEventListener("hashchange", () => {
+    const parsed = parseRoute();
+    if (parsed.name === "invite") {
+      openInvite(parsed.token);
+      return;
+    }
     if (state.user) route();
+    else showLogin();
   });
   window.addEventListener("resize", () => {
     if (window.innerWidth >= 900) closeNav();
   });
   checkHealth();
+  const initial = parseRoute();
+  if (initial.name === "invite") {
+    await openInvite(initial.token);
+    return;
+  }
   try {
     await loadMe();
     showApp();

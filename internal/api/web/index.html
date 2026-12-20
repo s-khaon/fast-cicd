@@ -70,6 +70,46 @@
     </section>
   </div>
 
+  <!-- 成员邀请 -->
+  <div id="invite-panel" class="login" hidden>
+    <section class="login-left">
+      <div class="login-brand">
+        <span class="logo">fc</span>
+        <div class="login-brand-text">
+          <b>fast-cicd</b>
+          <span>self-hosted delivery</span>
+        </div>
+      </div>
+      <div class="login-hero">
+        <span class="eyebrow">空间成员邀请</span>
+        <h1>加入团队，<br><em>协作交付</em>，<br>从一次接受开始。</h1>
+        <p>邀请链接 72 小时内有效、单次使用。接受前会校验登录邮箱与邀请邮箱完全一致；管理员可随时撤销或重发。</p>
+        <div class="login-points">
+          <div class="login-point">
+            <span class="lp-ic" aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 4v5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V7l7-4z"/><path d="M9 12l2 2 4-4"/></svg></span>
+            <div><b>邮箱匹配</b><span>必须使用被邀请邮箱登录或注册，避免链接被转发滥用</span></div>
+          </div>
+          <div class="login-point">
+            <span class="lp-ic" aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>
+            <div><b>单次使用</b><span>接受后立即失效；重发会轮换 token，旧链接同步作废</span></div>
+          </div>
+          <div class="login-point">
+            <span class="lp-ic" aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg></span>
+            <div><b>最小信息</b><span>公开页面只显示空间、角色、邀请人与掩码邮箱</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="login-foot">
+        <span>Apache-2.0</span>
+        <span>K3s ≥ 1.27</span>
+        <span>邀请有效期 72h</span>
+      </div>
+    </section>
+    <section class="login-right">
+      <div id="invite-card" class="login-card"></div>
+    </section>
+  </div>
+
   <!-- 应用外壳 -->
   <div id="app-panel" class="app" hidden>
     <div id="scrim" class="scrim" data-action="close-nav" hidden></div>

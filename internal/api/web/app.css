@@ -379,6 +379,7 @@ details.advanced .advanced-body { padding: 2px 0 12px; }
 .skeleton { height: 120px; border-radius: 12px; background: linear-gradient(90deg, #eef2f7 25%, #f8fafc 37%, #eef2f7 63%); background-size: 400% 100%; animation: shimmer 1.2s ease infinite; }
 @keyframes shimmer { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
 .hint { font-size: 11px; color: var(--faint); }
+.clipboard-helper { position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; }
 .divider { height: 1px; background: var(--line-2); margin: 14px 0; }
 .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .row.between { justify-content: space-between; }

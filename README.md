@@ -187,6 +187,13 @@ kubectl -n fast-cicd delete pvc -l app.kubernetes.io/name=fast-cicd
 | `FAST_CICD_DEPLOY_TIMEOUT` | 否 | `5m` | 部署 rollout/readiness 等待上限（30s–15m） |
 | `FAST_CICD_DEPLOY_POLL` | 否 | `2s` | rollout 轮询间隔（500ms–30s） |
 | `FAST_CICD_DEPLOY_DRY_RUN` | 否 | `false` | 为 `true` 时不访问集群，直接标记部署成功（仅演示/无集群环境） |
+| `FAST_CICD_PUBLIC_URL` | 否 | - | 对外访问地址，用于生成邀请链接；留空按请求 Host/协议推导 |
+| `FAST_CICD_SMTP_HOST` | 否 | - | SMTP 主机；与 `FAST_CICD_SMTP_FROM` 同时配置才启用邀请邮件 |
+| `FAST_CICD_SMTP_PORT` | 否 | `587` | SMTP 端口；465 使用隐式 TLS，其余端口按需 STARTTLS |
+| `FAST_CICD_SMTP_USERNAME` | 否 | - | SMTP 用户名；与密码同时配置 |
+| `FAST_CICD_SMTP_PASSWORD` | 否 | - | SMTP 密码；只能由 Secret/环境注入，不写入日志或接口响应 |
+| `FAST_CICD_SMTP_FROM` | 否 | - | 邀请邮件发件人地址 |
+| `FAST_CICD_SMTP_TLS` | 否 | `true` | 是否使用 STARTTLS/隐式 TLS |
 
 Runner 进程（`cmd/runner`）额外配置：
 
@@ -287,11 +294,17 @@ cluster-admin、具备节点权限或 namespace 写权限的凭证会被拒绝�
 |---|---|---|
 | GET | `/healthz`、`/readyz`、`/api/v1/version` | 匿名 |
 | POST | `/api/v1/auth/login` | 匿名 |
+| POST | `/api/v1/auth/register` | 匿名（必须携带有效邀请 token） |
 | POST | `/api/v1/auth/logout` | 登录用户 |
 | GET | `/api/v1/me` | 登录用户 |
 | GET/POST | `/api/v1/spaces` | 登录用户 |
 | GET | `/api/v1/spaces/{sid}/members` | viewer |
-| POST | `/api/v1/spaces/{sid}/members` | owner |
+| POST | `/api/v1/spaces/{sid}/members` | owner（已注册直加；未注册创建邀请） |
+| GET | `/api/v1/spaces/{sid}/invitations` | owner |
+| DELETE | `/api/v1/spaces/{sid}/invitations/{id}` | owner |
+| POST | `/api/v1/spaces/{sid}/invitations/{id}/resend` | owner |
+| GET | `/api/v1/invitations/{token}` | 匿名（仅最小信息 + 掩码邮箱） |
+| POST | `/api/v1/invitations/{token}/accept` | 登录用户（邮箱必须匹配） |
 | GET | `/api/v1/spaces/{sid}/credentials` | member |
 | POST | `/api/v1/spaces/{sid}/credentials` | owner |
 | DELETE | `/api/v1/spaces/{sid}/credentials/{cid}` | owner |
@@ -356,7 +369,7 @@ Runner 内部 API（`X-Runner-Token`，与控制面 `FAST_CICD_RUNNER_TOKEN` 比
 - 回滚使用历史 AppSpec + 历史 digest 重新渲染；期间配额/host 变化可能导致回滚预检失败。
 - 资源配额校验使用实时 `ResourceQuota` 与同名 Deployment 旧占用，不覆盖 LimitRange 自动注入。
 - 部署为异步执行，进程重启后停留在 `DEPLOYING` 的记录不会自动恢复。
-- 没有注册、改密、邀请 API；初始管理员由 bootstrap 创建，成员需已存在账号。
+- 注册仅在有效空间邀请下开放（必须携带 invite token 且邮箱匹配）；没有改密 API。成员邀请流程见 [docs/members.md](docs/members.md)。
 - 会话为无状态签名 Cookie，退出仅清除客户端 Cookie；轮换 `FAST_CICD_SESSION_SECRET` 可使全部会话失效。
 - 构建为手动触发，未实现 Webhook 自动触发与分支过滤。
 - Runner 每个任务启动独立 `buildkitd`，不复用跨任务构建缓存；高并发建议横向扩容副本。

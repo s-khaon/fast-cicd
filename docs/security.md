@@ -89,13 +89,15 @@ M1 为每个凭证记录允许的用途，使用前逐项校验；类型与默�
 | 读取凭证元数据、target | - | ✓ | ✓ |
 | 触发权限自检、查看可见 namespace | - | ✓ | ✓ |
 | 创建/撤销凭证、创建 target | - | - | ✓ |
-| 添加成员、查看审计 | - | - | ✓ |
+| 添加成员、管理邀请、查看审计 | - | - | ✓ |
 | 创建空间 | 任何登录用户（创建者为 owner） | | |
+
+邀请只允许 `member`/`viewer` 角色；`owner` 只能直接添加已注册用户。当前角色模型没有 `admin`，因此邀请管理权限仅限 `owner`。邀请 token 只存哈希、72 小时有效、单次使用，接受时必须邮箱匹配。详见 [members.md](members.md)。
 
 非本空间成员访问 `/spaces/{sid}/...` 一律返回 **404**，避免泄露空间是否存在；本空间角色不足返回 403。
 `credential.visibility=private` 的凭证仅创建者可见、可引用；其他成员在列表中看不到，引用时按 404 处理。
 
-> 数据模型说明：方案第 5 章 credential.type 列出 `git/gitlab/ssh/kubeconfig/registry`。M0 为实现「优先 SA token」增加了 `sa_token` 子类型（与 `kubeconfig` 同属集群凭证）；`state_transition` 为方案 2.1 要求的补充表，因此 M0 共 15 张表。
+> 数据模型说明：方案第 5 章 credential.type 列出 `git/gitlab/ssh/kubeconfig/registry`。M0 为实现「优先 SA token」增加了 `sa_token` 子类型（与 `kubeconfig` 同属集群凭证）；`state_transition` 为方案 2.1 要求的补充表，因此 M0 共 15 张表；后续版本新增 `invitation` 表用于成员邀请。
 
 ## K3s 权限自检
 
