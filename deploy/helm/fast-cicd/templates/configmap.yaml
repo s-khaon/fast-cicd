@@ -31,6 +31,12 @@ data:
   FAST_CICD_SMTP_USERNAME: {{ $smtp.username | default "" | quote }}
   FAST_CICD_SMTP_FROM: {{ $smtp.from | default "" | quote }}
   FAST_CICD_SMTP_TLS: {{ if hasKey $smtp "tls" }}{{ $smtp.tls | quote }}{{ else }}"true"{{ end }}
+  # 安全项：首次安装种子；页面「系统配置 → 安全」保存后数据库优先。
+  FAST_CICD_ALLOWED_OUTBOUND_HOSTS: {{ .Values.config.allowedOutboundHosts | default "" | quote }}
+  FAST_CICD_TRUSTED_PROXIES: {{ .Values.config.trustedProxies | default "" | quote }}
+  FAST_CICD_LOGIN_MAX_FAILURES: {{ .Values.config.loginMaxFailures | default 5 | quote }}
+  FAST_CICD_LOGIN_WINDOW: {{ .Values.config.loginWindow | default "1m" | quote }}
+  FAST_CICD_LOGIN_LOCKOUT: {{ .Values.config.loginLockout | default "15m" | quote }}
 {{- $lite := include "fast-cicd.selfLite" . | fromYaml }}
 {{- if $lite.enabled }}
   FAST_CICD_SELF_LITE_ENABLED: "true"

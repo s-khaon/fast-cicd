@@ -311,3 +311,63 @@ func itemByKey(t *testing.T, view View, key string) Item {
 	t.Fatalf("item %s not found", key)
 	return Item{}
 }
+
+func TestSecuritySettingsValidation(t *testing.T) {
+	ctx := context.Background()
+	svc, store, _ := newService(t, nil)
+	if _, err := svc.Update(ctx, map[string]*string{
+		KeyAllowedOutboundHosts: strPtr(" gitlab.internal.example.com:443, 198.51.100.0/24:22 "),
+		KeyTrustedProxies:       strPtr("198.51.100.7"),
+		KeyLoginMaxFailures:     strPtr("7"),
+		KeyLoginWindow:          strPtr("30s"),
+		KeyLoginLockout:         strPtr("2m"),
+	}, nil, nil); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if got := store.rows[KeyAllowedOutboundHosts].Value; got != "gitlab.internal.example.com:443,198.51.100.0/24:22" {
+		t.Fatalf("outbound whitelist normalized = %q", got)
+	}
+	if got := store.rows[KeyTrustedProxies].Value; got != "198.51.100.7/32" {
+		t.Fatalf("trusted proxies normalized = %q", got)
+	}
+	if n, err := svc.Int(ctx, KeyLoginMaxFailures); err != nil || n != 7 {
+		t.Fatalf("login max failures = %d, %v", n, err)
+	}
+
+	invalid := []struct {
+		key   string
+		value string
+	}{
+		{KeyAllowedOutboundHosts, "0.0.0.0/0:443"},
+		{KeyAllowedOutboundHosts, "gitlab.example.com"},
+		{KeyAllowedOutboundHosts, "http://gitlab.example.com:443"},
+		{KeyTrustedProxies, "0.0.0.0/0"},
+		{KeyTrustedProxies, "proxy.example.com"},
+		{KeyLoginMaxFailures, "0"},
+		{KeyLoginMaxFailures, "51"},
+		{KeyLoginWindow, "5s"},
+		{KeyLoginLockout, "30s"},
+	}
+	for _, tc := range invalid {
+		if _, err := svc.Update(ctx, map[string]*string{tc.key: strPtr(tc.value)}, nil, nil); err == nil {
+			t.Fatalf("Update(%s=%q) should fail", tc.key, tc.value)
+		}
+	}
+}
+
+func TestSecuritySettingsEnvSeed(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _ := newService(t, map[string]string{
+		"FAST_CICD_ALLOWED_OUTBOUND_HOSTS": "gitlab.internal.example.com:443",
+		"FAST_CICD_TRUSTED_PROXIES":        "198.51.100.0/24",
+	})
+	if v, err := svc.String(ctx, KeyAllowedOutboundHosts); err != nil || v != "gitlab.internal.example.com:443" {
+		t.Fatalf("env seed whitelist = %q, %v", v, err)
+	}
+	if v, err := svc.String(ctx, KeyTrustedProxies); err != nil || v != "198.51.100.0/24" {
+		t.Fatalf("env seed trusted proxies = %q, %v", v, err)
+	}
+	if n, err := svc.Int(ctx, KeyLoginMaxFailures); err != nil || n != 5 {
+		t.Fatalf("default login max failures = %d, %v", n, err)
+	}
+}

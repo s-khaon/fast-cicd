@@ -26,11 +26,19 @@ import (
 	"github.com/fast-cicd/fast-cicd/internal/crypto"
 	"github.com/fast-cicd/fast-cicd/internal/mail"
 	"github.com/fast-cicd/fast-cicd/internal/model"
+	"github.com/fast-cicd/fast-cicd/internal/netguard"
 )
 
 // 设置 key 白名单。新增 key 必须同时补文档与页面。
 const (
 	KeyPublicURL = "general.public_url"
+
+	// 安全：出站白名单、可信代理与登录限流。均为非 secret，页面管理员可维护。
+	KeyAllowedOutboundHosts = "security.allowed_outbound_hosts"
+	KeyTrustedProxies       = "security.trusted_proxies"
+	KeyLoginMaxFailures     = "security.login_max_failures"
+	KeyLoginWindow          = "security.login_window"
+	KeyLoginLockout         = "security.login_lockout"
 
 	KeyMailEnabled  = "mail.enabled"
 	KeyMailHost     = "mail.host"
@@ -150,6 +158,43 @@ func portValue(raw string) (string, error) {
 	return strconv.Itoa(n), nil
 }
 
+func intValue(min, max int) func(string) (string, error) {
+	return func(raw string) (string, error) {
+		v := strings.TrimSpace(raw)
+		n, err := strconv.Atoi(v)
+		if err != nil || n < min || n > max {
+			return "", fmt.Errorf("必须是 %d-%d 的整数", min, max)
+		}
+		return strconv.Itoa(n), nil
+	}
+}
+
+// outboundHostsValue 校验并归一化出站白名单（host:port 或 CIDR:port）。
+func outboundHostsValue(raw string) (string, error) {
+	rules, err := netguard.ParseRules(raw)
+	if err != nil {
+		return "", err
+	}
+	parts := make([]string, 0, len(rules))
+	for _, rule := range rules {
+		parts = append(parts, rule.String())
+	}
+	return strings.Join(parts, ","), nil
+}
+
+// trustedProxiesValue 校验并归一化可信代理网段。
+func trustedProxiesValue(raw string) (string, error) {
+	prefixes, err := netguard.ParsePrefixes(raw)
+	if err != nil {
+		return "", err
+	}
+	parts := make([]string, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		parts = append(parts, prefix.String())
+	}
+	return strings.Join(parts, ","), nil
+}
+
 func secretValue(raw string) (string, error) {
 	if len(raw) > 4096 {
 		return "", errors.New("长度不能超过 4096")
@@ -178,6 +223,36 @@ var Definitions = []Definition{
 		EnvVar:      "FAST_CICD_PUBLIC_URL",
 		Description: "用于生成邀请链接；留空时按请求 Host/协议推导。",
 		validate:    urlValue,
+	},
+	{
+		Key: KeyAllowedOutboundHosts, Group: "security", Label: "出站白名单", Type: "text",
+		EnvVar:      "FAST_CICD_ALLOWED_OUTBOUND_HOSTS",
+		Description: "逗号分隔的 host:port 或 CIDR:port；为空时只允许公网 HTTPS 默认端口。自建 GitLab/SSH 必须显式加入，例如 gitlab.internal.example.com:443。",
+		validate:    outboundHostsValue,
+	},
+	{
+		Key: KeyTrustedProxies, Group: "security", Label: "可信代理网段", Type: "text",
+		EnvVar:      "FAST_CICD_TRUSTED_PROXIES",
+		Description: "只有 RemoteAddr 命中这些 IP/CIDR 时才解析 X-Forwarded-For；留空表示不信任任何代理。不要配置 0.0.0.0/0。",
+		validate:    trustedProxiesValue,
+	},
+	{
+		Key: KeyLoginMaxFailures, Group: "security", Label: "登录失败次数", Type: "number",
+		Default: "5", EnvVar: "FAST_CICD_LOGIN_MAX_FAILURES",
+		Description: "同一 IP 或邮箱在窗口内失败达到该次数后锁定；范围 1-50。",
+		validate:    intValue(1, 50),
+	},
+	{
+		Key: KeyLoginWindow, Group: "security", Label: "登录失败窗口", Type: "duration",
+		Default: "1m", EnvVar: "FAST_CICD_LOGIN_WINDOW",
+		Description: "失败计数窗口，10s-1h；同一 IP 或邮箱分别计数。",
+		validate:    durationValue(10*time.Second, time.Hour),
+	},
+	{
+		Key: KeyLoginLockout, Group: "security", Label: "登录锁定时长", Type: "duration",
+		Default: "15m", EnvVar: "FAST_CICD_LOGIN_LOCKOUT",
+		Description: "触发锁定后返回 429 + Retry-After 的时长，1m-24h。",
+		validate:    durationValue(time.Minute, 24*time.Hour),
 	},
 	{
 		Key: KeyMailEnabled, Group: "mail", Label: "启用邮件", Type: "boolean",
@@ -311,6 +386,7 @@ var groupLabels = []struct {
 	Label string
 }{
 	{"general", "通用"},
+	{"security", "安全"},
 	{"mail", "邮件"},
 	{"ai", "AI"},
 	{"runtime", "运行限制"},
@@ -511,6 +587,31 @@ func (s *Service) Duration(ctx context.Context, key string) (time.Duration, erro
 		return 0, fmt.Errorf("设置 %s 不是合法时长", key)
 	}
 	return d, nil
+}
+
+// String 返回白名单 key 的当前字符串值；未知 key 返回错误。
+func (s *Service) String(ctx context.Context, key string) (string, error) {
+	if _, ok := definitionIndex[key]; !ok {
+		return "", fmt.Errorf("未知的设置项 %s", key)
+	}
+	resolved, err := s.resolveKeys(ctx, key)
+	if err != nil {
+		return "", err
+	}
+	return resolved[key].Value, nil
+}
+
+// Int 返回整数设置；非数字或越界返回错误。
+func (s *Service) Int(ctx context.Context, key string) (int, error) {
+	raw, err := s.String(ctx, key)
+	if err != nil {
+		return 0, err
+	}
+	n, convErr := strconv.Atoi(strings.TrimSpace(raw))
+	if convErr != nil {
+		return 0, fmt.Errorf("设置 %s 不是合法整数", key)
+	}
+	return n, nil
 }
 
 // ValidationError 表示用户输入不合法，API 映射为 400。

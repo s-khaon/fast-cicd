@@ -5,7 +5,9 @@ package api
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -31,20 +33,24 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := s.store.GetUserByEmail(r.Context(), email)
+	ctx := r.Context()
+	policy := s.loginPolicy(ctx)
+	// IP 与邮箱双维度独立计数：任一维度锁定即拒绝。
+	keys := []string{"email:" + email, "ip:" + s.clientIP(ctx, r)}
+	if wait := s.loginLimiter.lockRemaining(keys, s.now()); wait > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(wait)))
+		writeError(w, r, http.StatusTooManyRequests, CodeRateLimited, "登录尝试过于频繁，请稍后再试")
+		return
+	}
+
+	user, err := s.store.GetUserByEmail(ctx, email)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			auth.VerifyDummy(req.Password)
-			s.audit(r, nil, "auth.login", "user", "", "FAILURE")
-			writeError(w, r, http.StatusUnauthorized, CodeInvalidCredentials, "邮箱或密码错误")
+			s.loginFailure(w, r, keys, policy, nil)
 			return
 		}
 		s.writeStoreError(w, r, err)
-		return
-	}
-	if user.Status != "ACTIVE" {
-		s.audit(r, nil, "auth.login", "user", user.ID.String(), "DENIED")
-		writeError(w, r, http.StatusForbidden, CodeAccountDisabled, "账号已禁用")
 		return
 	}
 	ok, err := auth.VerifyPassword(user.PasswordHash, req.Password)
@@ -54,17 +60,50 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
-		s.auditAs(r, &user.ID, nil, "auth.login", "user", user.ID.String(), "FAILURE")
-		writeError(w, r, http.StatusUnauthorized, CodeInvalidCredentials, "邮箱或密码错误")
+		s.loginFailure(w, r, keys, policy, &user.ID)
+		return
+	}
+	if user.Status != "ACTIVE" {
+		// 先校验密码再判断状态，避免用 403 ACCOUNT_DISABLED 枚举邮箱是否存在。
+		s.loginLimiter.reset(keys)
+		s.auditAs(r, &user.ID, nil, "auth.login", "user", user.ID.String(), "DENIED")
+		writeError(w, r, http.StatusForbidden, CodeAccountDisabled, "账号已禁用")
 		return
 	}
 
+	s.loginLimiter.reset(keys)
 	s.setSessionCookie(w, user.ID.String())
 	s.auditAs(r, &user.ID, nil, "auth.login", "user", user.ID.String(), "SUCCESS")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":       user,
 		"expires_at": s.now().Add(s.cfg.SessionTTL).UTC(),
 	})
+}
+
+// loginFailure 统一处理未知邮箱与密码错误：同样的 401 文案、同样的审计与计数。
+func (s *Server) loginFailure(w http.ResponseWriter, r *http.Request, keys []string, policy loginPolicy, userID *uuid.UUID) {
+	locked, lockFor := s.loginLimiter.recordFailure(keys, policy, s.now())
+	if userID != nil {
+		s.auditAs(r, userID, nil, "auth.login", "user", userID.String(), "FAILURE")
+	} else {
+		s.audit(r, nil, "auth.login", "user", "", "FAILURE")
+	}
+	if locked {
+		// 锁定事件单独留痕；锁定期内的 429 拒绝只记 warn，避免被放大成审计写入压力。
+		s.audit(r, nil, "auth.login.locked", "user", "", "LOCKED")
+		if s.log != nil {
+			s.log.Warn("login locked after repeated failures", "lock_seconds", retryAfterSeconds(lockFor))
+		}
+	}
+	writeError(w, r, http.StatusUnauthorized, CodeInvalidCredentials, "邮箱或密码错误")
+}
+
+func retryAfterSeconds(wait time.Duration) int {
+	seconds := int((wait + time.Second - 1) / time.Second)
+	if seconds < 1 {
+		seconds = 1
+	}
+	return seconds
 }
 
 func (s *Server) setSessionCookie(w http.ResponseWriter, userID string) {

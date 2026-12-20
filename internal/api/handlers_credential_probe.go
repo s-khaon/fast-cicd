@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/fast-cicd/fast-cicd/internal/authz"
 	"github.com/fast-cicd/fast-cicd/internal/crypto"
 	"github.com/fast-cicd/fast-cicd/internal/model"
+	"github.com/fast-cicd/fast-cicd/internal/netguard"
 )
 
 type credentialTestRequest struct {
@@ -129,9 +131,9 @@ func (s *Server) handleTestCredential(w http.ResponseWriter, r *http.Request) {
 		if req.Username == "" {
 			req.Username = payload.Username
 		}
-		if strings.TrimSpace(req.BaseURL) == "" {
-			req.BaseURL = cred.BaseURL
-		}
+		// 已保存凭证只能使用凭证内的 base_url/host；请求体不得覆盖，避免把共享 token 发到攻击者地址。
+		req.BaseURL = cred.BaseURL
+		req.Host = cred.BaseURL
 		resourceID = cred.ID.String()
 	} else {
 		// 未保存凭证属于连接向导，按 private 自助测试授权。
@@ -152,13 +154,14 @@ func (s *Server) handleTestCredential(w http.ResponseWriter, r *http.Request) {
 	if s.credentialTester != nil {
 		result = s.credentialTester(ctx, req)
 	} else {
+		validator := s.outboundValidator(ctx)
 		switch provider {
 		case "github":
-			result = testGitHub(ctx, req, started)
+			result = testGitHub(ctx, req, started, validator)
 		case "gitlab":
-			result = testGitLab(ctx, req, started)
+			result = testGitLab(ctx, req, started, validator)
 		case "ssh":
-			result = testSSH(ctx, req, started)
+			result = testSSH(ctx, req, started, validator)
 		default:
 			writeError(w, r, http.StatusBadRequest, CodeValidation, "provider 必须是 github、gitlab 或 ssh")
 			return
@@ -190,12 +193,18 @@ func classifyHTTPFailure(provider string, status int) (string, string) {
 		return "REPO_NOT_FOUND", "仓库不存在，或该 token 没有勾选这个仓库"
 	case status == http.StatusTooManyRequests:
 		return "SOURCE_RATE_LIMITED", "代码源限流，请稍后重试"
+	case status >= 300 && status < 400:
+		return netguard.CodeRedirectDenied, "目标返回重定向，已拒绝跟随；请直接填写最终地址（例如 GitLab 实例根地址）"
 	default:
 		return "SOURCE_UNREACHABLE", fmt.Sprintf("代码源返回 HTTP %d", status)
 	}
 }
 
 func classifyTransportError(err error) (string, string) {
+	if ng, ok := netguard.AsError(err); ok {
+		// 出站校验错误已经是不含内部地址的可操作文案。
+		return ng.Code, ng.Message
+	}
 	var certErr *tls.CertificateVerificationError
 	var unknown x509.UnknownAuthorityError
 	var hostname x509.HostnameError
@@ -206,14 +215,16 @@ func classifyTransportError(err error) (string, string) {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "SOURCE_UNREACHABLE", "连接超时（12s）；请检查地址、网络与出口白名单"
 	}
-	return "SOURCE_UNREACHABLE", "无法连接到代码源：请检查地址、端口与网络"
+	return "SOURCE_UNREACHABLE", "无法连接到代码源：请检查地址、端口、网络与出站白名单"
 }
 
-func newTestClient() *http.Client {
-	return &http.Client{Timeout: 10 * time.Second}
+// outboundError 把出站校验错误写入探测结果，不返回内部网络细节。
+func outboundError(res credentialTestResult, err error) credentialTestResult {
+	res.Code, res.Message = classifyTransportError(err)
+	return res
 }
 
-func testGitHub(ctx context.Context, req credentialTestRequest, started time.Time) credentialTestResult {
+func testGitHub(ctx context.Context, req credentialTestRequest, started time.Time, validator *netguard.Validator) credentialTestResult {
 	res := testResult("github", started)
 	token := strings.TrimSpace(req.Token)
 	if token == "" {
@@ -225,7 +236,8 @@ func testGitHub(ctx context.Context, req credentialTestRequest, started time.Tim
 	}
 	repo := strings.Trim(strings.TrimSpace(req.Repo), "/")
 	repo = strings.TrimSuffix(strings.TrimPrefix(repo, "https://github.com/"), ".git")
-	client := newTestClient()
+	// GitHub 只访问官方 api.github.com；仍走统一拨号校验，便于统一错误分类。
+	client := validator.NewHTTPClient(10 * time.Second)
 	read := func(path string, accept string) (*http.Response, error) {
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com"+path, nil)
 		if err != nil {
@@ -298,7 +310,7 @@ func testGitHub(ctx context.Context, req credentialTestRequest, started time.Tim
 	return res
 }
 
-func testGitLab(ctx context.Context, req credentialTestRequest, started time.Time) credentialTestResult {
+func testGitLab(ctx context.Context, req credentialTestRequest, started time.Time, validator *netguard.Validator) credentialTestResult {
 	res := testResult("gitlab", started)
 	token := strings.TrimSpace(req.Token)
 	if token == "" {
@@ -307,15 +319,16 @@ func testGitLab(ctx context.Context, req credentialTestRequest, started time.Tim
 	}
 	base := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
 	if base == "" {
-		res.Code, res.Message = "VALIDATION_ERROR", "请填写自建 GitLab 根地址（含 https://）"
+		res.Code, res.Message = "VALIDATION_ERROR", "请填写自建 GitLab 根地址（含 https://）；已保存凭证需先更新 base_url"
 		return res
 	}
-	parsed, err := url.Parse(base)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
-		res.Code, res.Message = "VALIDATION_ERROR", "GitLab 地址不是合法 URL"
-		return res
+	// 统一出站校验：默认 HTTPS；HTTP、私网或非默认端口必须命中白名单。
+	target, err := validator.CheckURL(ctx, base)
+	if err != nil {
+		return outboundError(res, err)
 	}
-	client := newTestClient()
+	base = strings.TrimRight(target.URL.String(), "/")
+	client := validator.NewHTTPClient(10 * time.Second)
 	read := func(path string) (*http.Response, error) {
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v4"+path, nil)
 		if err != nil {
@@ -384,7 +397,7 @@ func testGitLab(ctx context.Context, req credentialTestRequest, started time.Tim
 	return res
 }
 
-func testSSH(ctx context.Context, req credentialTestRequest, started time.Time) credentialTestResult {
+func testSSH(ctx context.Context, req credentialTestRequest, started time.Time, validator *netguard.Validator) credentialTestResult {
 	res := testResult("ssh", started)
 	privateKey := strings.TrimSpace(req.PrivateKey)
 	if privateKey == "" {
@@ -398,17 +411,19 @@ func testSSH(ctx context.Context, req credentialTestRequest, started time.Time) 
 	}
 	host := strings.TrimSpace(req.Host)
 	if host == "" {
-		res.Code, res.Message = "HOST_REQUIRED", "请填写 SSH 主机（host 或 host:port）"
+		res.Code, res.Message = "HOST_REQUIRED", "请填写 SSH 主机（host 或 host:port）；已保存凭证需在保存时填写 host"
 		return res
 	}
 	if strings.TrimSpace(req.KnownHosts) == "" {
 		res.Code, res.Message = "HOST_KEY_REQUIRED", "请粘贴 known_hosts 条目以校验主机指纹（拒绝跳过校验）"
 		return res
 	}
-	addr := host
-	if _, _, err := net.SplitHostPort(addr); err != nil {
-		addr = net.JoinHostPort(addr, "22")
+	// 统一出站校验：禁止环回/链路本地/元数据；私网与非默认端口必须命中白名单。
+	hostName, hostPort, addrs, checkErr := validator.CheckHostPort(ctx, host)
+	if checkErr != nil {
+		return outboundError(res, checkErr)
 	}
+	addr := net.JoinHostPort(hostName, strconv.Itoa(hostPort))
 	tmp, err := os.CreateTemp("", "fast-cicd-known-hosts-*")
 	if err != nil {
 		res.Code, res.Message = "INTERNAL_ERROR", "无法创建临时 known_hosts"
@@ -427,10 +442,17 @@ func testSSH(ctx context.Context, req credentialTestRequest, started time.Time) 
 		res.Code, res.Message = "HOST_KEY_INVALID", "known_hosts 格式不合法"
 		return res
 	}
-	dialer := net.Dialer{Timeout: 8 * time.Second}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		res.Code, res.Message = classifyTransportError(err)
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	var conn net.Conn
+	var dialErr error
+	for _, resolved := range addrs {
+		conn, dialErr = dialer.DialContext(ctx, "tcp", net.JoinHostPort(resolved.String(), strconv.Itoa(hostPort)))
+		if dialErr == nil {
+			break
+		}
+	}
+	if dialErr != nil {
+		res.Code, res.Message = classifyTransportError(dialErr)
 		return res
 	}
 	defer conn.Close()
@@ -467,6 +489,7 @@ func (s *Server) handleGenerateSSHKey(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Visibility string `json:"visibility"`
 		Username   string `json:"username"`
+		Host       string `json:"host"`
 		KnownHosts string `json:"known_hosts"`
 	}
 	if !decodeJSON(w, r, &req) {
@@ -503,6 +526,16 @@ func (s *Server) handleGenerateSSHKey(w http.ResponseWriter, r *http.Request) {
 	if username == "" {
 		username = "git"
 	}
+	// 保存 host 后，「测试已保存凭证」只使用凭证内的 host，不再接受请求体覆盖。
+	storedHost := ""
+	if host := strings.TrimSpace(req.Host); host != "" {
+		hostName, port, _, checkErr := s.outboundValidator(r.Context()).CheckHostPort(r.Context(), host)
+		if checkErr != nil {
+			writeOutboundValidationError(w, r, checkErr)
+			return
+		}
+		storedHost = net.JoinHostPort(hostName, strconv.Itoa(port))
+	}
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, CodeInternal, "生成 SSH 密钥失败")
@@ -538,6 +571,7 @@ func (s *Server) handleGenerateSSHKey(w http.ResponseWriter, r *http.Request) {
 		OwnerUserID: user.ID,
 		Visibility:  visibility,
 		Type:        model.CredentialSSH,
+		BaseURL:     storedHost,
 		AllowedUses: []string{"ssh_read"},
 		PayloadEnc:  enc,
 		Fingerprint: crypto.Fingerprint(payload),

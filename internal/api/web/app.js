@@ -114,6 +114,12 @@ const ERROR_HELP = {
   TOKEN_INVALID: { title: "token 无效或已过期", what: "代码源返回 401：token 复制不完整、已过期或已被撤销。", steps: ["检查是否复制完整（含 github_pat_ / glpat- 前缀）", "回到代码源重新生成只读 token", "重新粘贴并测试连接"] },
   TOKEN_SCOPE_INSUFFICIENT: { title: "权限不足，无法读取仓库内容", what: "token 有效，但缺少读取仓库内容所需的 scope。", steps: ["GitHub 把 Contents 改为 Read-only；GitLab 勾选 read_repository", "需要读分支/项目信息时再加 read_api", "重新生成 token 后重新测试"] },
   SOURCE_UNREACHABLE: { title: "无法连接到代码源", what: "平台到代码源的网络不可达或超时。", steps: ["放行 443（HTTPS）或 22（SSH）出口", "确认地址可解析、没有多余路径或结尾 /", "内网实例改用 SSH 或联系管理员配置代理"] },
+  OUTBOUND_SCHEME_DENIED: { title: "出站地址必须使用 HTTPS", what: "平台默认只允许公网 HTTPS；HTTP 需要显式白名单。", steps: ["把地址改成 https://", "如实例只能用 HTTP，请管理员在「系统配置 → 安全 → 出站白名单」加入 host:port", "保存后重新测试连接"] },
+  OUTBOUND_ADDRESS_DENIED: { title: "目标地址被出站策略拒绝", what: "目标是环回、私网、链路本地或云元数据地址，且不在白名单。", steps: ["确认填写的是自建 GitLab/SSH 的真实主机", "请管理员把 host:port 加入「系统配置 → 安全 → 出站白名单」", "不要指向本机或云元数据地址"] },
+  OUTBOUND_PORT_DENIED: { title: "目标端口不在允许范围", what: "默认只允许 HTTPS 443/8443、HTTP 80/8080、SSH 22/2222。", steps: ["改用标准端口", "或请管理员把 host:端口 加入出站白名单", "保存后重新测试连接"] },
+  OUTBOUND_DNS_FAILED: { title: "域名无法解析", what: "控制面无法解析该主机名。", steps: ["检查域名拼写", "确认集群 DNS 可解析内网域名", "改用可解析的地址后重试"] },
+  OUTBOUND_REDIRECT_DENIED: { title: "目标返回重定向", what: "平台不跟随重定向，避免跳转到内网地址。", steps: ["直接填写最终地址（GitLab 实例根地址）", "确认反向代理没有强制跳转", "保存后重新测试连接"] },
+  RATE_LIMITED: { title: "操作过于频繁", what: "触发限流或登录锁定。", steps: ["按 Retry-After 秒数等待后重试", "确认没有脚本循环重试", "多次登录失败请检查密码或联系平台管理员"] },
   TLS_CERT_INVALID: { title: "TLS 证书不受信任", what: "代码源使用自签名或内部 CA 证书，平台无法验证。", steps: ["让管理员把内部 CA 加入平台信任链", "或为实例换用受信任证书", "不建议长期跳过校验"] },
   REPO_NOT_FOUND: { title: "仓库或路径不存在", what: "token 可能没勾选这个仓库，或 owner/repo 写错。", steps: ["检查仓库路径是否为 owner/repo 或 group/project", "GitHub 确认 Repository access 已勾选该仓库", "GitLab 确认 Project Token 属于该项目"] },
   SSH_KEY_INVALID: { title: "SSH 私钥无法解析", what: "私钥不是未加密的 OpenSSH/PEM 格式，或复制不完整。", steps: ["重新粘贴完整私钥（含 BEGIN/END 行）", "去掉私钥口令，或生成新的只读密钥", "确认没有把公钥填到私钥字段"] },
@@ -2454,6 +2460,7 @@ function systemField(item) {
 function renderSystemGroup(group) {
   const meta = {
     general: ["通用", "对外访问地址与邀请链接"],
+    security: ["安全", "出站白名单、可信代理与登录限流"],
     mail: ["邮件", "SMTP 邀请邮件与测试邮件"],
     ai: ["AI", "AppSpec 补全网关；留空使用内置规则 Provider"],
     runtime: ["运行限制", "每次操作读取并校验范围"],
@@ -3373,6 +3380,7 @@ async function submitProviderCredential(form) {
     type = "ssh_key";
     payload = {
       username: field(form, "username").value.trim(),
+      host: field(form, "host").value.trim(),
       private_key: field(form, "private_key").value,
       known_hosts: field(form, "known_hosts").value.trim(),
     };
@@ -3410,6 +3418,11 @@ function openGitLabTokenPage() {
 
 async function generateSSHKey(button) {
   const form = $("#cred-wizard-form");
+  const host = form && field(form, "host") ? field(form, "host").value.trim() : "";
+  if (!host) {
+    toast("先填写主机（host[:port]）再生成密钥，便于后续复用已保存凭证", "warn");
+    return;
+  }
   setBusy(button, true);
   try {
     const result = await api(`/spaces/${state.space.id}/credentials/ssh-key`, {
@@ -3417,6 +3430,7 @@ async function generateSSHKey(button) {
       body: {
         visibility: form ? field(form, "visibility").value : "private",
         username: form && field(form, "username") ? field(form, "username").value.trim() || "git" : "git",
+        host,
         known_hosts: form && field(form, "known_hosts") ? field(form, "known_hosts").value.trim() : "",
       },
     });

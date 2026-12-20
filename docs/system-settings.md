@@ -23,6 +23,11 @@
 | key | 页面 | 类型 | 默认 | 环境变量兜底 | 说明 |
 |---|---|---|---|---|---|
 | `general.public_url` | 通用 | URL | 空 | `FAST_CICD_PUBLIC_URL` | 邀请链接前缀；留空按请求 Host/协议推导 |
+| `security.allowed_outbound_hosts` | 安全 | 文本 | 空 | `FAST_CICD_ALLOWED_OUTBOUND_HOSTS` | `host:port` 或 `CIDR:port`，逗号分隔；空 = 只允许公网 HTTPS 默认端口 |
+| `security.trusted_proxies` | 安全 | 文本 | 空 | `FAST_CICD_TRUSTED_PROXIES` | 只有 RemoteAddr 命中时才解析 XFF；不要配 `0.0.0.0/0` |
+| `security.login_max_failures` | 安全 | 整数 | `5` | `FAST_CICD_LOGIN_MAX_FAILURES` | 同一 IP 或邮箱在窗口内的失败上限，1-50 |
+| `security.login_window` | 安全 | 时长 | `1m` | `FAST_CICD_LOGIN_WINDOW` | 失败计数窗口，10s-1h |
+| `security.login_lockout` | 安全 | 时长 | `15m` | `FAST_CICD_LOGIN_LOCKOUT` | 触发锁定后的 429 时长，1m-24h |
 | `mail.enabled` | 邮件 | 布尔 | `true` | `FAST_CICD_SMTP_ENABLED` | 关闭后不发信，但邀请仍返回链接 |
 | `mail.host` | 邮件 | 文本 | 空 | `FAST_CICD_SMTP_HOST` | SMTP 主机 |
 | `mail.port` | 邮件 | 整数 | `587` | `FAST_CICD_SMTP_PORT` | 1–65535；465 隐式 TLS，其余 STARTTLS |
@@ -39,6 +44,25 @@
 | `runtime.deploy_timeout` | 运行限制 | 时长 | `5m` | `FAST_CICD_DEPLOY_TIMEOUT` | 部署等待上限，30s–15m |
 
 运行限制在每次创建构建、生成计划或执行部署时读取并校验；已有进行中的任务不会被追溯修改。
+
+## 安全设置
+
+「安全」分组只允许平台管理员修改，全部为非 secret，保存后立即生效：
+
+- **出站白名单**：控制面访问自建 GitLab/SSH 时使用。默认只允许公网 HTTPS 默认端口；私网地址、HTTP、非默认端口必须显式加入。格式 `host:port` 或 `CIDR:port`，逗号分隔。
+- **可信代理网段**：只有 `RemoteAddr` 命中时才解析 `X-Forwarded-For`（从右往左取第一个非可信地址）；留空表示完全不信任 XFF。不要填写 `0.0.0.0/0`。
+- **登录失败次数 / 窗口 / 锁定**：`/auth/login` 按 IP 与邮箱双维度独立计数，达到阈值后返回 `429` + `Retry-After`；未知邮箱与密码错误使用同一文案。
+
+### 自建 GitLab 接入步骤
+
+1. 管理员打开「设置与审计 → 系统配置 → 安全」，在「出站白名单」填写 `gitlab.internal.example.com:443`（自建 SSH 再加 `gitlab.internal.example.com:22`）。
+2. 保存后立即生效；若实例使用非默认端口或 HTTP，填写实际 `host:端口`。
+3. 回到「凭证」向导，填写 GitLab 根地址并测试连接；已保存凭证只使用凭证内的 `base_url`/`host`，不会读取请求体覆盖。
+4. 也可以用 Helm 种子：`--set config.allowedOutboundHosts=gitlab.internal.example.com:443` 或环境变量 `FAST_CICD_ALLOWED_OUTBOUND_HOSTS`。
+
+### 多副本边界
+
+登录失败计数、凭证测试限流与邀请限流都是**进程内**实现：每个副本独立计数，重启后清零。多副本部署时实际阈值约为副本数倍，生产建议在 Ingress/网关叠加限流。需要跨副本一致时，后续可接入共享存储或网关限流。
 
 ## 加密与只写不读
 
@@ -105,7 +129,7 @@ Helm 中的 `config.publicURL`、`config.smtp.*`、`config.ai*` 仍然渲染为�
 - `logLevel`：日志器在进程启动时固定级别；动态改级别需要把 `slog.LevelVar` 从 `main` 注入所有组件并重新验证，风险高于本期范围，暂留 Helm `config.logLevel`。
 - `POST /api/v1/system/settings/test-ai`：AI 设置已可页面保存并生效，但未提供在线连通性测试按钮；建议在生成 AppSpec 时观察降级警告，或后续补 test-ai。
 - `deployPoll`、self-upgrade timeout、session TTL 等未迁移：分别属于部署节奏与自升级/会话边界，保持 Helm 配置。
-- 限流为进程内实现，多副本各自计数；生产建议在 Ingress/网关叠加。
+- 登录、凭证连接测试与邀请限流均为进程内实现，多副本各自计数；生产建议在 Ingress/网关叠加。
 
 ## 测试
 

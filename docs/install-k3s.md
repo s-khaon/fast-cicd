@@ -76,6 +76,9 @@ helm install fast-cicd ./deploy/helm/fast-cicd \
 | `config.buildTimeout` | `20m` | 单构建默认超时 |
 | `config.maxSnapshotBytes` | `209715200` | 只读快照上限 |
 | `config.runnerLease` | `10m` | Runner 心跳租约 |
+| `config.allowedOutboundHosts` | 空 | 出站白名单，`host:port` 或 `CIDR:port`；自建 GitLab/SSH 必须加入，详见 [security.md](security.md) |
+| `config.trustedProxies` | 空 | 只有命中该网段的 RemoteAddr 才解析 XFF；按实际 Traefik Pod/节点网段填写，**不要用 `0.0.0.0/0`** |
+| `config.loginMaxFailures` / `loginWindow` / `loginLockout` | `5` / `1m` / `15m` | 登录 IP + 邮箱双维度失败计数与锁定；页面保存后优先 |
 
 使用外部 PostgreSQL：
 

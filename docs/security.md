@@ -42,6 +42,44 @@ M1 为每个凭证记录允许的用途，使用前逐项校验；类型与默�
 - 私有凭证（`visibility=private`）仅创建者可用；其他成员引用返回 404，用途不符返回 403（`CREDENTIAL_USE_NOT_ALLOWED`）。
 - 构建请求中的 secret 只按 `id` 引用 `build_secret` 凭证，控制面解密后经内部 API 下发给 Runner，Runner 写成 0600 临时文件并在任务结束删除。
 
+## 出站访问（SSRF 防护）
+
+控制面需要访问用户填写的代码源地址，因此所有外部目标都经过 `internal/netguard` 的统一校验：
+
+- **默认只允许 HTTPS**，端口默认只允许 HTTPS 443/8443、HTTP 80/8080、SSH 22/2222。
+- **始终拒绝**环回、链路本地、组播、未指定地址、保留网段与云元数据地址（含 `169.254.169.254`、`100.100.100.200`、`168.63.129.16` 等），白名单也不能放行。
+- **私网/共享地址、HTTP、非默认端口必须命中显式白名单** `security.allowed_outbound_hosts`，格式为 `host:port` 或 `CIDR:port`，逗号分隔。
+- 域名先解析再逐项校验；真正建连时**重新解析并校验**，并使用已校验的 IP 直连，防止 DNS rebinding。TLS SNI/证书仍按原主机名校验。
+- **不跟随重定向**（`3xx` 直接按失败处理），不读取 `HTTP(S)_PROXY` 环境代理，调用方无法通过自定义请求头影响出站请求。
+- 凭证连接测试超时 12 秒、拨号 5 秒；失败只返回分类错误码与可操作提示，不返回解析到的 IP 或内部网络细节。
+- `/credentials/test` 按用户 + IP 双维度限流（10 次/分钟）。
+- **已保存凭证测试时只能使用凭证内保存的 `base_url`/`host`**，请求体中的同名字段一律忽略，避免共享 token 被发到攻击者服务器；创建凭证时同样执行出站校验。
+
+### 把自建 GitLab / SSH 加入白名单
+
+以自建 GitLab `https://gitlab.internal.example.com` 与 SSH `gitlab.internal.example.com:22` 为例：
+
+1. 用平台管理员登录，打开「设置与审计 → 系统配置 → 安全」。
+2. 在「出站白名单」填写（逗号分隔，可混用域名与 CIDR）：
+
+   ```text
+   gitlab.internal.example.com:443,gitlab.internal.example.com:22
+   ```
+
+   如 GitLab 使用非默认端口，写实际端口，例如 `gitlab.internal.example.com:8443`；如只按网段放行，可写 `198.51.100.0/24:443`（示例为文档网段，请替换为实际网段）。
+3. 保存后立即生效；再回到凭证向导测试连接。
+4. 若实例只能使用 HTTP，上述白名单同样可以放行（例如 `gitlab.internal.example.com:80`），但建议只在隔离网络中这样做。
+5. 也可以不打开页面，用 Helm 种子一次性注入：
+
+   ```bash
+   helm upgrade fast-cicd deploy/helm/fast-cicd -n fast-cicd --reuse-values \
+     --set config.allowedOutboundHosts=gitlab.internal.example.com:443
+   ```
+
+   环境变量名为 `FAST_CICD_ALLOWED_OUTBOUND_HOSTS`；页面保存后数据库值优先。删除数据库中的 `system_setting` 行才会回退到环境变量。
+
+> 白名单只能放宽“私网/HTTP/端口”，不能放行环回、链路本地与云元数据地址。不要把内网 DNS 记录指向 `127.0.0.1` 或元数据地址来绕过校验。
+
 ## Runner 隔离
 
 - 每个构建任务启动独立 `buildkitd` 子进程（rootless，`--oci-worker-no-process-sandbox`），任务结束后清理工作目录。
@@ -80,6 +118,32 @@ M1 为每个凭证记录允许的用途，使用前逐项校验；类型与默�
 - 会话：HMAC-SHA256 签名的无状态 Cookie（`fc_session`），默认 12 小时；`HttpOnly`、`SameSite=Lax`、默认 `Secure`。
 - 写操作强制 `Content-Type: application/json`，配合 SameSite 降低 CSRF 面。
 - 退出登录只清除客户端 Cookie；轮换 `FAST_CICD_SESSION_SECRET` 可使全部会话立即失效。
+
+### 登录限流与锁定
+
+- `/api/v1/auth/login` 按 **IP 与邮箱双维度**独立做失败计数：同一维度在窗口内失败达到阈值后锁定，返回 `429 RATE_LIMITED` + `Retry-After`（秒）。
+- 默认 5 次失败 / 1 分钟窗口 / 锁定 15 分钟；可在「系统配置 → 安全」修改 `security.login_max_failures`、`security.login_window`、`security.login_lockout`，也可用 `FAST_CICD_LOGIN_*` 环境变量或 Helm `config.login*` 作为种子。
+- 未知邮箱与密码错误返回相同的 `401 INVALID_CREDENTIALS` 文案；账号被禁用时也先校验密码，避免用 403 枚举邮箱是否存在。
+- 失败写审计 `auth.login`（`FAILURE`），触发锁定时额外写 `auth.login.locked`（`LOCKED`）；锁定期内的 429 拒绝只写 warn 日志，避免攻击者把审计表当作写入放大器。
+- **多副本边界**：计数在进程内，每个副本独立计算；N 个副本意味着实际阈值约为 N 倍。生产建议在 Ingress/网关叠加登录限流，或后续接入共享存储/Redis。重启进程会清空计数。
+
+### 可信 X-Forwarded-For
+
+- 默认**不信任**任何 `X-Forwarded-For`，限流使用 TCP 对端 `RemoteAddr`。
+- 只有 `RemoteAddr` 命中 `security.trusted_proxies`（IP 或 CIDR，逗号分隔）时，才从右往左解析 XFF，跳过可信代理后取第一个非可信地址；链路中出现非法项时回退为远端地址。
+- 配置错误会让所有请求看起来来自同一个代理地址，导致限流过严；**不要配置 `0.0.0.0/0` 或 `::/0`**，只填写实际的 Ingress/负载均衡 Pod 或节点网段。
+- Traefik 安装示例（把网段替换为你的集群实际 Pod CIDR）：
+
+```bash
+# 先确认集群 Pod CIDR，例如查看节点 PodCIDR 或安装参数
+kubectl get nodes -o jsonpath='{.items[*].spec.podCIDR}'
+
+# Helm 种子（页面「系统配置 → 安全」保存后以数据库为准）
+helm upgrade fast-cicd deploy/helm/fast-cicd -n fast-cicd --reuse-values \
+  --set config.trustedProxies=198.51.100.0/24
+
+# 或在页面填写同一值（示例使用 RFC 5737 文档网段，请替换）
+```
 
 ## 角色矩阵
 
@@ -250,11 +314,11 @@ namespace 列表通常被拒绝，此时接口返回 `limited=true` 且只显示
 
 ## M1 已知安全边界
 
-- 无登录限流/锁定、无密码修改 API、无 MFA/SSO（按方案延后）。
+- 登录已加 IP + 邮箱双维度失败计数与锁定（见上文），但**计数为进程内**，多副本各自独立；无密码修改 API、无 MFA/SSO（按方案延后）。
 - 会话无法服务端吊销（除非轮换全局密钥）。
 - 审计写入失败不阻断主流程。
 - 内置 PostgreSQL 仅适合试用，生产建议外部托管并启用 TLS 与备份。
 - Runner 目前未内置 NetworkPolicy、任务级 CPU/内存隔离与租约到期自动回收；生产需在集群侧补齐 NetworkPolicy 与资源配额。
-- 源码 endpoint 是用户输入：GitHub 仅允许官方 `https://api.github.com`，GitLab 必须是 HTTPS（本机调试回环地址除外），避免控制面被用作 SSRF 代理；生产仍建议出站白名单。
+- 源码 endpoint 是用户输入：GitHub 仅允许官方 `https://api.github.com`；GitLab/SSH 走统一出站校验（默认 HTTPS + 公网，私网/HTTP 必须命中 `security.allowed_outbound_hosts`），并拒绝环回、链路本地与云元数据地址。真实外部 GitLab/SSH 连通性未在自动化测试中验证。
 - Runner 以 rootless 方式构建，但构建的 Dockerfile 仍可执行任意 RUN 指令；只应接入可信仓库，并为 Runner 配置独立 namespace 与资源上限。
 - 构建日志会保存到 `build_log`，secret 值已掩码，但业务代码主动打印的敏感信息仍可能落库；建议在 CI 侧避免输出敏感内容。

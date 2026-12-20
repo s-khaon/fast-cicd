@@ -55,6 +55,17 @@ config:
     from: ""
     # true 时使用 STARTTLS（465 端口使用隐式 TLS）。
     tls: true
+  # 安全：出站白名单（host:port 或 CIDR:port，逗号分隔）。
+  # 为空时只允许公网 HTTPS 默认端口；自建 GitLab/SSH 必须在此或「系统配置 → 安全」页面加入，
+  # 例如 gitlab.internal.example.com:443。仅作为首次安装种子，页面保存后以数据库为准。
+  allowedOutboundHosts: ""
+  # 只有 RemoteAddr 命中这些 IP/CIDR 时才解析 X-Forwarded-For；默认不信任任何代理。
+  # Traefik/集群示例见 docs/security.md；不要配置 0.0.0.0/0。
+  trustedProxies: ""
+  # 登录失败计数与锁定；页面「系统配置 → 安全」保存后优先于这里。
+  loginMaxFailures: 5
+  loginWindow: 1m
+  loginLockout: 15m
 
 secrets:
   # 使用已有 Secret 时，需包含 key：master-key、session-secret、bootstrap-password、runner-token、database-url；

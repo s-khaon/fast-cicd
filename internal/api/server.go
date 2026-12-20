@@ -28,6 +28,7 @@ import (
 	"github.com/fast-cicd/fast-cicd/internal/kube"
 	"github.com/fast-cicd/fast-cicd/internal/mail"
 	"github.com/fast-cicd/fast-cicd/internal/model"
+	"github.com/fast-cicd/fast-cicd/internal/netguard"
 	"github.com/fast-cicd/fast-cicd/internal/settings"
 	"github.com/fast-cicd/fast-cicd/internal/source"
 	"github.com/fast-cicd/fast-cicd/internal/store"
@@ -68,6 +69,8 @@ type Server struct {
 	probe     func(context.Context, kube.AuthPayload, string) (*kube.Result, error)
 	publicURL string
 	limiter   *ipRateLimiter
+	// loginLimiter 是登录失败计数与锁定（IP + 邮箱双维度，进程内）。
+	loginLimiter *loginLimiter
 
 	// 系统设置：SMTP/publicURL/AI/运行限制均为运行时读取，保存后立即生效。
 	settings   *settings.Service
@@ -137,20 +140,21 @@ func New(cfg config.Config, st store.Store, log *slog.Logger, build BuildInfo) (
 		cfg.DeployPoll = 2 * time.Second
 	}
 	srv := &Server{
-		cfg:        cfg,
-		store:      st,
-		sessions:   sessions,
-		enc:        enc,
-		log:        log,
-		build:      build,
-		now:        time.Now,
-		probe:      kube.Probe,
-		publicURL:  cfg.PublicURL,
-		limiter:    newIPRateLimiter(),
-		settings:   settings.New(st, enc, log),
-		mailSender: mail.New,
-		aiFactory:  ai.New,
-		aiTimeout:  cfg.AITimeout,
+		cfg:          cfg,
+		store:        st,
+		sessions:     sessions,
+		enc:          enc,
+		log:          log,
+		build:        build,
+		now:          time.Now,
+		probe:        kube.Probe,
+		publicURL:    cfg.PublicURL,
+		limiter:      newIPRateLimiter(),
+		loginLimiter: newLoginLimiter(),
+		settings:     settings.New(st, enc, log),
+		mailSender:   mail.New,
+		aiFactory:    ai.New,
+		aiTimeout:    cfg.AITimeout,
 
 		sourceFactory: source.New,
 		maxSnapshot:   cfg.MaxSnapshotSize,
@@ -220,6 +224,30 @@ func (s *Server) deployTimeoutFor(ctx context.Context) time.Duration {
 	return s.runtimeDuration(ctx, settings.KeyDeployTimeout, s.deployTimeout)
 }
 
+// outboundValidator 按当前系统设置构造统一出站校验器。
+// 白名单为空或配置非法时保持“只允许公网 HTTPS 默认端口”的默认策略（fail closed）。
+func (s *Server) outboundValidator(ctx context.Context) *netguard.Validator {
+	raw := ""
+	if s.settings != nil {
+		value, err := s.settings.String(ctx, settings.KeyAllowedOutboundHosts)
+		if err != nil {
+			if s.log != nil {
+				s.log.Warn("read outbound whitelist failed, using default deny policy", "error", err)
+			}
+		} else {
+			raw = value
+		}
+	}
+	rules, err := netguard.ParseRules(raw)
+	if err != nil {
+		if s.log != nil {
+			s.log.Error("invalid outbound whitelist setting, only public HTTPS is allowed", "error", err)
+		}
+		rules = nil
+	}
+	return netguard.New(rules)
+}
+
 // Handler 返回完整路由。
 func (s *Server) Handler() http.Handler {
 	r := chi.NewRouter()
@@ -281,7 +309,8 @@ func (s *Server) Handler() http.Handler {
 				r.With(s.requireAnyPermission([]string{authz.CredentialCreatePrivate, authz.CredentialCreateShared}, "credential.create")).Post("/credentials", s.handleCreateCredential)
 				r.With(s.requireAnyPermission([]string{authz.CredentialDeleteOwn, authz.CredentialDeleteShared}, "credential.revoke")).Delete("/credentials/{cid}", s.handleRevokeCredential)
 				r.With(s.requireAnyPermission([]string{authz.CredentialUpdateOwn, authz.CredentialUpdateShared}, "credential.update")).Patch("/credentials/{cid}", s.handleUpdateCredential)
-				r.With(s.requireAnyPermission([]string{authz.CredentialTestOwn, authz.CredentialTestShared}, "credential.test")).Post("/credentials/test", s.handleTestCredential)
+				r.With(s.requireAnyPermission([]string{authz.CredentialTestOwn, authz.CredentialTestShared}, "credential.test"),
+					s.rateLimitActor("credential-test", 10, time.Minute)).Post("/credentials/test", s.handleTestCredential)
 				r.With(s.requireAnyPermission([]string{authz.CredentialCreatePrivate, authz.CredentialCreateShared}, "credential.ssh_key.generate")).Post("/credentials/ssh-key", s.handleGenerateSSHKey)
 
 				r.With(s.requirePermission(authz.SpaceRead, "onboarding.read")).Get("/onboarding", s.handleGetOnboarding)

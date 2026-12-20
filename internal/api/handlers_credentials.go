@@ -4,7 +4,9 @@ package api
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -13,6 +15,7 @@ import (
 	"github.com/fast-cicd/fast-cicd/internal/crypto"
 	"github.com/fast-cicd/fast-cicd/internal/kube"
 	"github.com/fast-cicd/fast-cicd/internal/model"
+	"github.com/fast-cicd/fast-cicd/internal/netguard"
 )
 
 type createCredentialRequest struct {
@@ -72,6 +75,15 @@ func defaultAllowedUses(credType string) []string {
 
 func credentialAAD(spaceID, credentialID uuid.UUID) string {
 	return spaceID.String() + ":" + credentialID.String()
+}
+
+// writeOutboundValidationError 把统一出站校验失败映射为 400，文案可操作且不泄露内部地址。
+func writeOutboundValidationError(w http.ResponseWriter, r *http.Request, err error) {
+	message := "出站目标不在允许范围；如为自建 GitLab/SSH，请让平台管理员在「系统配置 → 安全」把 host:port 加入 security.allowed_outbound_hosts"
+	if ng, ok := netguard.AsError(err); ok && ng.Message != "" {
+		message = ng.Message
+	}
+	writeError(w, r, http.StatusBadRequest, CodeValidation, message)
 }
 
 func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) {
@@ -190,15 +202,39 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 
 	var payloadMeta struct {
 		BaseURL string `json:"base_url"`
+		Host    string `json:"host"`
 	}
 	_ = json.Unmarshal(req.Payload, &payloadMeta)
+	storedBase := strings.TrimRight(strings.TrimSpace(payloadMeta.BaseURL), "/")
+	switch credType {
+	case model.CredentialGitLab:
+		// GitLab 地址在保存前就做统一出站校验，避免把凭证存成内网探测跳板。
+		if storedBase != "" {
+			target, err := s.outboundValidator(r.Context()).CheckURL(r.Context(), storedBase)
+			if err != nil {
+				writeOutboundValidationError(w, r, err)
+				return
+			}
+			storedBase = strings.TrimRight(target.URL.String(), "/")
+		}
+	case model.CredentialSSH:
+		// SSH 的 host 用于兜底“测试已保存凭证”；未填写时仍可保存，但测试会要求补充。
+		if host := strings.TrimSpace(payloadMeta.Host); host != "" {
+			hostName, port, _, err := s.outboundValidator(r.Context()).CheckHostPort(r.Context(), host)
+			if err != nil {
+				writeOutboundValidationError(w, r, err)
+				return
+			}
+			storedBase = net.JoinHostPort(hostName, strconv.Itoa(port))
+		}
+	}
 	cred, err := s.store.CreateCredential(r.Context(), model.Credential{
 		ID:          credID,
 		SpaceID:     sid,
 		OwnerUserID: user.ID,
 		Visibility:  visibility,
 		Type:        credType,
-		BaseURL:     strings.TrimRight(strings.TrimSpace(payloadMeta.BaseURL), "/"),
+		BaseURL:     storedBase,
 		AllowedUses: allowedUses,
 		PayloadEnc:  enc,
 		Fingerprint: crypto.Fingerprint(req.Payload),
