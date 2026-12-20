@@ -1,4 +1,5 @@
-{{- if and .Values.selfManagement.lite.enabled .Values.selfManagement.lite.jobPolicy.enabled }}
+{{- $lite := include "fast-cicd.selfLite" . | fromYaml }}
+{{- if and $lite.enabled $lite.jobPolicyEnabled }}
 # SPDX-License-Identifier: Apache-2.0
 # 可选护栏：只允许带 self-image-upgrader 标签的 Job 使用 upgrader SA。
 # 需要 K8s 1.30+ / 支持 ValidatingAdmissionPolicy 的 K3s；不支持时保持 jobPolicy.enabled=false。

@@ -32,7 +32,8 @@
 5. 安全提示
    - M0 未提供改密 API；请在安装时通过 secrets.bootstrapPassword 指定强密码，并妥善保管。
    - 生产环境请为 Ingress 配置 TLS，并保持 config.cookieSecure=true。
-{{- if .Values.selfManagement.lite.enabled }}
+{{- $lite := include "fast-cicd.selfLite" . | fromYaml }}
+{{- if $lite.enabled }}
 
 6. 平台镜像自升级（P1-lite，仅换镜像）
    - 只替换 Deployment 中 migrate 与 control-plane 两个 image，不改副本/资源/Env/探针/Ingress。

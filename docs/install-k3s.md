@@ -105,9 +105,13 @@ EMAIL=admin@example.com PASSWORD='<初始密码>' bash scripts/smoke.sh
 ### 升级
 
 ```bash
-helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd \
-  --set ingress.host=fast-cicd.example.com
+helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd --reuse-values
 ```
+
+`--reuse-values` 复用的旧 values 不会自动合并 chart 新增的 `selfManagement.*` 默认值。仓库当前 chart 已为
+`selfManagement`、`lite`、`jobPolicy` 提供分层默认值，缺失时一律按功能关闭处理，所以从 0.1.5 及更早升级
+不会再触发 nil pointer；已发布的旧 chart 包（含 0.1.6 首个 tag）没有该保护，报错时可追加
+`--set selfManagement.lite.enabled=false` 或改用完整显式参数。
 
 升级会复用已有 Secret，不会轮换主密钥、Runner 令牌与初始密码；initContainer 自动执行全部迁移。
 

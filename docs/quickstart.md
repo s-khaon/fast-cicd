@@ -81,6 +81,12 @@ helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd \
   -f examples/helm/values-quickstart.yaml --reuse-values
 ```
 
+`--reuse-values` 只复用已发布 release 的 values，不会自动补上 chart 新增的默认值。仓库当前 chart 已为
+`selfManagement.*` 加分层默认值（缺失时按关闭处理），因此从 0.1.5 及更早版本升级时，旧 values 里没有
+`selfManagement` / `lite` / `jobPolicy` 也能正常渲染，不会 nil pointer。
+已发布的旧 chart 包（含 0.1.6 首个 tag）没有该保护；如果升级时报 `nil pointer evaluating interface {}.lite`，
+可显式追加 `--set selfManagement.lite.enabled=false`，或按下面的自升级小节传完整显式参数。
+
 迁移由控制面 Deployment 的 initContainer 自动执行；升级前建议备份数据库与 `fast-cicd-app` Secret。
 
 ## 平台镜像自升级（P1-lite）

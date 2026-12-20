@@ -128,6 +128,8 @@ helm upgrade fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
 
 - 数据库迁移由控制面 Deployment 的 initContainer 自动执行。
 - 升级通过 `lookup` 复用已有 Secret，不会轮换主密钥、会话密钥或数据库密码。
+- `--reuse-values` 不会合并 chart 新增的默认值；当前 chart 已为 `selfManagement.*` 提供分层默认值，
+  旧 release 缺少该 key 也能正常升级（详见 [docs/quickstart.md](docs/quickstart.md#升级)）。
 - 升级前建议备份 PostgreSQL 与 `fast-cicd-app` Secret。
 
 ### 平台镜像自升级（P1-lite，可选）

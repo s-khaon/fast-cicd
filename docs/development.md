@@ -178,7 +178,10 @@ make release-snapshot             # goreleaser 快照（需 goreleaser + syft）
 发布流水线 `.github/workflows/release.yml` 在推送 `v*` 标签时执行：
 
 - goreleaser：linux/darwin/windows × amd64/arm64 二进制、`checksums.txt`、SBOM、draft release。
-- buildx：控制面与 Runner 的 `linux/amd64,linux/arm64` 镜像（GHCR），带 SBOM/Provenance。
+- buildx：控制面（`Dockerfile`）与 Runner（`Dockerfile.runner`）的 `linux/amd64,linux/arm64` 镜像，
+  推送到 `IMAGE_REPO:<tag>` 与独立的 `RUNNER_IMAGE_REPO:<tag>`（即 `-runner` 仓库）；两者使用同一个 `vX.Y.Z` tag，Runner 二进制
+  版本由 `--build-arg VERSION` 注入并在推送后执行 `fast-cicd-runner version` 断言。发布不再需要以旧版本
+  镜像为基底手工追加 Runner 层。
 - Helm：`helm package` 后推送 `oci://ghcr.io/<owner>/charts/fast-cicd`，并附加到 release。
 
 注意事项：

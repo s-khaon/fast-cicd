@@ -52,6 +52,7 @@
 
 - [ ] `.goreleaser.yaml` 可生成 linux/darwin/windows × amd64/arm64 二进制、`checksums.txt` 与 SBOM
 - [ ] `.github/workflows/release.yml` 在测试 tag 上跑通（建议先 `v0.1.6-rc.1`）
+- [ ] 流水线同时构建 `Dockerfile` 与 `Dockerfile.runner`，Runner 二进制版本随 `VERSION` 注入（无需以旧镜像为基底手工追加层）
 - [ ] Release 附件包含 `checksums.txt`、各平台二进制、`fast-cicd-0.1.6.tgz`
 - [ ] 镜像 `ghcr.io/<owner>/<repo>:0.1.6` 与 `-runner:0.1.6` 为多架构，带 SBOM/Provenance
 - [ ] Helm chart 推送 `oci://ghcr.io/<owner>/charts/fast-cicd`
