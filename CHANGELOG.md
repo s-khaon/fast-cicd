@@ -5,6 +5,31 @@
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-20
+
+把完整空间 RBAC、自定义角色、UI 权限门禁与已有 PVC 引用带上控制台。
+
+### Added
+
+- **完整空间 RBAC**（`0010_rbac_roles.sql`）：新增 `role` 表与系统角色全局种子 `owner` / `admin` / `member` / `viewer`；`membership.role_id`、`invitation.role_id` 成为权威来源，旧 `role` 文本保留用于回滚读取。权限目录静态定义在 `internal/authz`，所有写操作都落到具体权限，handler 不再按角色名判断。
+- **新增 `admin` 系统角色**：可管理项目、构建、部署、共享凭证、target、runner 与审计，成员只读；不能管理成员、角色或转让/删除空间。
+- **自定义角色**：owner 可在「设置与审计 → 角色」创建、编辑、删除空间级角色，按权限目录勾选；`role.manage`、`space.transfer`、`space.delete` 不能写入自定义角色，授予者也不能授予自己不具备的权限；成员改角色、邀请与添加成员均使用 `role_id`。
+- **owner 唯一**：迁移保留最早创建的 owner，其余降级为 `admin`；`membership_one_owner` 唯一索引兜底。空间转让仍通过 `POST /spaces/{sid}/transfer`，原 owner 降为 `admin`。
+- **403 契约**：统一返回 `FORBIDDEN_PERMISSION`，body 含 `required_permissions` 与 `action`；他人的 private 凭证仍返回 404，避免泄露存在性。
+- **UI 权限门禁**：导航与二级 Tab 按 `*.read` 渲染，整组无权限时整组隐藏；「系统配置」「平台升级」仅平台管理员可见；手输 hash 到无权限页面渲染 403 且不发起该页 API 请求；行内操作无权限时禁用并带权限 tooltip；新增角色管理页与 private/shared 凭证说明。
+- **AppSpec v1 引用已有 PVC**：`storage.volumes[].existingClaim` 指定已存在的 PVC，部署渲染保留 `claimName`，不新建 PVC。
+
+### Fixed
+
+- 邀请的 `member` 添加 GitHub/GitLab 仓库后点「测试连接」返回「当前角色无权执行该操作」：此前凭证创建与测试只允许 owner。现在凭证动作拆分为 private / shared 两组权限，member 可创建、测试、更新、撤销自己的 private 凭证，shared 仍由具备 `*_shared` 权限的角色管理。
+
+### Notes
+
+- 升级前请先备份数据库。`0007`–`0010` 为单向迁移，回滚应用版本不会撤销已执行的迁移；旧版本二进制不会读取 `role_id`，回滚前需把 admin/自定义角色成员改回 owner/member/viewer。
+- `0010` 会为历史多 owner 数据保留最早一个 owner，其余降为 `admin`；升级后请检查成员列表，确认每个空间 owner 唯一。
+- 使用 PVC 引用时，目标 namespace 需先创建对应 PVC；target 凭证需要 `get persistentvolumeclaims` 权限。
+- SMTP 与 `publicURL` 可在「设置与审计 → 系统配置」页面维护，页面值优先于环境变量与 Helm seeds。
+
 ## [0.1.8] - 2026-12-20
 
 把成员邀请、运行期系统配置与 v3 引导层带上控制台，并让 chart 默认镜像 tag 与本版本 release 对齐。
@@ -150,8 +175,10 @@
 - 图标全部为内联 SVG；无新增图片资源。
 - 未修改任何 API、数据模型、迁移或部署/回滚逻辑。
 
-[Unreleased]: https://github.com/s-khaon/fast-cicd/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/s-khaon/fast-cicd/compare/v0.1.9...HEAD
+[0.1.9]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.9
 [0.1.8]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.8
+[0.1.7]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.7
 [0.1.6]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.6
 [0.1.5]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.5
 [0.1.4]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.4

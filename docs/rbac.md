@@ -197,4 +197,5 @@ owner 系统角色始终 bypass 权限集合（但仍不能绕过私有凭证“
 - 未来 SSO/SCIM：空间角色仍以 `role_id` 为准，SSO 组映射到角色 ID，不直接映射权限字符串；需要处理组变更的审计与去授权。
 - 资源级权限：当前仅对 private 凭证做“创建者”资源级限制。项目/target/部署级别共享与审批不在本轮范围；若引入，需要独立的 `resource_acl` 表，不能把资源 ID 塞进角色权限。
 - 平台管理员与空间 owner 分离：平台管理员不能通过 `is_platform_admin` 读取空间密钥；需要显式加入空间。
-- 本轮未在真实 K3s、真实 GitHub/GitLab、真实浏览器 390/1440 宽度上完成端到端验证；当前环境没有 PostgreSQL，`TestRBACIntegration` 按 `TEST_DATABASE_URL` 跳过，迁移/回填尚未在真实库执行。`go test`、`node --check`、`release-check` 已通过，网络探测与浏览器截图属于未验证项。
+- **验证状态（2026-12-20，0.1.9）**：已在真实 PostgreSQL 16.16 上验证全新库 `0001`→`0010`、重复 `migrate` 幂等、`0001–0009` 旧数据回填（owner 唯一、多 owner 降 admin、`role_id` 回填、旧 `role` 文本可读），`TEST_DATABASE_URL` 下全部测试含 `TestRBACIntegration` 通过；已用 headless Chrome 157 在 1440/390 宽度验证 owner/admin/member/viewer/自定义角色的导航与二级 Tab、整组隐藏、深层链接 403（零该页 API 请求）、按钮禁用与 tooltip、角色页与权限勾选、成员/邀请角色下拉、private/shared 凭证说明与测试，均无 console error、CSP 违规或页面级横向溢出。
+- **仍未验证**：真实 K3s 部署与回滚、真实 GitHub/GitLab/镜像仓库推送、生产 PostgreSQL 高可用与 TLS、真实 SMTP 发信；这些不能由本轮临时 PG + headless Chrome 覆盖。

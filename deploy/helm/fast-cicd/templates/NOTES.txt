@@ -40,7 +40,7 @@
 6. 平台镜像自升级（P1-lite，仅换镜像）
    - 只替换 Deployment 中 migrate 与 control-plane 两个 image，不改副本/资源/Env/探针/Ingress。
    - 结构变更（新增 env/volume/SA/PG 大版本）仍必须用 Helm。
-   - 0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 helm upgrade 到 0.1.4，再在页面升级到 0.1.8；0.1.2 及更早没有 self-upgrade 子命令，同样必须先用 Helm。
+   - 0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 helm upgrade 到 0.1.4，再在页面升级到 0.1.9；0.1.2 及更早没有 self-upgrade 子命令，同样必须先用 Helm。
    - 之后在控制台“设置与审计 → 平台升级”按 digest 自升级。
    - 注意：helm upgrade 会把 image 重置为 chart values；Helm 升级后需重新在页面应用期望 digest。
    - 授权平台管理员（bootstrap 管理员默认已授权）：
