@@ -26,7 +26,8 @@ config:
   # Runner 心跳租约；超时后可被重新领取。
   runnerLease: 10m
   # AI 网关：默认留空 = 内置规则 Provider（无外网也可运行）。
-  # 配置 endpoint 后使用 OpenAI 兼容接口，API Key 只从 Secret 注入。
+  # 配置后也可在「系统配置」页面修改 endpoint/model/key/timeout；页面值优先。
+  # API Key 只从 Secret 注入，页面保存后加密写入数据库。
   aiEndpoint: ""
   aiModel: ""
   aiTimeout: 20s
@@ -38,11 +39,13 @@ config:
   deployPoll: 2s
   # M3 部署：dry-run 不访问集群，直接标记成功，只用于演示或缺少集群的环境。
   deployDryRun: false
-  # 对外访问地址，用于生成邀请链接；留空时按请求 Host/协议推导。
-  # 生产建议显式设置，例如 https://fast-cicd.example.com。
+  # 对外访问地址。仅作为「系统配置」页面未保存时的种子/兜底；
+  # 平台管理员在 #/settings/system 保存后以数据库值为准，不需要再改 Helm。
   publicURL: ""
-  # 成员邀请邮件（可选）。host/from 都为空表示不启用 SMTP，只返回邀请链接。
+  # 成员邀请邮件（可选）。以下字段仅作为首次安装种子/兜底；
+  # 页面保存后以数据库为准。host/from 都为空表示不启用 SMTP，只返回邀请链接。
   smtp:
+    enabled: true
     host: ""
     port: 587
     username: ""

@@ -9,7 +9,7 @@
 1. 空间 owner 在「设置与审计 → 成员 → 添加成员」输入邮箱与角色。
 2. 邮箱已注册：直接写入 `membership`，返回 `{"status":"added","member":...}`，审计 `member.added`。
 3. 邮箱未注册：创建邀请，返回 `{"status":"invited","invitation":...,"invite_url":"...","email_sent":false}`。审计 `invitation.created`。
-   - 配置 SMTP 时发送邀请邮件，`email_sent=true`；未配置时只返回 `invite_url`，控制台展示“复制邀请链接”。
+   - 已启用 SMTP 时发送邀请邮件，`email_sent=true`；未启用时只返回 `invite_url`，控制台展示“复制邀请链接”。
 4. 被邀请人打开 `/#/invite/{token}`：
    - 未登录：显示空间、角色、邀请人、过期时间与掩码邮箱，并提供登录/注册入口。
    - 登录邮箱与邀请不一致：返回 `INVITATION_EMAIL_MISMATCH`（403）。
@@ -46,35 +46,42 @@
 | `INVITATION_NOT_PENDING` | 409 | 撤销/重发时状态不允许 |
 | `RATE_LIMITED` | 429 | 触发进程内限流 |
 
-## SMTP 配置（可选）
+## SMTP 与 publicURL 配置（页面优先）
 
-未配置 SMTP 时**不会发信**，邀请创建/重发仍成功并返回 `invite_url`。SMTP 不是硬依赖。
+平台管理员在「设置与审计 → 系统配置」（`#/settings/system`）修改 SMTP 与 publicURL，保存后立即生效，不需要重启或修改 Helm values。完整的设置项、加密与权限说明见 [system-settings.md](system-settings.md)。
 
-环境变量：
+- 读取顺序：**数据库（页面） > 环境变量 / Helm 种子 > 默认值**。
+- 未启用 SMTP 时**不会发信**，邀请创建/重发仍成功并返回 `invite_url`。SMTP 不是硬依赖。
+- 页面「测试邮件」使用当前已保存的 SMTP 设置，按平台管理员限流（5 次/分钟）；错误码区分未配置、认证失败、连接失败与 TLS 失败。
+- 邀请邮件与测试邮件共用同一个发送器与当前 SMTP 设置。
+
+环境变量仍作为首次安装种子与兜底：
 
 | 变量 | 说明 |
 |---|---|
-| `FAST_CICD_PUBLIC_URL` | 对外地址，例如 `https://fast-cicd.example.com`；用于生成邀请链接。留空时按请求 Host/协议推导，生产建议显式配置 |
+| `FAST_CICD_PUBLIC_URL` | 对外地址，例如 `https://fast-cicd.example.com`；用于生成邀请链接。页面值优先，留空时按请求 Host/协议推导 |
+| `FAST_CICD_SMTP_ENABLED` | 邮件总开关，默认 `true`；host/from 为空时仍不发信 |
 | `FAST_CICD_SMTP_HOST` | SMTP 主机 |
 | `FAST_CICD_SMTP_PORT` | 端口，默认 587；465 使用隐式 TLS，其他端口按配置 STARTTLS |
 | `FAST_CICD_SMTP_USERNAME` | 用户名，可留空（无认证） |
-| `FAST_CICD_SMTP_PASSWORD` | 密码，只能来自环境/Secret，不写日志、不回显 |
+| `FAST_CICD_SMTP_PASSWORD` | 密码，只能来自环境/Secret 或系统配置页面，不写日志、不回显 |
 | `FAST_CICD_SMTP_FROM` | 发件人 |
 | `FAST_CICD_SMTP_TLS` | 默认 `true` |
 
-Helm values（默认关闭）：
+Helm values 仅作种子（页面保存后以数据库为准；新安装无需再为了改 SMTP 而 `helm upgrade`）：
 
 ```yaml
 config:
   publicURL: https://fast-cicd.example.com
   smtp:
+    enabled: true
     host: smtp.example.com
     port: 587
     username: fast-cicd
     from: fast-cicd@example.com
     tls: true
 secrets:
-  smtpPassword: ""   # 只通过 values/Secret 注入，禁止提交真实密码
+  smtpPassword: ""   # 可选种子；推荐安装后在页面填写，禁止提交真实密码
 ```
 
 `config.smtp.host` 与 `config.smtp.from` 同时为空时不启用邮件。使用 `secrets.existingSecret` 时，可选增加 `smtp-password` key；Deployment 以 `optional: true` 引用，缺省不影响启动。
@@ -89,11 +96,12 @@ secrets:
 - **公开信息最小化**：公开邀请接口只返回空间名/slug、角色、邀请人显示名、过期时间与掩码邮箱；不返回邀请 ID、邀请人 UUID、完整邮箱或 token 哈希。
 - **权限**：空间隔离沿用现有应用层过滤（所有邀请查询都带 `space_id`，无 RLS）；非空间成员访问邀请列表返回 404，成员/访客调用管理接口返回 403。
 - **审计 append-only**：`invitation.created/accepted/revoked/resent` 与 `member.added` 写入 `audit_event`；接受流程的审计与 membership 同事务。
-- **日志**：SMTP 密码、token 原文、邀请链接不写日志；邮件发送失败只记录邀请 ID 与错误。
+- **日志**：SMTP 密码、token 原文、邀请链接不写日志；邮件发送失败只记录邀请 ID 与错误码。
+- **系统设置**：SMTP 密码与 AI API Key 使用 AES-GCM 加密存储（AAD 绑定 key），API 只返回 `configured`；审计 `system_setting.updated` 只记录 key。
 - **限流**：邀请创建、接受、注册、公开查询使用进程内按 IP 固定窗口限流；多副本部署时每副本独立计数，生产仍建议在 Ingress/网关叠加限流。
 
 ## 已知未验证项
 
-- 无 PostgreSQL 的环境只运行了内存 fake store 与迁移 checksum/幂等单测；真实 PG 集成测试需设置 `TEST_DATABASE_URL`。
-- 无 SMTP 服务的环境未做真实投递验证；仅验证未配置 SMTP 时返回链接且不阻塞邀请创建。
+- 无 PostgreSQL 的环境只运行了内存 fake store 与迁移 checksum/幂等单测；真实 PG 集成测试需设置 `TEST_DATABASE_URL`（含 0008 system_setting）。
+- 无真实 SMTP 服务的环境未做真实投递验证；自动化测试使用可注入发送器与本地 fake 配置，覆盖成功、认证失败与连接失败错误码。建议上线前用「系统配置 → 测试邮件」对真实 SMTP 验证一次。
 - 多副本共享限流未实现（进程内计数）。

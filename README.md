@@ -164,6 +164,8 @@ kubectl -n fast-cicd delete pvc -l app.kubernetes.io/name=fast-cicd
 
 ## 配置
 
+`publicURL`、SMTP、AI 与运行限制可在平台管理员「系统配置」页面（`#/settings/system`）修改，保存后立即生效，不需要重启或 `helm upgrade`。环境变量与 Helm values 仅作为首次安装种子与兜底，读取顺序为 **数据库 > 环境变量/Helm > 默认值**。详见 [docs/system-settings.md](docs/system-settings.md)。
+
 | 环境变量 | 必填 | 默认 | 说明 |
 |---|---|---|---|
 | `FAST_CICD_ADDR` | 否 | `:8080` | 监听地址 |
@@ -181,17 +183,18 @@ kubectl -n fast-cicd delete pvc -l app.kubernetes.io/name=fast-cicd
 | `FAST_CICD_RUNNER_LEASE` | 否 | `10m` | Runner 心跳租约（1m–1h） |
 | `FAST_CICD_AI_ENDPOINT` | 否 | - | OpenAI 兼容 AI 网关地址；留空使用内置规则 Provider，不发起外网请求 |
 | `FAST_CICD_AI_MODEL` | 条件 | - | 配置 endpoint 时必填 |
-| `FAST_CICD_AI_API_KEY` | 否 | - | 云端 AI 密钥；只能由 Secret/环境注入，禁止写入代码与 values |
+| `FAST_CICD_AI_API_KEY` | 否 | - | 云端 AI 密钥；可由 Secret/环境种子注入，页面保存后加密入库，不写日志、不回显 |
 | `FAST_CICD_AI_TIMEOUT` | 否 | `20s` | AI 补全超时（5s–2m） |
 | `FAST_CICD_PLAN_TTL` | 否 | `30m` | DeployPlan 有效期（5m–24h） |
 | `FAST_CICD_DEPLOY_TIMEOUT` | 否 | `5m` | 部署 rollout/readiness 等待上限（30s–15m） |
 | `FAST_CICD_DEPLOY_POLL` | 否 | `2s` | rollout 轮询间隔（500ms–30s） |
 | `FAST_CICD_DEPLOY_DRY_RUN` | 否 | `false` | 为 `true` 时不访问集群，直接标记部署成功（仅演示/无集群环境） |
-| `FAST_CICD_PUBLIC_URL` | 否 | - | 对外访问地址，用于生成邀请链接；留空按请求 Host/协议推导 |
+| `FAST_CICD_PUBLIC_URL` | 否 | - | 对外访问地址，用于生成邀请链接；页面值优先，留空按请求 Host/协议推导 |
+| `FAST_CICD_SMTP_ENABLED` | 否 | `true` | 邮件总开关（页面值优先） |
 | `FAST_CICD_SMTP_HOST` | 否 | - | SMTP 主机；与 `FAST_CICD_SMTP_FROM` 同时配置才启用邀请邮件 |
 | `FAST_CICD_SMTP_PORT` | 否 | `587` | SMTP 端口；465 使用隐式 TLS，其余端口按需 STARTTLS |
 | `FAST_CICD_SMTP_USERNAME` | 否 | - | SMTP 用户名；与密码同时配置 |
-| `FAST_CICD_SMTP_PASSWORD` | 否 | - | SMTP 密码；只能由 Secret/环境注入，不写入日志或接口响应 |
+| `FAST_CICD_SMTP_PASSWORD` | 否 | - | SMTP 密码；只能由 Secret/环境或系统配置页面写入，不写日志、不回显、不返回接口 |
 | `FAST_CICD_SMTP_FROM` | 否 | - | 邀请邮件发件人地址 |
 | `FAST_CICD_SMTP_TLS` | 否 | `true` | 是否使用 STARTTLS/隐式 TLS |
 
@@ -419,6 +422,8 @@ A：不会。回滚使用上一成功 revision 的历史 digest 重新渲染并 
 - [开发说明](docs/development.md)
 - [AppSpec 与确认闸门](docs/ai-spec.md)
 - [部署与回滚](docs/deploy.md)
+- [系统配置（SMTP / publicURL / AI）](docs/system-settings.md)
+- [成员邀请](docs/members.md)
 - [安全模型与最小权限](docs/security.md)
 - [验收对照（M0–M4）](docs/acceptance.md)
 - [发布前检查清单](docs/release-checklist.md)

@@ -144,6 +144,9 @@ const state = {
   selfError: "",
   selfTimer: null,
   selfCountdown: null,
+  system: null,
+  systemError: "",
+  systemTest: null,
   invite: null,
 };
 
@@ -237,6 +240,8 @@ async function loadMe() {
   if (version && version.version) $("#version").textContent = `v${version.version}`;
   const navPlatform = $("#nav-platform");
   if (navPlatform) navPlatform.hidden = !(state.user && state.user.is_platform_admin);
+  const navSystem = $("#nav-system");
+  if (navSystem) navSystem.hidden = !(state.user && state.user.is_platform_admin);
   const saved = localStorage.getItem("fc.space");
   const space = state.spaces.find((item) => item.id === saved) || state.spaces[0];
   if (!space) {
@@ -357,7 +362,7 @@ function setCrumbs(route) {
   if (route.name === "deployment") parts = ["部署", route.id.slice(0, 8)];
   if (route.name === "deploy") parts = ["部署", "新建部署"];
   if (route.name === "resources") parts = ["资源", route.tab === "targets" ? "K8s 目标" : "凭证与仓库"];
-  if (route.name === "settings") parts = ["设置与审计", { members: "成员", runners: "执行器", audit: "审计", space: "空间设置", platform: "平台升级" }[route.tab] || route.tab];
+  if (route.name === "settings") parts = ["设置与审计", { members: "成员", runners: "执行器", audit: "审计", space: "空间设置", platform: "平台升级", system: "系统配置" }[route.tab] || route.tab];
   $("#crumbs").innerHTML = crumb(parts);
 }
 
@@ -414,6 +419,7 @@ async function loadRouteData(route) {
   if (route.name === "deployment") { await loadDeployment(route.id); return; }
   if (route.name === "deploy") { await initWizard(route.query); }
   if (route.name === "settings" && route.tab === "platform") { await loadSelf(); }
+  if (route.name === "settings" && route.tab === "system" && state.user && state.user.is_platform_admin) { await loadSystemSettings(); }
 }
 
 function renderCurrent() {
@@ -1462,13 +1468,18 @@ function renderTargets() {
 // ---------- 设置与审计 ----------
 function renderSettings(route) {
   const isAdmin = !!(state.user && state.user.is_platform_admin);
-  const tab = ["members", "runners", "audit", "space", "platform"].includes(route.tab) ? route.tab : "members";
+  const tab = ["members", "runners", "audit", "space", "platform", "system"].includes(route.tab) ? route.tab : "members";
   const labels = { members: "成员", runners: "执行器", audit: "审计", space: "空间设置" };
-  if (isAdmin) labels.platform = "平台升级";
+  if (isAdmin) {
+    labels.system = "系统配置";
+    labels.platform = "平台升级";
+  }
   const tabs = `<div class="tabs">${Object.entries(labels).map(([key, label]) => `<a class="tab ${tab === key ? "active" : ""}" href="#/settings/${key}">${label}</a>`).join("")}</div>`;
-  const head = pageHead("设置与审计", "团队、执行器与空间级配置", `<button class="btn" type="button" data-action="refresh">刷新</button>`);
+  const head = pageHead("设置与审计", "团队、执行器与平台级配置", `<button class="btn" type="button" data-action="refresh">刷新</button>`);
   let body = "";
-  if (tab === "platform") {
+  if (tab === "system") {
+    body = isAdmin ? renderSystemSettings() : renderSystemSettingsForbidden();
+  } else if (tab === "platform") {
     body = isAdmin ? renderPlatform() : renderPlatformForbidden();
   } else if (tab === "members") body = renderMembers();
   else if (tab === "runners") body = renderRunners();
@@ -1617,6 +1628,204 @@ function renderSpaceSettings() {
       </div>
     </div>
   </div>`;
+}
+
+// ---------- 系统配置（平台管理员） ----------
+function systemSourceBadge(source) {
+  const map = {
+    db: ["ai", "页面（db）"],
+    env: ["info", "环境变量（env）"],
+    default: ["muted", "默认值（default）"],
+  };
+  const [tone, label] = map[source] || ["muted", source || "未知"];
+  return `<span class="badge ${tone}">${esc(label)}</span>`;
+}
+
+function systemItem(key) {
+  const groups = (state.system && state.system.groups) || [];
+  for (const group of groups) {
+    for (const item of group.items || []) {
+      if (item.key === key) return item;
+    }
+  }
+  return null;
+}
+
+function systemField(item) {
+  const badges = `${systemSourceBadge(item.source)}${item.secret ? (item.configured ? '<span class="badge ok">已设置</span>' : '<span class="badge muted">未设置</span>') : ""}`;
+  const error = item.error ? notice("err", "该项设置无法解密，请重新保存后再试。") : "";
+  if (item.type === "boolean") {
+    return `<label class="check-field"><input type="checkbox" name="${esc(item.key)}" ${item.value === "true" ? "checked" : ""}> ${esc(item.label)} ${badges}</label>`;
+  }
+  const help = item.description ? `<span class="help">${esc(item.description)}</span>` : "";
+  if (item.secret) {
+    return `${error}<div class="inline-form">
+      <label class="field grow">
+        <span class="label">${esc(item.label)} ${badges}</span>
+        <input class="input" type="password" name="${esc(item.key)}" autocomplete="new-password" placeholder="${item.configured ? "已设置，留空表示不修改" : "未设置"}">
+        ${help}
+      </label>
+      ${item.configured ? `<button class="btn sm danger" type="button" data-action="system-clear" data-key="${esc(item.key)}">清除</button>` : ""}
+    </div>`;
+  }
+  const type = item.type === "number" ? "number" : item.type === "url" ? "url" : "text";
+  return `${error}<label class="field">
+    <span class="label">${esc(item.label)} ${badges}</span>
+    <input class="input" type="${type}" name="${esc(item.key)}" value="${esc(item.value || "")}" placeholder="${item.type === "duration" ? "例如 30m" : ""}" autocomplete="off">
+    ${help}
+  </label>`;
+}
+
+function renderSystemGroup(group) {
+  const meta = {
+    general: ["通用", "对外访问地址与邀请链接"],
+    mail: ["邮件", "SMTP 邀请邮件与测试邮件"],
+    ai: ["AI", "AppSpec 补全网关；留空使用内置规则 Provider"],
+    runtime: ["运行限制", "每次操作读取并校验范围"],
+  }[group.id] || [group.label, ""];
+  let status = "";
+  if (group.id === "mail") {
+    status = `<span class="badge ${state.system && state.system.mail_ready ? "ok" : "muted"}">${state.system && state.system.mail_ready ? "可发信" : "未就绪"}</span>`;
+  } else if (group.id === "ai") {
+    status = `<span class="badge ${state.system && state.system.ai_ready ? "ok" : "muted"}">${state.system && state.system.ai_ready ? "已配置" : "规则模式"}</span>`;
+  }
+  return `<div class="card">
+    <div class="card-head"><div><div class="card-title">${esc(meta[0])}</div><div class="card-sub">${esc(meta[1])}</div></div><div class="right">${status}</div></div>
+    <div class="card-body"><div class="form-grid">${(group.items || []).map((item) => `<div class="${item.type === "boolean" ? "wide" : ""}">${systemField(item)}</div>`).join("")}</div></div>
+  </div>`;
+}
+
+function renderSystemSettings() {
+  if (state.systemError) {
+    return `<div class="card"><div class="card-head"><div><div class="card-title">系统配置</div><div class="card-sub">页面优先于 Helm / 环境变量</div></div><div class="right"><span class="badge err">读取失败</span></div></div>
+      <div class="card-body">${notice("err", esc(state.systemError))}
+        <div class="form-actions"><button class="btn" type="button" data-action="refresh">重试</button></div>
+      </div></div>`;
+  }
+  const groups = (state.system && state.system.groups) || [];
+  if (!groups.length) {
+    return `${emptyState("暂无系统设置", "设置项由服务端定义；请刷新或检查数据库迁移 0008。", `<button class="btn" type="button" data-action="refresh">刷新</button>`)}`;
+  }
+  const intro = notice("info", "保存后立即生效，无需重启。读取顺序：<b>页面（数据库）</b> → 环境变量 / Helm 种子 → 默认值。密码与 API Key 只写不读，页面只显示“已设置”。");
+  const mailReady = !!(state.system && state.system.mail_ready);
+  const testResult = state.systemTest ? notice(state.systemTest.tone, esc(state.systemTest.message)) : "";
+  const testCard = `<div class="card">
+    <div class="card-head"><div><div class="card-title">测试邮件</div><div class="card-sub">使用已保存的 SMTP 设置发送一封测试邮件；每分钟最多 5 次</div></div><div class="right"><span class="badge ${mailReady ? "ok" : "muted"}">${mailReady ? "SMTP 就绪" : "SMTP 未就绪"}</span></div></div>
+    <div class="card-body">
+      ${testResult}
+      ${mailReady ? "" : notice("warn", "host、发件人未配置或邮件被关闭时无法发送；邀请仍会返回链接。")}
+      <form class="inline-form" data-form="system-test-email">
+        <label class="field grow">收件人邮箱<input name="to" type="email" placeholder="ops@example.com" autocomplete="off" required ${mailReady ? "" : "disabled"}></label>
+        <button class="btn primary" type="submit" ${mailReady ? "" : "disabled"}>发送测试邮件</button>
+      </form>
+      <p class="hint">测试失败时会返回 SMTP_NOT_CONFIGURED / SMTP_AUTH_FAILED / SMTP_CONNECT_FAILED / SMTP_TLS_FAILED 等错误码。</p>
+    </div>
+  </div>`;
+  return `${intro}
+    <form class="stack-form" data-form="system-settings">
+      ${groups.map(renderSystemGroup).join("")}
+      <div class="form-actions">
+        <button class="btn primary" type="submit">保存设置</button>
+        <button class="btn" type="button" data-action="refresh">撤销并刷新</button>
+        <span class="hint">留空的密码 / API Key 表示保留已有值；需要删除请点“清除”。</span>
+      </div>
+    </form>
+    ${testCard}`;
+}
+
+function renderSystemSettingsForbidden() {
+  return `<div class="card">
+    <div class="card-head"><div><div class="card-title">系统配置</div><div class="card-sub">仅平台管理员可访问</div></div><div class="right"><span class="badge err">403</span></div></div>
+    <div class="card-body">${notice("err", "当前账号不是平台管理员，无法查看或修改 SMTP、publicURL 与 AI 设置。请联系管理员授权。")}</div>
+  </div>`;
+}
+
+async function loadSystemSettings() {
+  state.systemError = "";
+  state.systemTest = null;
+  try {
+    state.system = await api("/system/settings");
+  } catch (err) {
+    state.system = null;
+    state.systemError = err.message;
+  }
+}
+
+function collectSystemSettings(form) {
+  const values = {};
+  const groups = (state.system && state.system.groups) || [];
+  for (const group of groups) {
+    for (const item of group.items || []) {
+      const input = field(form, item.key);
+      if (!input) continue;
+      if (item.secret) {
+        // secret 留空=不修改，只有输入了新值才提交。
+        if (input.value !== "") values[item.key] = input.value;
+      } else if (item.type === "boolean") {
+        const current = item.value === "true";
+        if (input.checked !== current) values[item.key] = input.checked ? "true" : "false";
+      } else {
+        const current = item.value == null ? "" : String(item.value);
+        if (input.value.trim() !== current) values[item.key] = input.value.trim();
+      }
+    }
+  }
+  return { values };
+}
+
+function applySystemResponse(data) {
+  if (!data) return;
+  state.system = {
+    groups: data.groups || [],
+    mail_ready: !!data.mail_ready,
+    ai_ready: !!data.ai_ready,
+  };
+  state.systemError = "";
+}
+
+async function submitSystemSettings(form) {
+  const payload = collectSystemSettings(form);
+  if (!Object.keys(payload.values).length) {
+    toast("没有变更", "ok");
+    return;
+  }
+  const data = await api("/system/settings", { method: "PUT", body: payload });
+  applySystemResponse(data);
+  state.systemTest = null;
+  renderCurrent();
+  const count = (data.updated || []).length;
+  toast(count ? `已保存 ${count} 项设置` : "没有变更", "ok");
+}
+
+function confirmSystemClear(key) {
+  const item = systemItem(key);
+  if (!item) return;
+  openModal(`清除 ${item.label}`, `<p>清除后该项在页面显示“未设置”，并且不会自动回退到环境变量。如需使用环境变量，请删除数据库中的对应记录。</p>`, `
+    <button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn danger" type="button" data-action="do-system-clear" data-key="${esc(key)}">确认清除</button>`);
+}
+
+async function clearSystemSetting(key) {
+  const data = await api("/system/settings", { method: "PUT", body: { clear: [key] } });
+  closeModal();
+  applySystemResponse(data);
+  state.systemTest = null;
+  renderCurrent();
+  toast("已清除", "ok");
+}
+
+async function submitSystemTestEmail(form) {
+  const to = field(form, "to").value.trim();
+  try {
+    const data = await api("/system/settings/test-email", { method: "POST", body: { to } });
+    state.systemTest = { tone: "ok", message: `测试邮件已发送到 ${data.to || to}` };
+    renderCurrent();
+    toast("测试邮件已发送", "ok");
+  } catch (err) {
+    state.systemTest = { tone: "err", message: `${err.message}${err.code ? `（${err.code}）` : ""}` };
+    renderCurrent();
+    toast(err.message, "err");
+  }
 }
 
 // ---------- 平台升级（P1-lite） ----------
@@ -2744,6 +2953,8 @@ async function refreshCurrent() {
       await loadProjectDetail(state.wizard.projectId, true);
     } else if (current.name === "settings" && current.tab === "platform") {
       await loadSelf();
+    } else if (current.name === "settings" && current.tab === "system") {
+      await loadSystemSettings();
     }
     renderCurrent();
     toast("已刷新", "ok");
@@ -2819,6 +3030,8 @@ async function handleAction(action, element) {
     case "delete-target": confirmDeleteTarget(element.dataset.id); break;
     case "do-delete-target": await deleteTarget(element.dataset.id); break;
     case "self-abort": await abortSelfUpgrade(element.dataset.id); break;
+    case "system-clear": confirmSystemClear(element.dataset.key); break;
+    case "do-system-clear": await clearSystemSetting(element.dataset.key); break;
     case "member-drawer": openMemberModal(); break;
     case "copy-invite": await copyInviteLink(element.dataset.url); break;
     case "revoke-invite": confirmRevokeInvite(element.dataset.id); break;
@@ -2865,6 +3078,8 @@ async function onSubmit(event) {
     else if (kind === "space") await submitSpace(form);
     else if (kind === "self-plan") await submitSelfPlan(form);
     else if (kind === "self-confirm") await submitSelfConfirm(form);
+    else if (kind === "system-settings") await submitSystemSettings(form);
+    else if (kind === "system-test-email") await submitSystemTestEmail(form);
     else if (kind === "invite-login") await submitInviteLogin(form);
     else if (kind === "invite-register") await submitInviteRegister(form);
   } catch (err) {
