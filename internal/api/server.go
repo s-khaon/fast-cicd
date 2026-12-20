@@ -82,6 +82,9 @@ type Server struct {
 	aiProvider ai.Provider
 	planTTL    time.Duration
 
+	// credentialTester 仅用于测试注入；生产为 nil，走真实网络探测。
+	credentialTester func(context.Context, credentialTestRequest) credentialTestResult
+
 	deployFactory func(kube.AuthPayload) (deploy.Cluster, error)
 	deployTimeout time.Duration
 	deployPoll    time.Duration
@@ -257,43 +260,43 @@ func (s *Server) Handler() http.Handler {
 			r.Post("/spaces", s.handleCreateSpace)
 
 			r.Route("/spaces/{sid}", func(r chi.Router) {
-				r.With(s.requireRole(model.RoleViewer)).Get("/members", s.handleListMembers)
-				r.With(s.requireRole(model.RoleOwner), s.rateLimit("member-add", 30, time.Minute)).Post("/members", s.handleAddMember)
-				r.With(s.requireRole(model.RoleOwner)).Get("/invitations", s.handleListInvitations)
-				r.With(s.requireRole(model.RoleOwner)).Delete("/invitations/{iid}", s.handleRevokeInvitation)
-				r.With(s.requireRole(model.RoleOwner), s.rateLimit("invite-resend", 30, time.Minute)).Post("/invitations/{iid}/resend", s.handleResendInvitation)
+				r.With(s.requireRole(model.RoleViewer, "member.list")).Get("/members", s.handleListMembers)
+				r.With(s.requireRole(model.RoleOwner, "member.add"), s.rateLimit("member-add", 30, time.Minute)).Post("/members", s.handleAddMember)
+				r.With(s.requireRole(model.RoleOwner, "invitation.list")).Get("/invitations", s.handleListInvitations)
+				r.With(s.requireRole(model.RoleOwner, "invitation.revoke")).Delete("/invitations/{iid}", s.handleRevokeInvitation)
+				r.With(s.requireRole(model.RoleOwner, "invitation.resend"), s.rateLimit("invite-resend", 30, time.Minute)).Post("/invitations/{iid}/resend", s.handleResendInvitation)
 
-				r.With(s.requireRole(model.RoleMember)).Get("/credentials", s.handleListCredentials)
-				r.With(s.requireRole(model.RoleOwner)).Post("/credentials", s.handleCreateCredential)
-				r.With(s.requireRole(model.RoleOwner)).Delete("/credentials/{cid}", s.handleRevokeCredential)
-				r.With(s.requireRole(model.RoleOwner)).Patch("/credentials/{cid}", s.handleUpdateCredential)
-				r.With(s.requireRole(model.RoleOwner)).Post("/credentials/test", s.handleTestCredential)
-				r.With(s.requireRole(model.RoleOwner)).Post("/credentials/ssh-key", s.handleGenerateSSHKey)
+				r.With(s.requireRole(model.RoleMember, "credential.list")).Get("/credentials", s.handleListCredentials)
+				r.With(s.requireRole(model.RoleMember, "credential.create")).Post("/credentials", s.handleCreateCredential)
+				r.With(s.requireRole(model.RoleMember, "credential.revoke")).Delete("/credentials/{cid}", s.handleRevokeCredential)
+				r.With(s.requireRole(model.RoleMember, "credential.update")).Patch("/credentials/{cid}", s.handleUpdateCredential)
+				r.With(s.requireRole(model.RoleMember, "credential.test")).Post("/credentials/test", s.handleTestCredential)
+				r.With(s.requireRole(model.RoleMember, "credential.ssh_key.generate")).Post("/credentials/ssh-key", s.handleGenerateSSHKey)
 
-				r.With(s.requireRole(model.RoleViewer)).Get("/onboarding", s.handleGetOnboarding)
-				r.With(s.requireRole(model.RoleMember)).Patch("/onboarding", s.handlePatchOnboarding)
+				r.With(s.requireRole(model.RoleViewer, "onboarding.read")).Get("/onboarding", s.handleGetOnboarding)
+				r.With(s.requireRole(model.RoleMember, "onboarding.update")).Patch("/onboarding", s.handlePatchOnboarding)
 
-				r.With(s.requireRole(model.RoleMember)).Post("/demo-projects", s.handleCreateDemoProject)
-				r.With(s.requireRole(model.RoleMember)).Post("/demo-projects/{pid}/reset", s.handleResetDemoProject)
-				r.With(s.requireRole(model.RoleMember)).Delete("/demo-projects/{pid}", s.handleDeleteDemoProject)
+				r.With(s.requireRole(model.RoleMember, "demo.create")).Post("/demo-projects", s.handleCreateDemoProject)
+				r.With(s.requireRole(model.RoleMember, "demo.reset")).Post("/demo-projects/{pid}/reset", s.handleResetDemoProject)
+				r.With(s.requireRole(model.RoleMember, "demo.delete")).Delete("/demo-projects/{pid}", s.handleDeleteDemoProject)
 
-				r.With(s.requireRole(model.RoleMember)).Get("/targets", s.handleListTargets)
-				r.With(s.requireRole(model.RoleOwner)).Post("/targets", s.handleCreateTarget)
-				r.With(s.requireRole(model.RoleOwner)).Delete("/targets/{tid}", s.handleDeleteTarget)
-				r.With(s.requireRole(model.RoleMember)).Post("/targets/{tid}/probe", s.handleProbeTarget)
-				r.With(s.requireRole(model.RoleMember)).Get("/targets/{tid}/namespaces", s.handleTargetNamespaces)
+				r.With(s.requireRole(model.RoleMember, "target.list")).Get("/targets", s.handleListTargets)
+				r.With(s.requireRole(model.RoleOwner, "target.create")).Post("/targets", s.handleCreateTarget)
+				r.With(s.requireRole(model.RoleOwner, "target.delete")).Delete("/targets/{tid}", s.handleDeleteTarget)
+				r.With(s.requireRole(model.RoleMember, "target.probe")).Post("/targets/{tid}/probe", s.handleProbeTarget)
+				r.With(s.requireRole(model.RoleMember, "target.namespaces")).Get("/targets/{tid}/namespaces", s.handleTargetNamespaces)
 
-				r.With(s.requireRole(model.RoleViewer)).Get("/projects", s.handleListProjects)
-				r.With(s.requireRole(model.RoleMember)).Post("/projects", s.handleCreateProject)
-				r.With(s.requireRole(model.RoleMember)).Post("/projects/detect", s.handleDetectProject)
-				r.With(s.requireRole(model.RoleMember)).Get("/projects/recommend", s.handleRecommendProject)
-				r.With(s.requireRole(model.RoleViewer)).Get("/projects/{pid}", s.handleGetProject)
-				r.With(s.requireRole(model.RoleMember)).Post("/projects/{pid}/validate", s.handleValidateProject)
-				r.With(s.requireRole(model.RoleMember)).Get("/projects/{pid}/refs", s.handleProjectRefs)
-				r.With(s.requireRole(model.RoleMember)).Post("/projects/{pid}/builds", s.handleCreateBuild)
-				r.With(s.requireRole(model.RoleMember)).Post("/projects/{pid}/specs/generate", s.handleGenerateSpec)
+				r.With(s.requireRole(model.RoleViewer, "project.list")).Get("/projects", s.handleListProjects)
+				r.With(s.requireRole(model.RoleMember, "project.create")).Post("/projects", s.handleCreateProject)
+				r.With(s.requireRole(model.RoleMember, "project.detect")).Post("/projects/detect", s.handleDetectProject)
+				r.With(s.requireRole(model.RoleMember, "project.recommend")).Get("/projects/recommend", s.handleRecommendProject)
+				r.With(s.requireRole(model.RoleViewer, "project.read")).Get("/projects/{pid}", s.handleGetProject)
+				r.With(s.requireRole(model.RoleMember, "project.validate")).Post("/projects/{pid}/validate", s.handleValidateProject)
+				r.With(s.requireRole(model.RoleMember, "project.refs")).Get("/projects/{pid}/refs", s.handleProjectRefs)
+				r.With(s.requireRole(model.RoleMember, "build.create")).Post("/projects/{pid}/builds", s.handleCreateBuild)
+				r.With(s.requireRole(model.RoleMember, "spec.generate")).Post("/projects/{pid}/specs/generate", s.handleGenerateSpec)
 
-				r.With(s.requireRole(model.RoleOwner)).Get("/audit-events", s.handleListAuditEvents)
+				r.With(s.requireRole(model.RoleOwner, "audit.list")).Get("/audit-events", s.handleListAuditEvents)
 			})
 
 			r.Get("/builds/{bid}", s.handleGetBuild)
@@ -479,7 +482,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) requireRole(min string) func(http.Handler) http.Handler {
+func (s *Server) requireRole(min, action string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			user := userFrom(r.Context())
@@ -503,7 +506,7 @@ func (s *Server) requireRole(min string) func(http.Handler) http.Handler {
 				return
 			}
 			if roleRank(m.Role) < roleRank(min) {
-				writeError(w, r, http.StatusForbidden, CodeForbidden, "当前角色无权执行该操作")
+				writeRoleForbidden(w, r, action, min, "当前角色无权执行该操作")
 				return
 			}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxMembership, &m)))

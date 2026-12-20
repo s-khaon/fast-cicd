@@ -266,6 +266,32 @@ func (f *fakeStore) GetCredential(_ context.Context, spaceID, id uuid.UUID) (mod
 	return model.Credential{}, store.ErrNotFound
 }
 
+func (f *fakeStore) UpdateCredentialPayload(_ context.Context, spaceID, id uuid.UUID, payloadEnc, fingerprint string) (model.Credential, error) {
+	for i, c := range f.credentials {
+		if c.ID == id && c.SpaceID == spaceID && c.RevokedAt == nil {
+			c.PayloadEnc = payloadEnc
+			c.Fingerprint = fingerprint
+			c.UpdatedAt = time.Unix(1000, 0)
+			f.credentials[i] = c
+			return c, nil
+		}
+	}
+	return model.Credential{}, store.ErrNotFound
+}
+
+func (f *fakeStore) RevokeCredential(_ context.Context, spaceID, id uuid.UUID) error {
+	for i, c := range f.credentials {
+		if c.ID == id && c.SpaceID == spaceID && c.RevokedAt == nil {
+			now := time.Unix(1000, 0)
+			c.RevokedAt = &now
+			c.UpdatedAt = now
+			f.credentials[i] = c
+			return nil
+		}
+	}
+	return store.ErrNotFound
+}
+
 func (f *fakeStore) CreateTarget(_ context.Context, t model.Target) (model.Target, error) {
 	if t.ID == uuid.Nil {
 		t.ID = uuid.New()

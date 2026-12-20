@@ -70,37 +70,63 @@ func (s *Server) handleTestCredential(w http.ResponseWriter, r *http.Request) {
 	if provider == "" {
 		provider = strings.TrimSpace(req.Type)
 	}
-	if provider == "" && req.CredentialID != "" {
-		if cid, err := uuid.Parse(req.CredentialID); err == nil {
-			if cred, err := s.store.GetCredential(r.Context(), sid, cid); err == nil {
-				user := userFrom(r.Context())
-				if cred.Visibility == "private" && user != nil && cred.OwnerUserID != user.ID {
-					writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
-					return
-				}
-				provider = credentialProvider(cred.Type)
-				plaintext, decErr := s.enc.Decrypt(cred.PayloadEnc, credentialAAD(cred.SpaceID, cred.ID))
-				if decErr != nil {
-					writeError(w, r, http.StatusInternalServerError, CodeInternal, "凭证解密失败")
-					return
-				}
-				var payload struct {
-					Token      string `json:"token"`
-					PrivateKey string `json:"private_key"`
-					Username   string `json:"username"`
-				}
-				_ = json.Unmarshal(plaintext, &payload)
-				if req.Token == "" {
-					req.Token = payload.Token
-				}
-				if req.PrivateKey == "" {
-					req.PrivateKey = payload.PrivateKey
-				}
-				if req.Username == "" {
-					req.Username = payload.Username
-				}
+	resourceID := ""
+	if strings.TrimSpace(req.CredentialID) != "" {
+		cid, err := uuid.Parse(strings.TrimSpace(req.CredentialID))
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "credential_id 不是合法 UUID")
+			return
+		}
+		cred, err := s.store.GetCredential(r.Context(), sid, cid)
+		if err != nil {
+			// 不存在、已撤销或跨空间统一 404，不泄露凭证元数据。
+			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+			return
+		}
+		if cred.Visibility == "private" {
+			user := userFrom(r.Context())
+			if user == nil || cred.OwnerUserID != user.ID {
+				writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+				return
+			}
+		} else {
+			membership := membershipFrom(r.Context())
+			if membership == nil || membership.Role != model.RoleOwner {
+				writeRoleForbidden(w, r, "credential.test", model.RoleOwner,
+					"共享凭证只能由空间 owner 测试；member 可以在项目与构建中引用")
+				return
 			}
 		}
+		// 已保存凭证以存储类型为准，避免用 A 类型凭证调用 B 类型探测。
+		provider = credentialProvider(cred.Type)
+		if provider == "" {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "该凭证类型暂不支持连接测试；可在项目校验或构建时验证")
+			return
+		}
+		plaintext, decErr := s.enc.Decrypt(cred.PayloadEnc, credentialAAD(cred.SpaceID, cred.ID))
+		if decErr != nil {
+			writeError(w, r, http.StatusInternalServerError, CodeInternal, "凭证解密失败")
+			return
+		}
+		var payload struct {
+			Token      string `json:"token"`
+			PrivateKey string `json:"private_key"`
+			Username   string `json:"username"`
+		}
+		_ = json.Unmarshal(plaintext, &payload)
+		if req.Token == "" {
+			req.Token = payload.Token
+		}
+		if req.PrivateKey == "" {
+			req.PrivateKey = payload.PrivateKey
+		}
+		if req.Username == "" {
+			req.Username = payload.Username
+		}
+		if strings.TrimSpace(req.BaseURL) == "" {
+			req.BaseURL = cred.BaseURL
+		}
+		resourceID = cred.ID.String()
 	}
 	if provider == "" {
 		writeError(w, r, http.StatusBadRequest, CodeValidation, "provider 不能为空")
@@ -110,18 +136,22 @@ func (s *Server) handleTestCredential(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
 	var result credentialTestResult
-	switch provider {
-	case "github":
-		result = testGitHub(ctx, req, started)
-	case "gitlab":
-		result = testGitLab(ctx, req, started)
-	case "ssh":
-		result = testSSH(ctx, req, started)
-	default:
-		writeError(w, r, http.StatusBadRequest, CodeValidation, "provider 必须是 github、gitlab 或 ssh")
-		return
+	if s.credentialTester != nil {
+		result = s.credentialTester(ctx, req)
+	} else {
+		switch provider {
+		case "github":
+			result = testGitHub(ctx, req, started)
+		case "gitlab":
+			result = testGitLab(ctx, req, started)
+		case "ssh":
+			result = testSSH(ctx, req, started)
+		default:
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "provider 必须是 github、gitlab 或 ssh")
+			return
+		}
 	}
-	s.audit(r, &sid, "credential.test", "credential", "", map[bool]string{true: "SUCCESS", false: "FAILURE"}[result.OK])
+	s.audit(r, &sid, "credential.test", "credential", resourceID, map[bool]string{true: "SUCCESS", false: "FAILURE"}[result.OK])
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -430,11 +460,24 @@ func (s *Server) handleGenerateSSHKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	visibility := req.Visibility
-	if visibility == "" || visibility == "shared" {
+	if visibility == "shared" {
 		visibility = "space"
+	}
+	membership := membershipFrom(r.Context())
+	if visibility == "" {
+		if membership != nil && membership.Role == model.RoleOwner {
+			visibility = "space"
+		} else {
+			visibility = "private"
+		}
 	}
 	if visibility != "space" && visibility != "private" {
 		writeError(w, r, http.StatusBadRequest, CodeValidation, "visibility 必须是 private 或 shared")
+		return
+	}
+	if visibility == "space" && (membership == nil || membership.Role != model.RoleOwner) {
+		writeRoleForbidden(w, r, "credential.ssh_key.generate", model.RoleOwner,
+			"共享 SSH 凭证只能由空间 owner 生成；member 可以生成 private 只读密钥")
 		return
 	}
 	username := strings.TrimSpace(req.Username)

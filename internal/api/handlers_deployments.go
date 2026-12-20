@@ -39,7 +39,7 @@ type deployHealth struct {
 }
 
 func (s *Server) handleDeployPlan(w http.ResponseWriter, r *http.Request) {
-	plan, spec, project, ok := s.authorizePlan(w, r, model.RoleMember)
+	plan, spec, project, ok := s.authorizePlan(w, r, model.RoleMember, "deployment.create")
 	if !ok {
 		return
 	}
@@ -345,7 +345,7 @@ func (s *Server) autoRollback(ctx context.Context, failed model.Deployment, acto
 }
 
 func (s *Server) handleRollbackDeployment(w http.ResponseWriter, r *http.Request) {
-	deployment, project, user, ok := s.authorizeDeployment(w, r, model.RoleMember)
+	deployment, project, user, ok := s.authorizeDeployment(w, r, model.RoleMember, "deployment.rollback")
 	if !ok {
 		return
 	}
@@ -413,7 +413,7 @@ func (s *Server) handleRollbackDeployment(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleGetDeployment(w http.ResponseWriter, r *http.Request) {
-	deployment, project, _, ok := s.authorizeDeployment(w, r, model.RoleViewer)
+	deployment, project, _, ok := s.authorizeDeployment(w, r, model.RoleViewer, "deployment.read")
 	if !ok {
 		return
 	}
@@ -433,7 +433,7 @@ func (s *Server) handleGetDeployment(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeploymentManifest(w http.ResponseWriter, r *http.Request) {
-	deployment, _, _, ok := s.authorizeDeployment(w, r, model.RoleViewer)
+	deployment, _, _, ok := s.authorizeDeployment(w, r, model.RoleViewer, "deployment.read")
 	if !ok {
 		return
 	}
@@ -443,7 +443,7 @@ func (s *Server) handleDeploymentManifest(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleDeploymentLogs(w http.ResponseWriter, r *http.Request) {
-	deployment, _, _, ok := s.authorizeDeployment(w, r, model.RoleViewer)
+	deployment, _, _, ok := s.authorizeDeployment(w, r, model.RoleViewer, "deployment.read")
 	if !ok {
 		return
 	}
@@ -520,7 +520,7 @@ func (s *Server) handleListDeployments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if roleRank(membership.Role) < roleRank(model.RoleViewer) {
-		writeError(w, r, http.StatusForbidden, CodeForbidden, "当前角色无权执行该操作")
+		writeRoleForbidden(w, r, "deployment.list", model.RoleViewer, "当前角色无权执行该操作")
 		return
 	}
 	if _, err := s.store.GetProject(r.Context(), sid, pid); err != nil {
@@ -536,7 +536,7 @@ func (s *Server) handleListDeployments(w http.ResponseWriter, r *http.Request) {
 }
 
 // authorizeDeployment 校验部署所属空间角色。
-func (s *Server) authorizeDeployment(w http.ResponseWriter, r *http.Request, minRole string) (model.Deployment, model.Project, *model.User, bool) {
+func (s *Server) authorizeDeployment(w http.ResponseWriter, r *http.Request, minRole, action string) (model.Deployment, model.Project, *model.User, bool) {
 	id, err := uuid.Parse(chi.URLParam(r, "did"))
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
@@ -563,7 +563,7 @@ func (s *Server) authorizeDeployment(w http.ResponseWriter, r *http.Request, min
 		return model.Deployment{}, model.Project{}, nil, false
 	}
 	if roleRank(m.Role) < roleRank(minRole) {
-		writeError(w, r, http.StatusForbidden, CodeForbidden, "当前角色无权执行该操作")
+		writeRoleForbidden(w, r, action, minRole, "当前角色无权执行该操作")
 		return model.Deployment{}, model.Project{}, nil, false
 	}
 	return deployment, project, user, true

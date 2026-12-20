@@ -104,7 +104,7 @@ func kubeError(code, message string) error {
 	return kube.NewError(code, message)
 }
 
-func (s *Server) projectSource(ctx context.Context, project model.Project, sc model.SourceConnection) (source.Provider, error) {
+func (s *Server) projectSource(ctx context.Context, project model.Project, sc model.SourceConnection, user *model.User) (source.Provider, error) {
 	if project.SourceKind == model.SourceDemo {
 		return s.sourceFactory(source.Config{
 			Kind:     model.SourceDemo,
@@ -116,7 +116,7 @@ func (s *Server) projectSource(ctx context.Context, project model.Project, sc mo
 	if project.SourceCredentialID == nil {
 		return nil, kubeError("INVALID_CREDENTIAL", "项目未绑定源码凭证")
 	}
-	_, plaintext, err := s.credentialPayload(ctx, project.SpaceID, *project.SourceCredentialID, sourceUse(project.SourceKind), nil)
+	_, plaintext, err := s.credentialPayload(ctx, project.SpaceID, *project.SourceCredentialID, sourceUse(project.SourceKind), user)
 	if err != nil {
 		return nil, err
 	}
@@ -364,7 +364,7 @@ func (s *Server) handleValidateProject(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	provider, err := s.projectSource(r.Context(), project, sc)
+	provider, err := s.projectSource(r.Context(), project, sc, userFrom(r.Context()))
 	if err != nil {
 		s.writeKubeError(w, r, err)
 		return
@@ -419,7 +419,7 @@ func (s *Server) handleProjectRefs(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	provider, err := s.projectSource(r.Context(), project, sc)
+	provider, err := s.projectSource(r.Context(), project, sc, userFrom(r.Context()))
 	if err != nil {
 		s.writeKubeError(w, r, err)
 		return

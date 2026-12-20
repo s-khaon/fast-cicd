@@ -110,14 +110,26 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	visibility := req.Visibility
-	if visibility == "" {
-		visibility = "space"
-	}
 	if visibility == "shared" {
 		visibility = "space"
 	}
+	membership := membershipFrom(r.Context())
+	user := userFrom(r.Context())
+	if visibility == "" {
+		// member 默认创建 private；owner 保持历史默认 shared。
+		if membership != nil && membership.Role == model.RoleOwner {
+			visibility = "space"
+		} else {
+			visibility = "private"
+		}
+	}
 	if visibility != "space" && visibility != "private" {
 		writeError(w, r, http.StatusBadRequest, CodeValidation, "visibility 必须是 shared 或 private")
+		return
+	}
+	if visibility == "space" && (membership == nil || membership.Role != model.RoleOwner) {
+		writeRoleForbidden(w, r, "credential.create", model.RoleOwner,
+			"共享凭证只能由空间 owner 创建；member 可以创建 private 凭证")
 		return
 	}
 	allowedUses := req.AllowedUses
@@ -161,7 +173,6 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	user := userFrom(r.Context())
 	credID := uuid.New()
 	enc, err := s.enc.Encrypt(req.Payload, credentialAAD(sid, credID))
 	if err != nil {
@@ -215,6 +226,30 @@ func (s *Server) handleListCredentials(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": filtered})
 }
 
+// authorizeCredentialManage 统一校验凭证管理权限：
+// private 仅创建者本人；shared(space) 仅空间 owner。
+// 返回 false 时已写入 HTTP 响应。
+func (s *Server) authorizeCredentialManage(w http.ResponseWriter, r *http.Request, cred model.Credential, action, sharedMessage string) bool {
+	user := userFrom(r.Context())
+	if cred.Visibility == "private" {
+		if user == nil || cred.OwnerUserID != user.ID {
+			// 不泄露私有凭证是否存在。
+			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+			return false
+		}
+		return true
+	}
+	membership := membershipFrom(r.Context())
+	if membership == nil || membership.Role != model.RoleOwner {
+		if sharedMessage == "" {
+			sharedMessage = "共享凭证只能由空间 owner 管理"
+		}
+		writeRoleForbidden(w, r, action, model.RoleOwner, sharedMessage)
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleUpdateCredential(w http.ResponseWriter, r *http.Request) {
 	sid, ok := pathUUID(w, r, "sid", "资源不存在")
 	if !ok {
@@ -234,6 +269,9 @@ func (s *Server) handleUpdateCredential(w http.ResponseWriter, r *http.Request) 
 	cred, err := s.store.GetCredential(r.Context(), sid, cid)
 	if err != nil {
 		s.writeStoreError(w, r, err)
+		return
+	}
+	if !s.authorizeCredentialManage(w, r, cred, "credential.update", "共享凭证只能由空间 owner 补写 known_hosts") {
 		return
 	}
 	if cred.Type != model.CredentialSSH {
@@ -278,6 +316,14 @@ func (s *Server) handleRevokeCredential(w http.ResponseWriter, r *http.Request) 
 	}
 	cid, ok := pathUUID(w, r, "cid", "资源不存在")
 	if !ok {
+		return
+	}
+	cred, err := s.store.GetCredential(r.Context(), sid, cid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	if !s.authorizeCredentialManage(w, r, cred, "credential.revoke", "共享凭证只能由空间 owner 撤销") {
 		return
 	}
 	if err := s.store.RevokeCredential(r.Context(), sid, cid); err != nil {

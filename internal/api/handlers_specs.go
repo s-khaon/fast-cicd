@@ -78,7 +78,7 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	files, err := s.readSpecEvidence(r.Context(), project, sc, build)
+	files, err := s.readSpecEvidence(r.Context(), project, sc, build, userFrom(r.Context()))
 	if err != nil {
 		s.writeSourceError(w, r, err)
 		return
@@ -267,8 +267,8 @@ func (s *Server) resolveSpecBuild(ctx context.Context, project model.Project, bu
 }
 
 // readSpecEvidence 从只读快照中提取 Dockerfile / 清单 / .env.example 等证据，不落盘。
-func (s *Server) readSpecEvidence(ctx context.Context, project model.Project, sc model.SourceConnection, build model.Build) (map[string][]byte, error) {
-	provider, err := s.projectSource(ctx, project, sc)
+func (s *Server) readSpecEvidence(ctx context.Context, project model.Project, sc model.SourceConnection, build model.Build, user *model.User) (map[string][]byte, error) {
+	provider, err := s.projectSource(ctx, project, sc, user)
 	if err != nil {
 		return nil, err
 	}
@@ -374,7 +374,7 @@ func (s *Server) selectAIProvider(ctx context.Context, choice string) (ai.Provid
 }
 
 func (s *Server) handleGetSpec(w http.ResponseWriter, r *http.Request) {
-	spec, project, _, ok := s.authorizeSpec(w, r, model.RoleViewer)
+	spec, project, _, ok := s.authorizeSpec(w, r, model.RoleViewer, "spec.read")
 	if !ok {
 		return
 	}
@@ -385,7 +385,7 @@ func (s *Server) handleGetSpec(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePatchSpec(w http.ResponseWriter, r *http.Request) {
-	spec, project, user, ok := s.authorizeSpec(w, r, model.RoleMember)
+	spec, project, user, ok := s.authorizeSpec(w, r, model.RoleMember, "spec.update")
 	if !ok {
 		return
 	}
@@ -502,7 +502,7 @@ func (s *Server) handlePatchSpec(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
-	spec, project, user, ok := s.authorizeSpec(w, r, model.RoleMember)
+	spec, project, user, ok := s.authorizeSpec(w, r, model.RoleMember, "spec.confirm")
 	if !ok {
 		return
 	}
@@ -664,7 +664,7 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request) {
-	plan, spec, project, ok := s.authorizePlan(w, r, model.RoleViewer)
+	plan, spec, project, ok := s.authorizePlan(w, r, model.RoleViewer, "plan.read")
 	if !ok {
 		return
 	}
@@ -679,7 +679,7 @@ func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePlanManifest(w http.ResponseWriter, r *http.Request) {
-	plan, _, _, ok := s.authorizePlan(w, r, model.RoleViewer)
+	plan, _, _, ok := s.authorizePlan(w, r, model.RoleViewer, "plan.read")
 	if !ok {
 		return
 	}
@@ -689,7 +689,7 @@ func (s *Server) handlePlanManifest(w http.ResponseWriter, r *http.Request) {
 }
 
 // authorizeSpec 解析 spec 所属项目并执行空间角色校验。
-func (s *Server) authorizeSpec(w http.ResponseWriter, r *http.Request, minRole string) (model.DeploymentSpec, model.Project, *model.User, bool) {
+func (s *Server) authorizeSpec(w http.ResponseWriter, r *http.Request, minRole, action string) (model.DeploymentSpec, model.Project, *model.User, bool) {
 	specID, err := uuid.Parse(chi.URLParam(r, "spec_id"))
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
@@ -716,13 +716,13 @@ func (s *Server) authorizeSpec(w http.ResponseWriter, r *http.Request, minRole s
 		return model.DeploymentSpec{}, model.Project{}, nil, false
 	}
 	if roleRank(m.Role) < roleRank(minRole) {
-		writeError(w, r, http.StatusForbidden, CodeForbidden, "当前角色无权执行该操作")
+		writeRoleForbidden(w, r, action, minRole, "当前角色无权执行该操作")
 		return model.DeploymentSpec{}, model.Project{}, nil, false
 	}
 	return spec, project, user, true
 }
 
-func (s *Server) authorizePlan(w http.ResponseWriter, r *http.Request, minRole string) (model.DeployPlan, model.DeploymentSpec, model.Project, bool) {
+func (s *Server) authorizePlan(w http.ResponseWriter, r *http.Request, minRole, action string) (model.DeployPlan, model.DeploymentSpec, model.Project, bool) {
 	hash := strings.TrimSpace(chi.URLParam(r, "plan_hash"))
 	if hash == "" || len(hash) != 64 {
 		writeError(w, r, http.StatusNotFound, CodeNotFound, "plan 不存在")
@@ -754,7 +754,7 @@ func (s *Server) authorizePlan(w http.ResponseWriter, r *http.Request, minRole s
 		return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
 	}
 	if roleRank(m.Role) < roleRank(minRole) {
-		writeError(w, r, http.StatusForbidden, CodeForbidden, "当前角色无权执行该操作")
+		writeRoleForbidden(w, r, action, minRole, "当前角色无权执行该操作")
 		return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
 	}
 	return plan, spec, project, true

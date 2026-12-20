@@ -33,7 +33,7 @@ type createBuildRequest struct {
 var buildArgKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
 var secretIDPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`)
 
-func (s *Server) authorizeBuild(w http.ResponseWriter, r *http.Request, minRole string) (model.Build, *model.User, bool) {
+func (s *Server) authorizeBuild(w http.ResponseWriter, r *http.Request, minRole, action string) (model.Build, *model.User, bool) {
 	user := userFrom(r.Context())
 	bid, err := uuid.Parse(chi.URLParam(r, "bid"))
 	if err != nil {
@@ -59,7 +59,7 @@ func (s *Server) authorizeBuild(w http.ResponseWriter, r *http.Request, minRole 
 		return model.Build{}, nil, false
 	}
 	if roleRank(m.Role) < roleRank(minRole) {
-		writeError(w, r, http.StatusForbidden, CodeForbidden, "当前角色无权执行该操作")
+		writeRoleForbidden(w, r, action, minRole, "当前角色无权执行该操作")
 		return model.Build{}, nil, false
 	}
 	return build, user, true
@@ -185,7 +185,7 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	provider, err := s.projectSource(r.Context(), project, sc)
+	provider, err := s.projectSource(r.Context(), project, sc, userFrom(r.Context()))
 	if err != nil {
 		s.writeKubeError(w, r, err)
 		return
@@ -260,7 +260,7 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetBuild(w http.ResponseWriter, r *http.Request) {
-	build, _, ok := s.authorizeBuild(w, r, model.RoleViewer)
+	build, _, ok := s.authorizeBuild(w, r, model.RoleViewer, "build.read")
 	if !ok {
 		return
 	}
@@ -284,7 +284,7 @@ func (s *Server) handleGetBuild(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCancelBuild(w http.ResponseWriter, r *http.Request) {
-	build, _, ok := s.authorizeBuild(w, r, model.RoleMember)
+	build, _, ok := s.authorizeBuild(w, r, model.RoleMember, "build.cancel")
 	if !ok {
 		return
 	}
@@ -308,7 +308,7 @@ func (s *Server) handleCancelBuild(w http.ResponseWriter, r *http.Request) {
 
 // handleBuildLogs 通过 SSE 回放并持续推送构建日志。
 func (s *Server) handleBuildLogs(w http.ResponseWriter, r *http.Request) {
-	build, _, ok := s.authorizeBuild(w, r, model.RoleViewer)
+	build, _, ok := s.authorizeBuild(w, r, model.RoleViewer, "build.logs")
 	if !ok {
 		return
 	}
