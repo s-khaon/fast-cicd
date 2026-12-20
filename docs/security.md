@@ -104,7 +104,7 @@ M1 为每个凭证记录允许的用途，使用前逐项校验；类型与默�
 
 - 控制面 `noProxy` 留空时自动覆盖 `localhost,127.0.0.1,.svc,.cluster.local,kubernetes.default.svc,<release>,<release>-postgres`；如镜像仓库、外部 PG 也在集群内，请显式追加，避免内部流量绕进代理。
 - Runner 推送 Harbor 时会把当前 registry 主机追加进 `NO_PROXY`/`no_proxy`，避免推送被代理拦截。
-- 代理凭证通过 Kubernetes Secret/`--set-file` 注入，不要写进 values、Dockerfile 或日志；平台不会回显代理 URL 中的用户名密码。
+- 代理 URL 会进入 Helm 渲染的 ConfigMap；如含凭证，请限制 ConfigMap 读权限或用同名 Secret 环境变量覆盖，不要写进 values 文件、Dockerfile 或日志；平台不会回显代理 URL 中的用户名密码。
 - 若 Harbor 使用自签证书，优先在 Runner 信任链中安装 CA；`FAST_CICD_REGISTRY_INSECURE=true` 仅用于调试，会降级 digest 回读为 HTTP。
 
 ## 构建产物与 imagePullSecret

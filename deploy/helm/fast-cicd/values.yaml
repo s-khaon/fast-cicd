@@ -216,7 +216,8 @@ affinity: {}
 # 控制面出网代理：只影响控制面访问 GitHub/GitLab/AI/SMTP，与 runner.env 的
 # 构建/拉取代理完全分离。noProxy 留空时自动覆盖集群内 Service、PostgreSQL、
 # K8s API 与回环地址，避免把内部流量送进代理。
-# 代理凭证请通过 existingSecret 或 `--set-file` 注入，不要提交到 values。
+# 代理 URL 会进入渲染后的 ConfigMap；如含凭证，请限制 ConfigMap 读权限，
+# 或用同名 env 从 Secret 覆盖，且不要把凭证提交到 values/镜像层/日志。
 proxy:
   httpProxy: ""
   httpsProxy: ""

@@ -154,7 +154,7 @@ Runner 自带轻量探针端口（默认 `:8081`，`FAST_CICD_RUNNER_HEALTH_ADDR
 localhost,127.0.0.1,.svc,.cluster.local,kubernetes.default.svc,<release>,<release>-postgres
 ```
 
-请按实际环境追加镜像仓库、外部 PostgreSQL、自建 GitLab 等内部地址；集群内 `.svc`/`.cluster.local` 的 Service（含集群内 registry）已被默认覆盖，集群外自建 registry 需显式追加。代理凭证通过 Secret 注入或 `--set-file`，不会写入日志、镜像层或 `/metrics`；`NO_PROXY` 命中时走直连，仍会经过源码出站白名单校验。
+请按实际环境追加镜像仓库、外部 PostgreSQL、自建 GitLab 等内部地址；集群内 `.svc`/`.cluster.local` 的 Service（含集群内 registry）已被默认覆盖，集群外自建 registry 需显式追加。代理 URL 会进入 Helm 渲染的 ConfigMap，如含凭证请限制 ConfigMap 读权限或用同名 Secret 环境变量覆盖；平台不会把代理凭证写入日志、镜像层或 `/metrics`。`NO_PROXY` 命中时走直连，仍会经过源码出站白名单校验。
 
 > 启用代理后，目标域名的最终解析由代理完成，netguard 的防 DNS rebinding 直连校验不再覆盖该段链路；请在代理侧限制可达目的地址，或把私网 GitLab/SSH 放入 `NO_PROXY` 走直连。
 
