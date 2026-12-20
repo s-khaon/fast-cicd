@@ -23,6 +23,15 @@ helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
   --set ingress.host=fast-cicd.example.com
 ```
 
+默认镜像 tag 为 `v0.1.7`（`image.tag` / `runner.image.tag` 留空时取 `v<appVersion>`，与 release 推送的 `vX.Y.Z` 一致）。使用自建仓库或自定义版本时显式覆盖：
+
+```bash
+helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
+  --version 0.1.7 -n fast-cicd --create-namespace \
+  --set image.repository=registry.example.com/fast-cicd/fast-cicd --set image.tag=v0.1.7 \
+  --set runner.image.repository=registry.example.com/fast-cicd/fast-cicd-runner --set runner.image.tag=v0.1.7
+```
+
 ## 方式 B：本地 Helm chart（当前仓库）
 
 ```bash
@@ -38,6 +47,8 @@ helm install fast-cicd ./deploy/helm/fast-cicd \
   -f examples/helm/values-quickstart.yaml \
   --set ingress.host=fast-cicd.example.com
 ```
+
+本地 chart 默认 tag 同为 `v0.1.7`；镜像地址或版本不同时用 `--set image.repository` / `--set image.tag` / `--set runner.image.repository` / `--set runner.image.tag` 覆盖。
 
 ## 方式 C：kustomize 离线
 

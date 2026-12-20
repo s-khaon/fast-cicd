@@ -86,6 +86,17 @@ kubectl -n fast-cicd get secret fast-cicd-app \
   -o jsonpath='{.data.bootstrap-password}' | base64 -d; echo
 ```
 
+默认镜像 tag 为 `v0.1.7`：`image.tag` / `runner.image.tag` 留空时 chart 取 `v<appVersion>`，与 release 流水线推送的 `vX.Y.Z` 一致（不会回退到 `latest`）。使用自建仓库或自定义版本时显式覆盖：
+
+```bash
+helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
+  --version 0.1.7 -n fast-cicd --create-namespace \
+  --set image.repository=registry.example.com/fast-cicd/fast-cicd \
+  --set image.tag=v0.1.7 \
+  --set runner.image.repository=registry.example.com/fast-cicd/fast-cicd-runner \
+  --set runner.image.tag=v0.1.7
+```
+
 ### 方式 B：本地 Helm chart（当前仓库）
 
 ```bash
@@ -101,6 +112,8 @@ helm install fast-cicd ./deploy/helm/fast-cicd \
   -f examples/helm/values-quickstart.yaml \
   --set ingress.host=fast-cicd.example.com
 ```
+
+本地 chart 同样默认取 `v0.1.7`；自建仓库构建的镜像需与默认 tag 一致，或用 `--set image.repository=... --set image.tag=v0.1.7 --set runner.image.repository=... --set runner.image.tag=v0.1.7` 覆盖。
 
 ### 方式 C：kustomize 离线
 

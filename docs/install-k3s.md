@@ -54,6 +54,10 @@ helm install fast-cicd ./deploy/helm/fast-cicd \
 | `ingress.className` | `traefik` | K3s 默认 IngressClass |
 | `ingress.host` | `fast-cicd.example.com` | 必须替换 |
 | `ingress.tls.enabled` | `false` | 启用后需提供 `ingress.tls.secretName` |
+| `image.repository` | `ghcr.io/fast-cicd/fast-cicd` | 控制面镜像仓库，内网替换为自建仓库地址 |
+| `image.tag` | `v0.1.7`（取 `v<appVersion>`） | 留空即默认 `v0.1.7`，与 release 推送的 `vX.Y.Z` 一致；自定义版本时显式覆盖 |
+| `runner.image.repository` | `ghcr.io/fast-cicd/fast-cicd-runner` | Runner 镜像仓库 |
+| `runner.image.tag` | `v0.1.7`（取 `v<appVersion>`） | 与控制面一致，留空即默认 `v0.1.7`；自定义版本时显式覆盖 |
 | `config.cookieSecure` | `true` | 启用 TLS 时保持 true；纯 HTTP 调试改为 false |
 | `config.bootstrapEmail` | `admin@example.com` | 初始管理员邮箱 |
 | `secrets.bootstrapPassword` | 自动生成 | 也可显式提供（≥12 字符） |

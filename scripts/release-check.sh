@@ -79,11 +79,47 @@ if command -v helm >/dev/null 2>&1; then
   # P1-lite 渲染断言：关闭时零残留；开启时 upgrader SA 继承 imagePullSecrets；
   # namespace/deployment 只允许留空或等于实际值，其他值必须 fail。
   off_render="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0)"
+  # 镜像行取值：兼容带引号的 image: 行（只渲染控制面/Runner 模板，不含 postgres）。
+  images_of() { printf '%s\n' "$1" | awk '/^[[:space:]]*image:[[:space:]]/{gsub(/"/, "", $2); print $2}'; }
+
   # 默认镜像 tag 必须与 release 推送的 vX.Y.Z 一致（appVersion 本身不带 v 前缀）。
-  if [ "$(printf '%s' "${off_render}" | grep -c ":v${version}")" -ge 3 ]; then
-    info "默认镜像 tag 为 v${version}（与 release 推送一致）"
+  ctl_images="$(images_of "$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd \
+    --kube-version 1.30.0 --show-only templates/deployment.yaml)")"
+  if [ -n "${ctl_images}" ] && [ -z "$(printf '%s\n' "${ctl_images}" | grep -v ":v${version}\$" || true)" ]; then
+    info "默认控制面镜像以 :v${version} 结尾"
   else
-    err "默认镜像 tag 不是 v${version}"
+    err "默认控制面镜像未以 :v${version} 结尾：$(printf '%s' "${ctl_images}" | tr '\n' ' ')"
+  fi
+  runner_images="$(images_of "$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd \
+    --kube-version 1.30.0 --show-only templates/runner.yaml)")"
+  if [ -n "${runner_images}" ] && [ -z "$(printf '%s\n' "${runner_images}" | grep -v ":v${version}\$" || true)" ]; then
+    info "默认 Runner 镜像以 :v${version} 结尾"
+  else
+    err "默认 Runner 镜像未以 :v${version} 结尾：$(printf '%s' "${runner_images}" | tr '\n' ' ')"
+  fi
+
+  # 显式 image.tag / runner.image.tag 仍然优先于默认值。
+  override_ctl="$(images_of "$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd \
+    --kube-version 1.30.0 --show-only templates/deployment.yaml --set image.tag=custom)")"
+  if [ -n "${override_ctl}" ] && [ -z "$(printf '%s\n' "${override_ctl}" | grep -v ':custom$' || true)" ]; then
+    info "显式 image.tag=custom 覆盖默认控制面 tag"
+  else
+    err "显式 image.tag=custom 未生效：$(printf '%s' "${override_ctl}" | tr '\n' ' ')"
+  fi
+  override_runner="$(images_of "$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd \
+    --kube-version 1.30.0 --show-only templates/runner.yaml --set runner.image.tag=custom)")"
+  if [ -n "${override_runner}" ] && [ -z "$(printf '%s\n' "${override_runner}" | grep -v ':custom$' || true)" ]; then
+    info "显式 runner.image.tag=custom 覆盖默认 Runner tag"
+  else
+    err "显式 runner.image.tag=custom 未生效：$(printf '%s' "${override_runner}" | tr '\n' ' ')"
+  fi
+  # 显式写成带 v 的 tag（vX.Y.Z）时不得重复加 v。
+  explicit_v="$(images_of "$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd \
+    --kube-version 1.30.0 --show-only templates/deployment.yaml --set image.tag=v${version})")"
+  if [ -n "${explicit_v}" ] && [ -z "$(printf '%s\n' "${explicit_v}" | grep -v ":v${version}\$" || true)" ]; then
+    info "显式 image.tag=v${version} 不重复加 v 前缀"
+  else
+    err "显式 image.tag=v${version} 渲染异常：$(printf '%s' "${explicit_v}" | tr '\n' ' ')"
   fi
   if printf '%s' "${off_render}" | grep -q 'self-dispatch\|self-upgrader'; then
     err "selfManagement.lite=false 仍渲染了自升级对象"
@@ -201,6 +237,17 @@ if [ "$(grep -c 'VERSION=${{ steps.meta.outputs.version }}' "${release_yml}")" -
   info "两个镜像都注入同一 VERSION，Runner 二进制版本随 tag"
 else
   err "Runner 镜像未注入 VERSION 或 Dockerfile.runner 未写入版本"
+fi
+# tag 规则必须仍是 vX.Y.Z：tag 触发 + 镜像直接使用 GITHUB_REF_NAME，
+# 与 chart 默认的 v<appVersion>（当前 v${version}）保持一致。
+app_version="$(awk -F'"' '/^appVersion:/{print $2}' deploy/helm/fast-cicd/Chart.yaml)"
+if grep -qE '^[[:space:]]+-[[:space:]]+"v\*"$' "${release_yml}" \
+  && grep -q 'IMAGE_REPO}:${GITHUB_REF_NAME}' "${release_yml}" \
+  && grep -q 'RUNNER_IMAGE_REPO}:${GITHUB_REF_NAME}' "${release_yml}" \
+  && [ "v${app_version}" = "v${version}" ]; then
+  info "release.yml tag 规则为 vX.Y.Z，与 chart 默认 v${app_version} 一致"
+else
+  err "release.yml tag 规则与 chart 默认（v${app_version}）不一致"
 fi
 
 # 7. SPDX 与密钥扫描

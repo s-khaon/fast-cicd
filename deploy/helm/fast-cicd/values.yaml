@@ -3,7 +3,8 @@
 
 image:
   repository: ghcr.io/fast-cicd/fast-cicd
-  # 留空时使用 v<appVersion>（release 流水线推送的镜像 tag 为 vX.Y.Z）。
+  # 留空时默认 v<appVersion>（当前为 v0.1.7，与 release 流水线推送的 vX.Y.Z 一致）；
+  # 使用自建仓库或指定版本时显式覆盖：repository=<registry>/<repo>、tag=<version>。
   tag: ""
   pullPolicy: IfNotPresent
 
@@ -139,7 +140,7 @@ runner:
   mode: internal
   image:
     repository: ghcr.io/fast-cicd/fast-cicd-runner
-    # 留空时与 image.tag 一致：v<appVersion>。
+    # 留空时与 image.tag 一致：v<appVersion>（当前 v0.1.7）；自定义仓库/tag 时显式覆盖。
     tag: ""
     pullPolicy: IfNotPresent
   replicas: 1
