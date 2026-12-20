@@ -324,6 +324,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		ID:                   uuid.New(),
 		SpaceID:              sid,
 		Name:                 req.Name,
+		AppName:              slugify(req.Name),
 		SourceKind:           req.SourceKind,
 		RepoRef:              strings.TrimSpace(req.RepoRef),
 		DockerfilePath:       dockerfilePath,
@@ -463,4 +464,13 @@ func slugify(name string) string {
 		out = "app"
 	}
 	return out
+}
+
+// projectAppName 返回项目的 Kubernetes 应用名。
+// 应用名由项目决定（创建时写入 project.app_name），spec.App.Name 不允许改写。
+func projectAppName(project model.Project) string {
+	if strings.TrimSpace(project.AppName) != "" {
+		return project.AppName
+	}
+	return slugify(project.Name)
 }

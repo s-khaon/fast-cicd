@@ -97,7 +97,7 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 	}
 	facts := appspec.ExtractFacts(files, appspec.Options{
 		DockerfilePath:  project.DockerfilePath,
-		AppName:         slugify(project.Name),
+		AppName:         projectAppName(project),
 		BaseDomain:      baseDomain,
 		TargetNamespace: namespace,
 		Quota:           quota,
@@ -154,6 +154,8 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 	evidence.AIFallback = fallback
 	evidence.FillRate = appspec.FillRate(spec, evidence)
 	spec.SchemaVersion = appspec.SchemaVersion
+	// 应用名由项目决定，AI 与用户都不能改写；部署与回滚按项目归属同一工作负载。
+	spec.App.Name = projectAppName(project)
 
 	allowedDigests, err := s.projectDigests(r.Context(), project.ID, artifact)
 	if err != nil {
@@ -412,6 +414,11 @@ func (s *Server) handlePatchSpec(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, CodeValidation, "app_spec 不是合法 AppSpec: "+err.Error())
 		return
 	}
+	if newSpec.App.Name != projectAppName(project) {
+		writeError(w, r, http.StatusUnprocessableEntity, "APP_NAME_IMMUTABLE",
+			"应用名由项目决定（"+projectAppName(project)+"），不能通过 spec 修改")
+		return
+	}
 	var oldSpec appspec.AppSpec
 	if err := json.Unmarshal(spec.AppSpecJSON, &oldSpec); err != nil {
 		writeError(w, r, http.StatusConflict, CodeValidation, "当前 spec 无法解析，请重新生成")
@@ -538,6 +545,11 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 	var current appspec.AppSpec
 	if err := json.Unmarshal(spec.AppSpecJSON, &current); err != nil {
 		writeError(w, r, http.StatusConflict, CodeValidation, "spec 无法解析，请重新生成")
+		return
+	}
+	if current.App.Name != projectAppName(project) {
+		writeError(w, r, http.StatusUnprocessableEntity, "APP_NAME_IMMUTABLE",
+			"spec 的应用名（"+current.App.Name+"）与项目应用名（"+projectAppName(project)+"）不一致，请重新生成 spec")
 		return
 	}
 	if v := strings.TrimSpace(req.IngressHost); v != "" && !strings.EqualFold(v, current.Ingress.Host) {

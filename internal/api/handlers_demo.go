@@ -144,6 +144,7 @@ func (s *Server) handleCreateDemoProject(w http.ResponseWriter, r *http.Request)
 		ID:                   uuid.New(),
 		SpaceID:              sid,
 		Name:                 name,
+		AppName:              slugify(name),
 		SourceKind:           model.SourceDemo,
 		RepoRef:              "demo-node",
 		DockerfilePath:       "Dockerfile",

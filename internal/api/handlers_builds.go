@@ -3,8 +3,6 @@
 package api
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -132,7 +130,8 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, CodeValidation, "镜像仓库凭证类型必须是 registry")
 		return
 	}
-	if _, err := parseRegistryCredential(regPlain); err != nil {
+	reg, err := parseRegistryCredential(regPlain)
+	if err != nil {
 		writeError(w, r, http.StatusBadRequest, CodeValidation, err.Error())
 		return
 	}
@@ -232,8 +231,24 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 	}
 	configJSON, _ := json.Marshal(config)
 	argsJSON, _ := json.Marshal(req.BuildArgs)
-	keySum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%s", sid, pid, commit, project.DockerfilePath)))
-	idempotencyKey := hex.EncodeToString(keySum[:])
+	// 幂等键必须覆盖所有影响镜像内容的输入：构建参数、目标仓库/registry 与仓库凭证。
+	// 同 commit 但参数不同时必须新建构建，否则会复用旧 digest 并部署错误镜像。
+	secretIDs := make([]string, 0, len(req.Secrets))
+	for _, ref := range req.Secrets {
+		secretIDs = append(secretIDs, ref.ID)
+	}
+	idempotencyKey := model.BuildIdempotencyKey(model.BuildKeyInput{
+		SpaceID:              sid.String(),
+		ProjectID:            pid.String(),
+		CommitSHA:            commit,
+		Ref:                  ref,
+		DockerfilePath:       project.DockerfilePath,
+		ImageRegistry:        reg.Registry,
+		ImageRepository:      imageRepo,
+		RegistryCredentialID: regCredID.String(),
+		BuildArgsHash:        model.BuildArgsHash(req.BuildArgs),
+		SecretIDs:            secretIDs,
+	})
 
 	build := model.Build{
 		ID:             uuid.New(),

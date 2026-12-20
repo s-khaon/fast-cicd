@@ -92,18 +92,10 @@ func (s *Server) handleDeployPlan(w http.ResponseWriter, r *http.Request) {
 		}
 		rollbackOf = &id
 	}
-	used, err := s.store.UseDeployPlan(r.Context(), plan.ID)
-	if err != nil {
-		s.writeStoreError(w, r, err)
-		return
-	}
-	if !used {
-		writeError(w, r, http.StatusConflict, appspec.CodePlanUsed, "plan 已被使用，请重新确认生成新 plan")
-		return
-	}
+	// plan 的占用与 revision 计算在 store 的 (target, namespace) 锁内原子完成。
 	deployment, err := s.createDeploymentRecord(r.Context(), project, spec, plan, target, rollbackOf, userFrom(r.Context()).ID)
 	if err != nil {
-		s.writeStoreError(w, r, err)
+		s.writeDeployError(w, r, err)
 		return
 	}
 	actor := userFrom(r.Context()).ID
@@ -120,16 +112,15 @@ func (s *Server) handleDeployPlan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"deployment": deployment, "plan": plan})
 }
 
+// errAppNameMismatch 表示 spec 中的应用名与项目应用名不一致（历史数据或绕过 PATCH 的写入）。
+var errAppNameMismatch = errors.New("spec 应用名与项目应用名不一致")
+
 func (s *Server) createDeploymentRecord(ctx context.Context, project model.Project, spec model.DeploymentSpec, plan model.DeployPlan, target model.Target, rollbackOf *uuid.UUID, actor uuid.UUID) (model.Deployment, error) {
-	appName := appNameFromSpec(spec.AppSpecJSON)
-	if appName == "" {
-		appName = "app"
+	appName := projectAppName(project)
+	if specApp := appNameFromSpec(spec.AppSpecJSON); specApp != "" && specApp != appName {
+		return model.Deployment{}, fmt.Errorf("%w: spec=%s project=%s", errAppNameMismatch, specApp, appName)
 	}
-	revision, err := s.store.NextRevision(ctx, target.ID, plan.Namespace, appName)
-	if err != nil {
-		return model.Deployment{}, err
-	}
-	deployment, err := s.store.CreateDeployment(ctx, model.Deployment{
+	deployment, err := s.store.CreateDeploymentFromPlan(ctx, model.Deployment{
 		SpaceID:      plan.SpaceID,
 		ProjectID:    project.ID,
 		SpecID:       spec.ID,
@@ -138,7 +129,6 @@ func (s *Server) createDeploymentRecord(ctx context.Context, project model.Proje
 		TargetID:     target.ID,
 		Namespace:    plan.Namespace,
 		AppName:      appName,
-		Revision:     revision,
 		ImageDigest:  plan.ImageDigest,
 		Status:       model.DeployQueued,
 		AppSpecJSON:  spec.AppSpecJSON,
@@ -317,10 +307,6 @@ func (s *Server) autoRollback(ctx context.Context, failed model.Deployment, acto
 		s.addDeployEvent(ctx, failed.ID, "ROLLBACK", "生成回滚 DeployPlan 失败，转人工处理")
 		return
 	}
-	if used, err := s.store.UseDeployPlan(ctx, plan.ID); err != nil || !used {
-		s.addDeployEvent(ctx, failed.ID, "ROLLBACK", "回滚 plan 不可用，转人工处理")
-		return
-	}
 	rollbackDeployment, err := s.createDeploymentRecord(ctx, project, previousSpec, plan, target, &failed.ID, derefUUID(actor))
 	if err != nil {
 		s.addDeployEvent(ctx, failed.ID, "ROLLBACK", "创建回滚部署记录失败，转人工处理")
@@ -390,14 +376,9 @@ func (s *Server) handleRollbackDeployment(w http.ResponseWriter, r *http.Request
 		})
 		return
 	}
-	used, err := s.store.UseDeployPlan(r.Context(), plan.ID)
-	if err != nil || !used {
-		writeError(w, r, http.StatusConflict, appspec.CodePlanUsed, "回滚 plan 不可用，请重试")
-		return
-	}
 	rollbackDeployment, err := s.createDeploymentRecord(r.Context(), project, previousSpec, plan, target, &deployment.ID, user.ID)
 	if err != nil {
-		s.writeStoreError(w, r, err)
+		s.writeDeployError(w, r, err)
 		return
 	}
 	s.audit(r, &deployment.SpaceID, "deployment.rollback", "deployment", rollbackDeployment.ID.String(), "SUCCESS")
@@ -576,6 +557,8 @@ func (s *Server) createRollbackPlan(ctx context.Context, project model.Project, 
 		return model.DeployPlan{}, err
 	}
 	spec.Image.Digest = previous.ImageDigest
+	// 回滚仍然归属当前项目：应用名以项目为准，避免历史 spec 改名后写到别人的工作负载。
+	spec.App.Name = projectAppName(project)
 	imagePullSecret := ""
 	if project.RegistryCredentialID != nil {
 		imagePullSecret = imagePullSecretName
@@ -691,6 +674,22 @@ func deploymentTerminal(status string) bool {
 		return true
 	}
 	return false
+}
+
+// writeDeployError 把部署并发与归属冲突映射为稳定的 409/422 错误码，绝不退化成 500。
+func (s *Server) writeDeployError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, store.ErrPlanAlreadyUsed):
+		writeError(w, r, http.StatusConflict, appspec.CodePlanUsed, "plan 已被使用，请重新确认生成新 plan")
+	case errors.Is(err, store.ErrDeployInProgress):
+		writeError(w, r, http.StatusConflict, "DEPLOY_IN_PROGRESS", "该应用已有进行中的部署，请等待其结束后重试")
+	case errors.Is(err, store.ErrDeployLocked):
+		writeError(w, r, http.StatusConflict, "DEPLOY_BUSY", "另一个部署正在提交同一 target/namespace，请稍后重试")
+	case errors.Is(err, errAppNameMismatch):
+		writeError(w, r, http.StatusConflict, "APP_NAME_MISMATCH", "spec 应用名与项目应用名不一致，请重新生成 spec")
+	default:
+		s.writeStoreError(w, r, err)
+	}
 }
 
 func appNameFromSpec(raw json.RawMessage) string {
