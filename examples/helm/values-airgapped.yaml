@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # 离线/受限网络示例：镜像与依赖走内网镜像源与代理。
+# chart 默认镜像是公开 GHCR（ghcr.io/s-khaon）；本示例演示替换为内网仓库。
 # 地址均为保留域名/文档网段，使用前替换为你的真实地址。
 
 image:

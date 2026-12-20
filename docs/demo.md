@@ -20,7 +20,7 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 镜像发布后（推荐）：
 
 ```bash
-helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
+helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
   --version 0.1.9 -n fast-cicd --create-namespace \
   --set ingress.host=fast-cicd.example.com
 ```

@@ -72,28 +72,46 @@ fast-cicd 把这条链路收进一个自托管平台：**平台不安装/不升�
 
 ```bash
 # 1. 安装（首次安装会生成主密钥、会话密钥、数据库密码、Runner 令牌与管理员初始密码）
-helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
+helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
   --version 0.1.9 \
   --namespace fast-cicd --create-namespace \
   --set ingress.host=fast-cicd.example.com
 
-# 2. 打开控制台（配置 DNS 或端口转发）
-#    http://fast-cicd.example.com
-kubectl -n fast-cicd port-forward svc/fast-cicd 8080:80
-
-# 3. 读取初始管理员密码并登录（默认邮箱 admin@example.com）
+# 2. 读取初始管理员密码（默认邮箱 admin@example.com）
 kubectl -n fast-cicd get secret fast-cicd-app \
   -o jsonpath='{.data.bootstrap-password}' | base64 -d; echo
+
+# 3. 验证登录（生产走 Ingress/TLS；本地 HTTP 调试见下方说明）
+EMAIL=admin@example.com PASSWORD='<初始密码>' \
+  BASE_URL=https://fast-cicd.example.com bash scripts/smoke.sh
 ```
 
-默认镜像 tag 为 `v0.1.9`：`image.tag` / `runner.image.tag` 留空时 chart 取 `v<appVersion>`，与 release 流水线推送的 `vX.Y.Z` 一致（不会回退到 `latest`）。使用自建仓库或自定义版本时显式覆盖：
+镜像与 chart 都在公开 GHCR：`ghcr.io/s-khaon/fast-cicd`、`ghcr.io/s-khaon/fast-cicd-runner`、
+`oci://ghcr.io/s-khaon/charts/fast-cicd`。仓库 owner 首次发布后必须把这三个 package 设为 **public**，
+否则匿名 `helm pull` / 节点拉镜像会 401（验证方法见 [docs/release-checklist.md](docs/release-checklist.md)）。
+
+**首次登录与 Cookie（默认 `config.cookieSecure=true`）**：
+
+- **生产**：给 Ingress 配置 TLS（`ingress.tls.enabled=true` + `ingress.tls.secretName`），用 `https://` 访问并登录。
+- **本地 HTTP 调试（仅调试，禁止用于生产）**：必须显式 `--set config.cookieSecure=false`，否则登录成功后
+  浏览器不会回传会话 Cookie，表现为“登录后仍是未认证”。
 
 ```bash
-helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
+helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd --version 0.1.9 \
+  -n fast-cicd --create-namespace --set ingress.host=fast-cicd.example.com \
+  --set config.cookieSecure=false   # 仅本地 HTTP 调试
+kubectl -n fast-cicd port-forward svc/fast-cicd 8080:80
+# 浏览器打开 http://127.0.0.1:8080
+```
+
+默认镜像 tag 为 `v0.1.9`：`image.tag` / `runner.image.tag` 留空时 chart 取 `v<appVersion>`，与 release 流水线推送的 `vX.Y.Z` 一致（不会回退到 `latest`）。使用自建仓库（如腾讯云 CCR）或自定义版本时显式覆盖：
+
+```bash
+helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
   --version 0.1.9 -n fast-cicd --create-namespace \
-  --set image.repository=registry.example.com/fast-cicd/fast-cicd \
+  --set image.repository=ccr.ccs.tencentyun.com/<namespace>/fast-cicd \
   --set image.tag=v0.1.9 \
-  --set runner.image.repository=registry.example.com/fast-cicd/fast-cicd-runner \
+  --set runner.image.repository=ccr.ccs.tencentyun.com/<namespace>/fast-cicd-runner \
   --set runner.image.tag=v0.1.9
 ```
 
@@ -134,7 +152,7 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 ### 升级
 
 ```bash
-helm upgrade fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
+helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
   --version 0.1.9 -n fast-cicd --reuse-values
 # 或：helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd -f <values> --reuse-values
 ```
@@ -150,7 +168,7 @@ helm upgrade fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
 P1-lite 只替换控制面 Deployment 中 `migrate` 与 `control-plane` 两个 image，不改副本/资源/Env/探针/Ingress，也不改 Service/ConfigMap/SA/RBAC/Secret/PG。
 
 ```bash
-helm upgrade fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
+helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
   --version 0.1.9 -n fast-cicd --reuse-values \
   --set selfManagement.lite.enabled=true
   # 可选：--set selfManagement.lite.repository=<registry>/<repo>

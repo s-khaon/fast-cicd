@@ -90,12 +90,22 @@ if command -v helm >/dev/null 2>&1; then
   else
     err "默认控制面镜像未以 :v${version} 结尾：$(printf '%s' "${ctl_images}" | tr '\n' ' ')"
   fi
+  if [ -n "${ctl_images}" ] && [ -z "$(printf '%s\n' "${ctl_images}" | grep -v '^ghcr\.io/s-khaon/fast-cicd:' || true)" ]; then
+    info "默认控制面镜像来自公开 GHCR"
+  else
+    err "默认控制面镜像不是 ghcr.io/s-khaon/fast-cicd：$(printf '%s' "${ctl_images}" | tr '\n' ' ')"
+  fi
   runner_images="$(images_of "$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd \
     --kube-version 1.30.0 --show-only templates/runner.yaml)")"
   if [ -n "${runner_images}" ] && [ -z "$(printf '%s\n' "${runner_images}" | grep -v ":v${version}\$" || true)" ]; then
     info "默认 Runner 镜像以 :v${version} 结尾"
   else
     err "默认 Runner 镜像未以 :v${version} 结尾：$(printf '%s' "${runner_images}" | tr '\n' ' ')"
+  fi
+  if [ -n "${runner_images}" ] && [ -z "$(printf '%s\n' "${runner_images}" | grep -v '^ghcr\.io/s-khaon/fast-cicd-runner:' || true)" ]; then
+    info "默认 Runner 镜像来自公开 GHCR"
+  else
+    err "默认 Runner 镜像不是 ghcr.io/s-khaon/fast-cicd-runner：$(printf '%s' "${runner_images}" | tr '\n' ' ')"
   fi
 
   # 显式 image.tag / runner.image.tag 仍然优先于默认值。
@@ -248,6 +258,88 @@ if grep -qE '^[[:space:]]+-[[:space:]]+"v\*"$' "${release_yml}" \
   info "release.yml tag 规则为 vX.Y.Z，与 chart 默认 v${app_version} 一致"
 else
   err "release.yml tag 规则与 chart 默认（v${app_version}）不一致"
+fi
+
+# 6.1 默认安装链路防漂移：chart/kustomize/文档/发布流水线必须指向公开 GHCR，同时保留 CCR 覆盖能力。
+chart_values="deploy/helm/fast-cicd/values.yaml"
+if grep -q '^  repository: ghcr\.io/s-khaon/fast-cicd$' "${chart_values}" \
+  && grep -q '^    repository: ghcr\.io/s-khaon/fast-cicd-runner$' "${chart_values}"; then
+  info "chart 默认控制面/Runner 镜像指向公开 GHCR"
+else
+  err "chart 默认镜像不是 ghcr.io/s-khaon/{fast-cicd,fast-cicd-runner}"
+fi
+if grep -q '^  cookieSecure: true$' "${chart_values}"; then
+  info "config.cookieSecure 默认保持 true"
+else
+  err "config.cookieSecure 默认必须是 true（HTTP 调试用 --set config.cookieSecure=false 覆盖）"
+fi
+if grep -q 'name: ghcr\.io/s-khaon/fast-cicd$' deploy/kustomize/kustomization.yaml \
+  && grep -q 'name: ghcr\.io/s-khaon/fast-cicd-runner$' deploy/kustomize/kustomization.yaml \
+  && grep -q 'image: ghcr\.io/s-khaon/fast-cicd:v' deploy/kustomize/deployment.yaml \
+  && grep -q 'image: ghcr\.io/s-khaon/fast-cicd-runner:v' deploy/kustomize/runner.yaml; then
+  info "kustomize 默认镜像指向公开 GHCR"
+else
+  err "kustomize 默认镜像未指向 ghcr.io/s-khaon"
+fi
+chart_oci='oci://ghcr.io/s-khaon/charts/fast-cicd'
+for doc in README.md docs/quickstart.md docs/demo.md docs/development.md docs/release-checklist.md .goreleaser.yaml; do
+  if grep -qF "${chart_oci}" "${doc}"; then
+    info "${doc} 使用实际 chart OCI 路径"
+  else
+    err "${doc} 缺少 ${chart_oci}"
+  fi
+done
+if grep -rn 'ghcr\.io/fast-cicd/' --include='*.md' --include='*.yaml' --include='*.yml' \
+  --include='*.toml' . 2>/dev/null | grep -v '^./bin/' >/dev/null; then
+  err "存在不存在的 ghcr.io/fast-cicd/* 路径（应为 ghcr.io/s-khaon/*）"
+else
+  info "未发现不存在的 ghcr.io/fast-cicd/* 路径"
+fi
+if grep -qF -- '--set config.cookieSecure=false' README.md \
+  && grep -qF -- '--set config.cookieSecure=false' docs/quickstart.md; then
+  info "README/quickstart 写明本地 HTTP 调试需关闭 cookieSecure"
+else
+  err "README/quickstart 缺少 --set config.cookieSecure=false 的调试路径"
+fi
+if grep -qE '^  verify:' "${release_yml}" \
+  && [ "$(grep -cE '^    needs: .*verify' "${release_yml}")" -ge 4 ]; then
+  info "release.yml 有 verify 门禁，所有发布 job 均 needs verify"
+else
+  err "release.yml 缺少 verify 门禁或发布 job 未 needs verify"
+fi
+if grep -q 'name: login ghcr' "${release_yml}" \
+  && grep -qF 'GHCR_IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/fast-cicd' "${release_yml}" \
+  && grep -qF 'GHCR_RUNNER_IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/fast-cicd-runner' "${release_yml}" \
+  && grep -qF '${GHCR_IMAGE_REPO}:${GITHUB_REF_NAME}' "${release_yml}" \
+  && grep -qF '${GHCR_RUNNER_IMAGE_REPO}:${GITHUB_REF_NAME}' "${release_yml}"; then
+  info "release.yml 推送控制面与 Runner 到 GHCR"
+else
+  err "release.yml 未同时推送控制面与 Runner 到 GHCR"
+fi
+if grep -qE '^  IMAGE_REPO: ccr\.ccs\.tencentyun\.com/skhaon/fast-cicd$' "${release_yml}" \
+  && grep -qE '^  RUNNER_IMAGE_REPO: ccr\.ccs\.tencentyun\.com/skhaon/fast-cicd-runner$' "${release_yml}"; then
+  info "release.yml 保留 CCR 推送"
+else
+  err "release.yml 丢失 CCR 推送（自建仓库覆盖能力不得删除）"
+fi
+if grep -qF 'oci://ghcr.io/${{ github.repository_owner }}/charts' "${release_yml}" \
+  && grep -qE '^  packages: write$' "${release_yml}"; then
+  info "release.yml 推送 chart 到 ghcr.io/<owner>/charts 且具备 packages: write"
+else
+  err "release.yml chart OCI 路径或 packages: write 缺失"
+fi
+if grep -q 'gitleaks detect' "${release_yml}" \
+  && grep -q 'scripts/release-check.sh' "${release_yml}" \
+  && grep -q 'node --check' "${release_yml}" \
+  && grep -q 'helm lint' "${release_yml}"; then
+  info "verify 门禁包含 gitleaks/helm lint/node --check/release-check"
+else
+  err "verify 门禁缺少必要检查"
+fi
+if grep -q 'branches: \[main, feature\]' .github/workflows/ci.yml; then
+  info "ci.yml 覆盖 main 与 feature push"
+else
+  err "ci.yml 未覆盖 feature push"
 fi
 
 # 7. SPDX 与密钥扫描

@@ -13,9 +13,9 @@ resources:
   - runner.yaml
 
 images:
-  - name: ghcr.io/fast-cicd/fast-cicd
+  - name: ghcr.io/s-khaon/fast-cicd
     newTag: v0.1.9
-  - name: ghcr.io/fast-cicd/fast-cicd-runner
+  - name: ghcr.io/s-khaon/fast-cicd-runner
     newTag: v0.1.9
 
 labels:

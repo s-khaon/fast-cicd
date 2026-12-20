@@ -84,6 +84,6 @@ release:
   draft: true
   prerelease: auto
   footer: |
-    **安装**：`helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd --version {{ .Version }} -n fast-cicd --create-namespace`
+    **安装**：`helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd --version {{ .Version }} -n fast-cicd --create-namespace`
     **校验**：`sha256sum -c checksums.txt`
     **文档**：README、docs/demo.md、CHANGELOG.md

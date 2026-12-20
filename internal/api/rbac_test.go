@@ -4,7 +4,11 @@ package api
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"testing"
 	"time"
@@ -14,6 +18,20 @@ import (
 	"github.com/fast-cicd/fast-cicd/internal/authz"
 	"github.com/fast-cicd/fast-cicd/internal/model"
 )
+
+// testSSHPrivateKey 在运行时生成一次性私钥，避免把私钥夹具提交到仓库（密钥扫描会命中）。
+func testSSHPrivateKey(t *testing.T) string {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate test key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal test key: %v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+}
 
 func errorPayload(t *testing.T, body []byte) errorBody {
 	t.Helper()
@@ -54,7 +72,7 @@ func TestMemberCanCreatePrivateCredentials(t *testing.T) {
 		{"git", map[string]string{"token": "ghp_test"}},
 		{"gitlab", map[string]string{"token": "glpat_test"}},
 		{"registry", map[string]string{"registry": "harbor.example.com", "username": "robot", "password": "secret"}},
-		{"ssh", map[string]string{"username": "git", "private_key": "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----"}},
+		{"ssh", map[string]string{"username": "git", "private_key": testSSHPrivateKey(t)}},
 	}
 	for _, tc := range cases {
 		rec := doRequest(t, srv.Handler(), http.MethodPost, "/api/v1/spaces/"+spaceA.String()+"/credentials", map[string]any{

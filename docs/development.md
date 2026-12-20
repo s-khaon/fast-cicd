@@ -179,15 +179,21 @@ make release-snapshot             # goreleaser 快照（需 goreleaser + syft）
 
 - goreleaser：linux/darwin/windows × amd64/arm64 二进制、`checksums.txt`、SBOM、draft release。
 - buildx：控制面（`Dockerfile`）与 Runner（`Dockerfile.runner`）的 `linux/amd64,linux/arm64` 镜像，
-  推送到 `IMAGE_REPO:<tag>` 与独立的 `RUNNER_IMAGE_REPO:<tag>`（即 `-runner` 仓库）；两者使用同一个 `vX.Y.Z` tag，Runner 二进制
+  同时推送到腾讯云 CCR（`IMAGE_REPO` / `RUNNER_IMAGE_REPO`）与公开 GHCR
+  （`GHCR_IMAGE_REPO` / `GHCR_RUNNER_IMAGE_REPO`）；两者使用同一个 `vX.Y.Z` tag，Runner 二进制
   版本由 `--build-arg VERSION` 注入并在推送后执行 `fast-cicd-runner version` 断言。发布不再需要以旧版本
   镜像为基底手工追加 Runner 层。
-- Helm：`helm package` 后推送 `oci://ghcr.io/<owner>/charts/fast-cicd`，并附加到 release。
+- Helm：`helm package` 后推送 `oci://ghcr.io/s-khaon/charts/fast-cicd`（即
+  `oci://ghcr.io/${{ github.repository_owner }}/charts/fast-cicd`），并附加到 release。
+- 发布门禁：`release.yml` 的 `verify` job 先执行 gofmt / vet / build / test、gitleaks、helm lint/template、
+  `node --check` 与 `scripts/release-check.sh`；`binaries`、`images`、`chart` 等发布 job 全部 `needs: verify`，
+  tag 发布与 CI 使用同一组检查。
 
 注意事项：
 
 - 首次发布前完成 [release-checklist.md](release-checklist.md) 中的仓库设置（secret scanning、push protection、Advisories、分支保护、DCO）。
-- 镜像与 chart 的默认地址使用 `ghcr.io/fast-cicd/...` 作为示例；如果组织名不同，需同步 chart 默认值、README 与 release footer。
+- 镜像与 chart 的默认地址是 `ghcr.io/s-khaon/...`（chart values、kustomize、README 与文档一致）；如果组织名不同，
+  需同步 chart 默认值、kustomize、README、release footer 与 OCI 路径。
 - 发布包必须排除 `bin/`、`dist/`、`.devdb/`、`.uploads/`、日志与任何本地 kubeconfig。
 - 演示项目只使用保留域名与文档网段；新增示例同样遵守该规则。
 

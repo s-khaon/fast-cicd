@@ -18,7 +18,9 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 
 ### 镜像准备
 
-当前仓库未发布公共镜像。请先构建并推送控制面与 Runner（构建镜像可使用 Docker/BuildKit，安装本身不需要 Docker）：
+控制面与 Runner 默认使用公开 GHCR 镜像（`ghcr.io/s-khaon/fast-cicd`、`ghcr.io/s-khaon/fast-cicd-runner`），
+无法访问 GHCR 或需要自建仓库（如腾讯云 CCR）时，先构建并推送自有镜像，再用
+`--set image.repository` / `--set runner.image.repository` 覆盖（构建镜像可使用 Docker/BuildKit，安装本身不需要 Docker）：
 
 ```bash
 docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.9 .
@@ -30,6 +32,7 @@ docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.9
 内网环境可提前在节点 `crictl pull`，或在 K3s 配置 registry mirror。
 
 ```bash
+# 访问公开 GHCR 时可省略 image.repository / runner.image.repository
 helm install fast-cicd ./deploy/helm/fast-cicd \
   --namespace fast-cicd --create-namespace \
   --set ingress.host=fast-cicd.example.com \
@@ -54,18 +57,18 @@ helm install fast-cicd ./deploy/helm/fast-cicd \
 | `ingress.className` | `traefik` | K3s 默认 IngressClass |
 | `ingress.host` | `fast-cicd.example.com` | 必须替换 |
 | `ingress.tls.enabled` | `false` | 启用后需提供 `ingress.tls.secretName` |
-| `image.repository` | `ghcr.io/fast-cicd/fast-cicd` | 控制面镜像仓库，内网替换为自建仓库地址 |
+| `image.repository` | `ghcr.io/s-khaon/fast-cicd` | 控制面镜像仓库；内网/CCR 用 `--set image.repository=...` 覆盖 |
 | `image.tag` | `v0.1.9`（取 `v<appVersion>`） | 留空即默认 `v0.1.9`，与 release 推送的 `vX.Y.Z` 一致；自定义版本时显式覆盖 |
-| `runner.image.repository` | `ghcr.io/fast-cicd/fast-cicd-runner` | Runner 镜像仓库 |
+| `runner.image.repository` | `ghcr.io/s-khaon/fast-cicd-runner` | Runner 镜像仓库；内网/CCR 用 `--set runner.image.repository=...` 覆盖 |
 | `runner.image.tag` | `v0.1.9`（取 `v<appVersion>`） | 与控制面一致，留空即默认 `v0.1.9`；自定义版本时显式覆盖 |
-| `config.cookieSecure` | `true` | 启用 TLS 时保持 true；纯 HTTP 调试改为 false |
+| `config.cookieSecure` | `true` | 生产保持 true 并配置 TLS；本地 HTTP 调试必须显式 `--set config.cookieSecure=false`（仅调试） |
 | `config.bootstrapEmail` | `admin@example.com` | 初始管理员邮箱 |
 | `secrets.bootstrapPassword` | 自动生成 | 也可显式提供（≥12 字符） |
 | `postgres.enabled` | `true` | 使用内置 PostgreSQL |
 | `postgres.storage` | `8Gi` | PVC 大小 |
 | `externalDatabase.url` | 空 | 设置后忽略内置 PostgreSQL |
 | `runner.mode` | `internal` | `internal` 部署 Runner；`external` 使用集群外 Runner；`disabled` 不部署 |
-| `runner.image.repository` | `ghcr.io/fast-cicd/fast-cicd-runner` | 内网替换为镜像仓库地址 |
+| `runner.image.repository` | `ghcr.io/s-khaon/fast-cicd-runner` | 内网/CCR 时覆盖为镜像仓库地址 |
 | `runner.env.httpProxy` / `httpsProxy` | 空 | 拉取基础镜像与依赖使用的代理 |
 | `runner.env.noProxy` | `localhost,127.0.0.1,.svc,.cluster.local` | 推送 Harbor 时 Runner 会自动追加 registry 主机 |
 | `runner.mirrors` | `{}` | 例：`--set 'runner.mirrors.docker\.io[0]=https://mirror.example.com'` |
@@ -99,11 +102,18 @@ kubectl -n fast-cicd get secret fast-cicd-app \
   -o jsonpath='{.data.bootstrap-password}' | base64 -d; echo
 ```
 
-浏览器打开 Ingress 地址，使用初始管理员登录；或：
+浏览器打开 Ingress 地址，使用初始管理员登录；**安装后必须验证登录成功**（`smoke.sh` 会检查
+`/healthz`、`/readyz`、登录、`/me` 与 `/spaces`，失败即非零退出）：
 
 ```bash
+# 生产：Ingress 已配置 TLS（config.cookieSecure=true）
+EMAIL=admin@example.com PASSWORD='<初始密码>' \
+  BASE_URL=https://fast-cicd.example.com bash scripts/smoke.sh
+
+# 本地 HTTP 调试：先 --set config.cookieSecure=false 再端口转发（仅调试，禁止用于生产）
 kubectl -n fast-cicd port-forward svc/fast-cicd 8080:80
-EMAIL=admin@example.com PASSWORD='<初始密码>' bash scripts/smoke.sh
+EMAIL=admin@example.com PASSWORD='<初始密码>' \
+  BASE_URL=http://127.0.0.1:8080 bash scripts/smoke.sh
 ```
 
 ### 升级

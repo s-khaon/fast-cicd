@@ -12,13 +12,13 @@ secrets:
   existingSecret: fast-cicd-app
 
 image:
-  repository: registry.example.com/fast-cicd/fast-cicd
+  repository: ghcr.io/s-khaon/fast-cicd
   tag: "v0.1.9"
 
 runner:
   mode: internal
   image:
-    repository: registry.example.com/fast-cicd/fast-cicd-runner
+    repository: ghcr.io/s-khaon/fast-cicd-runner
     tag: "v0.1.9"
 
 ingress:

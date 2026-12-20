@@ -24,7 +24,7 @@
 ## 使用 Helm 示例
 
 ```bash
-# 复制后替换 image.repository / ingress.host / 域名
+# 复制后按需替换 image.repository（默认公开 GHCR）/ ingress.host / 域名
 cp examples/helm/values-quickstart.yaml /tmp/values.yaml
 helm install fast-cicd ./deploy/helm/fast-cicd -n fast-cicd --create-namespace -f /tmp/values.yaml
 ```

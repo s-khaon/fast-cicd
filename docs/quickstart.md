@@ -17,20 +17,24 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 
 ## 方式 A：Helm OCI（镜像与 chart 发布后）
 
+镜像与 chart 发布在公开 GHCR：`ghcr.io/s-khaon/fast-cicd`、`ghcr.io/s-khaon/fast-cicd-runner`、
+`oci://ghcr.io/s-khaon/charts/fast-cicd`。仓库 owner 首次发布后必须把对应 package 设为 **public**，
+否则匿名 `helm pull` 会 401；验证方法见 [release-checklist.md](release-checklist.md#6-供应链与发布流水线)。
+
 ```bash
-helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
+helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
   --version 0.1.9 \
   --namespace fast-cicd --create-namespace \
   --set ingress.host=fast-cicd.example.com
 ```
 
-默认镜像 tag 为 `v0.1.9`（`image.tag` / `runner.image.tag` 留空时取 `v<appVersion>`，与 release 推送的 `vX.Y.Z` 一致）。使用自建仓库或自定义版本时显式覆盖：
+默认镜像 tag 为 `v0.1.9`（`image.tag` / `runner.image.tag` 留空时取 `v<appVersion>`，与 release 推送的 `vX.Y.Z` 一致）。使用自建仓库（如腾讯云 CCR）或自定义版本时显式覆盖：
 
 ```bash
-helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
+helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
   --version 0.1.9 -n fast-cicd --create-namespace \
-  --set image.repository=registry.example.com/fast-cicd/fast-cicd --set image.tag=v0.1.9 \
-  --set runner.image.repository=registry.example.com/fast-cicd/fast-cicd-runner --set runner.image.tag=v0.1.9
+  --set image.repository=ccr.ccs.tencentyun.com/<namespace>/fast-cicd --set image.tag=v0.1.9 \
+  --set runner.image.repository=ccr.ccs.tencentyun.com/<namespace>/fast-cicd-runner --set runner.image.tag=v0.1.9
 ```
 
 ## 方式 B：本地 Helm chart（当前仓库）
@@ -62,16 +66,48 @@ kubectl -n fast-cicd rollout status deploy/fast-cicd
 
 ## 登录
 
+`config.cookieSecure` 默认为 `true`：浏览器只在 HTTPS 下回传会话 Cookie。首次登录必须二选一，否则会表现为
+“登录成功但仍是未认证”。
+
+**路径 1：生产（TLS，保留默认值）**
+
+```bash
+# ingress.tls.enabled=true 时必须提供 secretName（证书/私钥的 k8s.io/tls Secret）
+helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd --version 0.1.9 -n fast-cicd \
+  --reuse-values \
+  --set ingress.tls.enabled=true \
+  --set ingress.tls.secretName=fast-cicd-tls
+```
+
+打开 `https://fast-cicd.example.com`，用默认管理员邮箱 `admin@example.com` 与初始密码登录。
+
+**路径 2：本地 HTTP 调试（仅调试，禁止用于生产）**
+
+必须显式关闭 `cookieSecure`，否则 HTTP 下登录后拿不到会话：
+
+```bash
+helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd --version 0.1.9 -n fast-cicd \
+  --reuse-values --set config.cookieSecure=false   # 仅本地 HTTP 调试
+kubectl -n fast-cicd port-forward svc/fast-cicd 8080:80
+# 浏览器打开 http://127.0.0.1:8080
+```
+
+初始管理员密码：
+
 ```bash
 kubectl -n fast-cicd get secret fast-cicd-app \
   -o jsonpath='{.data.bootstrap-password}' | base64 -d; echo
 ```
 
-默认管理员邮箱 `admin@example.com`（`config.bootstrapEmail`）。打开 Ingress 地址，或：
+安装后必须验证登录（不会回显密码）：
 
 ```bash
-kubectl -n fast-cicd port-forward svc/fast-cicd 8080:80
+EMAIL=admin@example.com PASSWORD='<初始密码>' \
+  BASE_URL=https://fast-cicd.example.com bash scripts/smoke.sh
 ```
+
+`smoke.sh` 依次检查 `/healthz`、`/readyz`、`/api/v1/auth/login`、`/api/v1/me` 与 `/api/v1/spaces`；
+任一步失败都会以非零退出码结束。
 
 ## 验证
 
@@ -86,7 +122,7 @@ curl -fsS http://fast-cicd.example.com/api/v1/version
 
 ```bash
 # Helm：复用已有 Secret，不会轮换主密钥
-helm upgrade fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
+helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
   --version 0.1.9 -n fast-cicd --reuse-values
 # 或本地 chart
 helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd \
