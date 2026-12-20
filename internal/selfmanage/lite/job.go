@@ -30,7 +30,8 @@ const (
 )
 
 // BuildJob 构造只读部署、只 patch 两个 image 的升级 Job。
-func BuildJob(upgraderImage string, plan Plan) (*batchv1.Job, error) {
+// pullSecrets 从当前 Deployment 复制，作为 upgrader SA 之外的私有仓库拉取双保险。
+func BuildJob(upgraderImage string, plan Plan, pullSecrets []corev1.LocalObjectReference) (*batchv1.Job, error) {
 	if err := plan.Validate(); err != nil {
 		return nil, err
 	}
@@ -78,6 +79,7 @@ func BuildJob(upgraderImage string, plan Plan) (*batchv1.Job, error) {
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
 				Spec: corev1.PodSpec{
 					ServiceAccountName:           plan.Deployment + UpgraderServiceAccountSuffix,
+					ImagePullSecrets:             pullSecrets,
 					AutomountServiceAccountToken: &automount,
 					RestartPolicy:                corev1.RestartPolicyNever,
 					SecurityContext: &corev1.PodSecurityContext{

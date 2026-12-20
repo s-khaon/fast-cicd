@@ -135,7 +135,7 @@ export FAST_CICD_SELF_LITE_ENABLED=false
 export FAST_CICD_SELF_LITE_NAMESPACE=fast-cicd
 export FAST_CICD_SELF_LITE_DEPLOYMENT=fast-cicd
 export FAST_CICD_SELF_LITE_TIMEOUT=20m          # 5m–25m
-export FAST_CICD_SELF_LITE_REPOSITORY=ccr.ccs.tencentyun.com/skhaon/fast-cicd
+export FAST_CICD_SELF_LITE_REPOSITORY=   # 留空从当前 control-plane 镜像推导；跨仓库会被拒绝
 ```
 
 `lite` 包的 fake clientset 测试覆盖成功、迁移失败、ImagePullBackOff、rollout 超时、回滚失败与幂等重跑；`self-upgrade image` 在 Pod 外会以 `NOT_IN_CLUSTER` 明确拒绝。

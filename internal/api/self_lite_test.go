@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -225,6 +226,11 @@ func selfInt32Ptr(v int32) *int32 { return &v }
 
 func newSelfServer(t *testing.T, admin bool) (*Server, *selfStore, string, *fake.Clientset) {
 	t.Helper()
+	return newSelfServerWithRepo(t, admin, selfTestRepo)
+}
+
+func newSelfServerWithRepo(t *testing.T, admin bool, repository string) (*Server, *selfStore, string, *fake.Clientset) {
+	t.Helper()
 	st := newSelfStore()
 	st.user.IsPlatformAdmin = admin
 	srv, err := New(config.Config{
@@ -237,7 +243,7 @@ func newSelfServer(t *testing.T, admin bool) (*Server, *selfStore, string, *fake
 		SelfLiteNamespace:  "fast-cicd",
 		SelfLiteDeployment: "fast-cicd",
 		SelfLiteTimeout:    20 * time.Minute,
-		SelfLiteRepository: selfTestRepo,
+		SelfLiteRepository: repository,
 	}, st, slog.New(slog.NewTextHandler(io.Discard, nil)), BuildInfo{Version: "test"})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -289,6 +295,36 @@ func TestSelfStatusReturnsImages(t *testing.T) {
 	if !bytes.Contains([]byte(body), []byte(`"enabled":true`)) ||
 		!bytes.Contains([]byte(body), []byte(selfTestFrom)) {
 		t.Fatalf("body = %s", body)
+	}
+}
+
+func TestSelfPlanDerivesRepositoryWhenUnset(t *testing.T) {
+	srv, _, token, _ := newSelfServerWithRepo(t, true, "")
+	h := srv.Handler()
+
+	rec := doRequest(t, h, http.MethodGet, "/api/v1/self", nil, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d %s", rec.Code, rec.Body.String())
+	}
+	var status struct {
+		Repository string `json:"repository"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Repository != selfTestRepo {
+		t.Fatalf("repository = %q, want %q", status.Repository, selfTestRepo)
+	}
+
+	// 同仓库 digest 应接受。
+	if rec := doRequest(t, h, http.MethodPost, "/api/v1/self/upgrades/plan", planBody(selfTestTo), token); rec.Code != http.StatusCreated {
+		t.Fatalf("same repo plan = %d %s", rec.Code, rec.Body.String())
+	}
+	// 其他仓库即使 digest 合法也必须拒绝。
+	other := "registry.example.com/other/fast-cicd@" + selfTestDigest
+	rec = doRequest(t, h, http.MethodPost, "/api/v1/self/upgrades/plan", planBody(other), token)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "CROSS_REPOSITORY") {
+		t.Fatalf("cross repo = %d %s", rec.Code, rec.Body.String())
 	}
 }
 

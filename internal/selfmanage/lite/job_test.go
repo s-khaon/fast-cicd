@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	corev1 "k8s.io/api/core/v1"
 )
 
 func testPlan(t *testing.T) Plan {
@@ -21,7 +22,7 @@ func testPlan(t *testing.T) Plan {
 
 func TestBuildJob(t *testing.T) {
 	plan := testPlan(t)
-	job, err := BuildJob(testFrom, plan)
+	job, err := BuildJob(testFrom, plan, nil)
 	if err != nil {
 		t.Fatalf("BuildJob: %v", err)
 	}
@@ -69,10 +70,29 @@ func TestBuildJob(t *testing.T) {
 	}
 }
 
+func TestBuildJobCopiesPullSecretsAndCustomDeploymentSA(t *testing.T) {
+	plan, err := NewPlan(uuid.New(), "fast-cicd", "fast-cicd-custom", testFrom, testTo, testRepo, time.Now(), 20*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secrets := []corev1.LocalObjectReference{{Name: "private-ccr"}, {Name: "backup"}}
+	job, err := BuildJob(testFrom, plan, secrets)
+	if err != nil {
+		t.Fatalf("BuildJob: %v", err)
+	}
+	if job.Spec.Template.Spec.ServiceAccountName != "fast-cicd-custom-self-upgrader" {
+		t.Fatalf("serviceAccountName = %s", job.Spec.Template.Spec.ServiceAccountName)
+	}
+	if len(job.Spec.Template.Spec.ImagePullSecrets) != 2 ||
+		job.Spec.Template.Spec.ImagePullSecrets[0].Name != "private-ccr" {
+		t.Fatalf("imagePullSecrets = %+v", job.Spec.Template.Spec.ImagePullSecrets)
+	}
+}
+
 func TestBuildJobRejectsBrokenPlan(t *testing.T) {
 	plan := testPlan(t)
 	plan.PlanHash = "bad"
-	if _, err := BuildJob(testFrom, plan); err == nil {
+	if _, err := BuildJob(testFrom, plan, nil); err == nil {
 		t.Fatal("plan hash 不一致时应拒绝")
 	}
 }

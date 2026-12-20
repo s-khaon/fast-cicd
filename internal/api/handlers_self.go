@@ -71,6 +71,12 @@ func (s *Server) handleSelfStatus(w http.ResponseWriter, r *http.Request) {
 	if imageErr != nil {
 		out["message"] = imageErr.Error()
 	}
+	// 未显式配置仓库时，从当前 control-plane 镜像推导，页面与 plan 使用同一来源。
+	if s.selfRepository == "" && control != "" {
+		if repo, _, _, err := lite.SplitImage(control); err == nil {
+			out["repository"] = repo
+		}
+	}
 	replicas := int32(1)
 	if d.Spec.Replicas != nil {
 		replicas = *d.Spec.Replicas
@@ -246,7 +252,7 @@ func (s *Server) handleSelfConfirm(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusConflict, lite.ErrPlanHashMismatch, err.Error())
 		return
 	}
-	job, err := lite.BuildJob(upgrade.FromImage, plan)
+	job, err := lite.BuildJob(upgrade.FromImage, plan, d.Spec.Template.Spec.ImagePullSecrets)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, lite.ErrInvalidImage, err.Error())
 		return

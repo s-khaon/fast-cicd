@@ -75,6 +75,37 @@ if command -v helm >/dev/null 2>&1; then
   helm lint deploy/helm/fast-cicd >/dev/null && info "helm lint 通过" || err "helm lint 失败"
   helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0 >/dev/null \
     && info "helm template 通过" || err "helm template 失败"
+
+  # P1-lite 渲染断言：关闭时零残留；开启时 upgrader SA 继承 imagePullSecrets；
+  # 自定义 deployment 时 Job/SA 使用同一后缀。
+  off_render="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0)"
+  if printf '%s' "${off_render}" | grep -q 'self-dispatch\|self-upgrader'; then
+    err "selfManagement.lite=false 仍渲染了自升级对象"
+  else
+    info "selfManagement.lite=false 无自升级对象"
+  fi
+  self_render="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0 \
+    --set selfManagement.lite.enabled=true \
+    --set imagePullSecrets[0].name=private-registry)"
+  if printf '%s' "${self_render}" | grep -q 'name: fast-cicd-self-upgrader'; then
+    info "selfManagement.lite=true 渲染 upgrader SA"
+  else
+    err "selfManagement.lite=true 缺少 upgrader SA"
+  fi
+  self_sa="$(printf '%s' "${self_render}" | awk '/^kind: ServiceAccount/{sa=1} sa&&/name: fast-cicd-self-upgrader/{found=1} found&&/imagePullSecrets:/{print "ok"; exit}')"
+  if [ "${self_sa}" = "ok" ]; then
+    info "upgrader SA 继承 imagePullSecrets"
+  else
+    err "upgrader SA 未继承 imagePullSecrets"
+  fi
+  custom_render="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0 \
+    --set selfManagement.lite.enabled=true \
+    --set selfManagement.lite.deployment=custom-fast-cicd)"
+  if printf '%s' "${custom_render}" | grep -q 'name: custom-fast-cicd-self-upgrader'; then
+    info "自定义 deployment 的 upgrader SA 命名一致"
+  else
+    err "自定义 deployment 的 upgrader SA 命名不一致"
+  fi
 else
   warn "未安装 helm，跳过 chart 校验"
 fi

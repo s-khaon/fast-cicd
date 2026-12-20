@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# fast-cicd v0.1.3 默认 values。所有密钥为空时由 Helm 首次安装生成并复用。
+# fast-cicd v0.1.4 默认 values。所有密钥为空时由 Helm 首次安装生成并复用。
 
 image:
   repository: ghcr.io/fast-cicd/fast-cicd
@@ -159,7 +159,8 @@ selfManagement:
   lite:
     enabled: false
     # 只允许把镜像换成同仓库的 digest，拒绝跨仓库与裸 tag。
-    repository: ccr.ccs.tencentyun.com/skhaon/fast-cicd
+    # 留空时从当前 control-plane 镜像推导；跨仓库仍会被拒绝。
+    repository: ""
     # 留空时使用 .Release.Namespace / fullname。
     namespace: ""
     deployment: ""

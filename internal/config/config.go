@@ -30,7 +30,8 @@ const (
 	defaultSelfLiteNamespace  = "fast-cicd"
 	defaultSelfLiteDeployment = "fast-cicd"
 	defaultSelfLiteTimeout    = 20 * time.Minute
-	defaultSelfLiteRepository = "ccr.ccs.tencentyun.com/skhaon/fast-cicd"
+	// 留空表示从当前 control-plane 镜像推导；不绑定任何私有仓库。
+	defaultSelfLiteRepository = ""
 )
 
 // Config 是控制面进程的完整配置。
@@ -260,7 +261,8 @@ func Load(getenv func(string) string) (Config, error) {
 // validateSelfLiteRepository 只接受不带 scheme、tag 的镜像仓库前缀。
 func validateSelfLiteRepository(repo string) error {
 	if repo == "" {
-		return errors.New("FAST_CICD_SELF_LITE_REPOSITORY 未配置")
+		// 空值合法：运行时从当前 control-plane 镜像推导。
+		return nil
 	}
 	if strings.ContainsAny(repo, " \t\r\n") || strings.Contains(repo, "://") || strings.Contains(repo, "@") {
 		return errors.New("FAST_CICD_SELF_LITE_REPOSITORY 必须是纯仓库前缀（不含 scheme/@）")

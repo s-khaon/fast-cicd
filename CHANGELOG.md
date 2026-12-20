@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-20
+
+修复真实 K3s 上私有镜像与默认仓库的两个问题。
+
+### Fixed
+
+- 自升级 Job 的 `imagePullSecrets`：upgrader ServiceAccount 继承 `.Values.imagePullSecrets`，`BuildJob` 同时复制当前 Deployment 的 `spec.template.spec.imagePullSecrets` 作为双保险。
+- `selfManagement.lite.repository` 与 `FAST_CICD_SELF_LITE_REPOSITORY` 默认改为空；`GET /api/v1/self` 在未配置时从当前 `control-plane` 镜像推导仓库，plan 继续拒绝跨仓库。
+- 新增 Helm 渲染断言：关闭时无自升级对象、开启时 upgrader SA 带 pull secrets、自定义 `deployment` 时 SA 名一致。
+
 ## [0.1.3] - 2026-12-20
 
 平台自管理 P1-lite：只做镜像自升级，Helm 继续拥有全部结构。

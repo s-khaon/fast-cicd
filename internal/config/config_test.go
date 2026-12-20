@@ -139,8 +139,20 @@ func TestSelfLiteDefaultsDisabled(t *testing.T) {
 	if cfg.SelfLiteEnabled {
 		t.Fatal("默认必须关闭")
 	}
-	if cfg.SelfLiteRepository != defaultSelfLiteRepository || cfg.SelfLiteTimeout != 20*time.Minute {
+	if cfg.SelfLiteRepository != "" || cfg.SelfLiteTimeout != 20*time.Minute {
 		t.Fatalf("defaults = %+v", cfg)
+	}
+}
+
+func TestSelfLiteEnabledWithoutRepository(t *testing.T) {
+	env := validEnv()
+	env["FAST_CICD_SELF_LITE_ENABLED"] = "true"
+	cfg, err := load(env)
+	if err != nil {
+		t.Fatalf("空 repository 应合法: %v", err)
+	}
+	if cfg.SelfLiteRepository != "" {
+		t.Fatalf("repository = %q, want empty", cfg.SelfLiteRepository)
 	}
 }
 

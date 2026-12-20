@@ -1643,7 +1643,7 @@ function renderPlatform() {
       </div>
     </div>`;
 
-  const warn = notice("warn", "本页只替换 migrate 与 control-plane 两个 image，不改副本/资源/Env/探针/Ingress；结构变更请用 Helm。注意：Helm 升级会覆盖镜像。首次从 0.1.2 到 0.1.3 必须先执行一次 helm upgrade。");
+  const warn = notice("warn", "本页只替换 migrate 与 control-plane 两个 image，不改副本/资源/Env/探针/Ingress；结构变更请用 Helm。注意：Helm 升级会覆盖镜像。若仍从 0.1.2 首次升级，必须先执行一次 helm install/upgrade；0.1.3 起可在页面自升级到 0.1.4。");
 
   const planForm = `<div class="card">
       <div class="card-head"><div><div class="card-title">新版本</div><div class="card-sub">只接受同仓库 digest：${esc(info.repository || "repo")}@sha256:&lt;64hex&gt;</div></div></div>
