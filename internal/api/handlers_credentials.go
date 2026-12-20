@@ -31,6 +31,17 @@ var allowedCredentialTypes = map[string]bool{
 	model.CredentialBuildSecret: true,
 }
 
+// credentialTypeAlias 接受 v3 凭证向导的 provider 类型，落库仍使用稳定类型。
+var credentialTypeAlias = map[string]string{
+	"github_pat":            model.CredentialGit,
+	"github_app":            model.CredentialGit,
+	"gitlab_project_token":  model.CredentialGitLab,
+	"gitlab_group_token":    model.CredentialGitLab,
+	"gitlab_personal_token": model.CredentialGitLab,
+	"ssh_key":               model.CredentialSSH,
+	"ssh_private_key":       model.CredentialSSH,
+}
+
 var credentialDefaultUses = map[string][]string{
 	model.CredentialGit:         {"git_read"},
 	model.CredentialGitLab:      {"git_read"},
@@ -77,6 +88,9 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 	}
 
 	credType := strings.TrimSpace(req.Type)
+	if mapped, ok := credentialTypeAlias[credType]; ok {
+		credType = mapped
+	}
 	if credType == model.CredentialKubeconfig || credType == model.CredentialSAToken || credType == "" {
 		payload, err := kube.ParseAuthPayload(req.Payload)
 		if err != nil {
@@ -99,8 +113,11 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 	if visibility == "" {
 		visibility = "space"
 	}
+	if visibility == "shared" {
+		visibility = "space"
+	}
 	if visibility != "space" && visibility != "private" {
-		writeError(w, r, http.StatusBadRequest, CodeValidation, "visibility 必须是 space 或 private")
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "visibility 必须是 shared 或 private")
 		return
 	}
 	allowedUses := req.AllowedUses
@@ -123,6 +140,26 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	if credType == model.CredentialGit || credType == model.CredentialGitLab {
+		var p struct {
+			Token string `json:"token"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil || strings.TrimSpace(p.Token) == "" {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "代码源凭证 payload 需要非空 token")
+			return
+		}
+	}
+	if credType == model.CredentialSSH {
+		var p struct {
+			Username   string `json:"username"`
+			PrivateKey string `json:"private_key"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil ||
+			strings.TrimSpace(p.Username) == "" || strings.TrimSpace(p.PrivateKey) == "" {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "SSH 凭证 payload 需要 username 与 private_key")
+			return
+		}
+	}
 
 	user := userFrom(r.Context())
 	credID := uuid.New()
@@ -133,12 +170,17 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	var payloadMeta struct {
+		BaseURL string `json:"base_url"`
+	}
+	_ = json.Unmarshal(req.Payload, &payloadMeta)
 	cred, err := s.store.CreateCredential(r.Context(), model.Credential{
 		ID:          credID,
 		SpaceID:     sid,
 		OwnerUserID: user.ID,
 		Visibility:  visibility,
 		Type:        credType,
+		BaseURL:     strings.TrimRight(strings.TrimSpace(payloadMeta.BaseURL), "/"),
 		AllowedUses: allowedUses,
 		PayloadEnc:  enc,
 		Fingerprint: crypto.Fingerprint(req.Payload),
@@ -171,6 +213,62 @@ func (s *Server) handleListCredentials(w http.ResponseWriter, r *http.Request) {
 		filtered = append(filtered, item)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": filtered})
+}
+
+func (s *Server) handleUpdateCredential(w http.ResponseWriter, r *http.Request) {
+	sid, ok := pathUUID(w, r, "sid", "资源不存在")
+	if !ok {
+		return
+	}
+	cid, ok := pathUUID(w, r, "cid", "资源不存在")
+	if !ok {
+		return
+	}
+	var req struct {
+		KnownHosts string `json:"known_hosts"`
+		Username   string `json:"username"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	cred, err := s.store.GetCredential(r.Context(), sid, cid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	if cred.Type != model.CredentialSSH {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "只有 SSH 凭证支持补写 known_hosts")
+		return
+	}
+	plaintext, err := s.enc.Decrypt(cred.PayloadEnc, credentialAAD(cred.SpaceID, cred.ID))
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, CodeInternal, "凭证解密失败")
+		return
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(plaintext, &payload); err != nil {
+		writeError(w, r, http.StatusInternalServerError, CodeInternal, "凭证内容损坏")
+		return
+	}
+	if strings.TrimSpace(req.KnownHosts) != "" {
+		payload["known_hosts"] = strings.TrimSpace(req.KnownHosts)
+	}
+	if strings.TrimSpace(req.Username) != "" {
+		payload["username"] = strings.TrimSpace(req.Username)
+	}
+	updated, _ := json.Marshal(payload)
+	enc, err := s.enc.Encrypt(updated, credentialAAD(sid, cid))
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, CodeInternal, "凭证加密失败")
+		return
+	}
+	out, err := s.store.UpdateCredentialPayload(r.Context(), sid, cid, enc, crypto.Fingerprint(updated))
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	s.audit(r, &sid, "credential.ssh.update_host_key", "credential", cid.String(), "SUCCESS")
+	writeJSON(w, http.StatusOK, map[string]any{"credential": out})
 }
 
 func (s *Server) handleRevokeCredential(w http.ResponseWriter, r *http.Request) {

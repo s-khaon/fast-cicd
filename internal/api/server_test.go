@@ -33,6 +33,7 @@ type fakeStore struct {
 	targetDeleteErr error
 	auditEvents     []model.AuditEvent
 	settings        map[string]model.SystemSetting
+	onboarding      map[string]model.OnboardingState
 }
 
 func (f *fakeStore) Ping(context.Context) error { return nil }

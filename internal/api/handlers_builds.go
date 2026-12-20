@@ -97,6 +97,22 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 	if registryID == "" && project.RegistryCredentialID != nil {
 		registryID = project.RegistryCredentialID.String()
 	}
+	if registryID == "" && project.SourceKind == model.SourceDemo {
+		// 示例项目允许 0 配置：自动复用当前用户可用的最新 registry 凭证。
+		if items, err := s.store.ListCredentials(r.Context(), sid); err == nil {
+			user := userFrom(r.Context())
+			for _, item := range items {
+				if item.Type != model.CredentialRegistry || item.RevokedAt != nil {
+					continue
+				}
+				if item.Visibility == "private" && user != nil && item.OwnerUserID != user.ID {
+					continue
+				}
+				registryID = item.ID.String()
+				break
+			}
+		}
+	}
 	if registryID == "" {
 		writeError(w, r, http.StatusBadRequest, CodeValidation, "必须提供 registry_credential_id 或为项目配置镜像仓库凭证")
 		return
@@ -203,12 +219,15 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 		Ref:                  ref,
 		CommitSHA:            commit,
 		DockerfilePath:       project.DockerfilePath,
-		SourceCredentialID:   *project.SourceCredentialID,
+		SourceCredentialID:   uuid.Nil,
 		RegistryCredentialID: regCredID,
 		ImageRepository:      imageRepo,
 		BuildArgs:            req.BuildArgs,
 		Secrets:              req.Secrets,
 		TimeoutSeconds:       timeoutSeconds,
+	}
+	if project.SourceCredentialID != nil {
+		config.SourceCredentialID = *project.SourceCredentialID
 	}
 	configJSON, _ := json.Marshal(config)
 	argsJSON, _ := json.Marshal(req.BuildArgs)

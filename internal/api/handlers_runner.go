@@ -239,11 +239,13 @@ func (s *Server) handleRunnerSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusInternalServerError, CodeInternal, "构建配置损坏")
 		return
 	}
-	cred, plaintext, err := s.credentialPayload(r.Context(), build.SpaceID, cfg.SourceCredentialID, sourceUse(cfg.SourceKind), nil)
-	_ = cred
-	if err != nil {
-		s.writeKubeError(w, r, err)
-		return
+	var plaintext []byte
+	if cfg.SourceKind != model.SourceDemo {
+		_, plaintext, err = s.credentialPayload(r.Context(), build.SpaceID, cfg.SourceCredentialID, sourceUse(cfg.SourceKind), nil)
+		if err != nil {
+			s.writeKubeError(w, r, err)
+			return
+		}
 	}
 	provider, err := s.sourceFactory(source.Config{
 		Kind:       cfg.SourceKind,

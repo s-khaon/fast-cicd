@@ -120,6 +120,7 @@ type Credential struct {
 	OwnerUserID uuid.UUID  `json:"owner_user_id"`
 	Visibility  string     `json:"visibility"`
 	Type        string     `json:"type"`
+	BaseURL     string     `json:"base_url,omitempty"`
 	AllowedUses []string   `json:"allowed_uses"`
 	PayloadEnc  string     `json:"-"`
 	Fingerprint string     `json:"fingerprint"`
@@ -165,6 +166,15 @@ type SystemSetting struct {
 	UpdatedBy *uuid.UUID `json:"updated_by,omitempty"`
 	UpdatedAt time.Time  `json:"updated_at"`
 	Version   int        `json:"version"`
+}
+
+// OnboardingState 只保存用户显式跳过/完成；四步进度由真实资源推导。
+type OnboardingState struct {
+	SpaceID     uuid.UUID  `json:"space_id"`
+	UserID      uuid.UUID  `json:"user_id"`
+	SkippedAt   *time.Time `json:"skipped_at,omitempty"`
+	CompletedAt *time.Time `json:"completed_at,omitempty"`
+	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
 // AuditEvent 对应 audit_event 表（append-only）。
@@ -222,6 +232,7 @@ const (
 	SourceGitHub = "github"
 	SourceGitLab = "gitlab"
 	SourceSSH    = "ssh_path"
+	SourceDemo   = "demo"
 
 	ProjectDraft    = "DRAFT"
 	ProjectReady    = "READY"

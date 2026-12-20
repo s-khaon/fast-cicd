@@ -60,6 +60,16 @@ type Provider interface {
 	Close() error
 }
 
+// FileReader 是可选能力：按 ref 读取单个小文件（用于探测 Dockerfile 的 EXPOSE）。
+type FileReader interface {
+	ReadFile(ctx context.Context, ref, filePath string) ([]byte, error)
+}
+
+// DefaultBranchProvider 是可选能力：读取仓库默认分支。
+type DefaultBranchProvider interface {
+	DefaultBranch(ctx context.Context) (string, error)
+}
+
 // New 根据来源类型构造适配器。
 func New(cfg Config) (Provider, error) {
 	switch cfg.Kind {
@@ -69,6 +79,8 @@ func New(cfg Config) (Provider, error) {
 		return newGitLab(cfg)
 	case "ssh_path":
 		return newSSH(cfg)
+	case "demo":
+		return newDemo(cfg)
 	default:
 		return nil, NewError(CodeInvalidConfig, fmt.Sprintf("不支持的来源类型 %q", cfg.Kind))
 	}

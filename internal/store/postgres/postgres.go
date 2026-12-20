@@ -494,17 +494,28 @@ func (p *Postgres) CreateCredential(ctx context.Context, c model.Credential) (mo
 	var out model.Credential
 	out.ID = c.ID
 	err := p.pool.QueryRow(ctx, `
-		INSERT INTO credential (id, space_id, owner_user_id, visibility, type, allowed_uses, payload_enc, fingerprint)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		RETURNING space_id, owner_user_id, visibility, type, allowed_uses, fingerprint, revoked_at, created_at, updated_at`,
-		c.ID, c.SpaceID, c.OwnerUserID, c.Visibility, c.Type, c.AllowedUses, c.PayloadEnc, c.Fingerprint).
-		Scan(&out.SpaceID, &out.OwnerUserID, &out.Visibility, &out.Type, &out.AllowedUses, &out.Fingerprint, &out.RevokedAt, &out.CreatedAt, &out.UpdatedAt)
+		INSERT INTO credential (id, space_id, owner_user_id, visibility, type, base_url, allowed_uses, payload_enc, fingerprint)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING space_id, owner_user_id, visibility, type, base_url, allowed_uses, fingerprint, revoked_at, created_at, updated_at`,
+		c.ID, c.SpaceID, c.OwnerUserID, c.Visibility, c.Type, c.BaseURL, c.AllowedUses, c.PayloadEnc, c.Fingerprint).
+		Scan(&out.SpaceID, &out.OwnerUserID, &out.Visibility, &out.Type, &out.BaseURL, &out.AllowedUses, &out.Fingerprint, &out.RevokedAt, &out.CreatedAt, &out.UpdatedAt)
+	return out, mapErr(err)
+}
+
+func (p *Postgres) UpdateCredentialPayload(ctx context.Context, spaceID, credentialID uuid.UUID, payloadEnc string, fingerprint string) (model.Credential, error) {
+	var out model.Credential
+	err := p.pool.QueryRow(ctx, `
+		UPDATE credential SET payload_enc=$3, fingerprint=$4, updated_at=now()
+		WHERE space_id=$1 AND id=$2 AND revoked_at IS NULL
+		RETURNING id, space_id, owner_user_id, visibility, type, base_url, allowed_uses, fingerprint, revoked_at, created_at, updated_at`,
+		spaceID, credentialID, payloadEnc, fingerprint).
+		Scan(&out.ID, &out.SpaceID, &out.OwnerUserID, &out.Visibility, &out.Type, &out.BaseURL, &out.AllowedUses, &out.Fingerprint, &out.RevokedAt, &out.CreatedAt, &out.UpdatedAt)
 	return out, mapErr(err)
 }
 
 func (p *Postgres) ListCredentials(ctx context.Context, spaceID uuid.UUID) ([]model.Credential, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT id, space_id, owner_user_id, visibility, type, allowed_uses, fingerprint, revoked_at, created_at, updated_at
+		SELECT id, space_id, owner_user_id, visibility, type, base_url, allowed_uses, fingerprint, revoked_at, created_at, updated_at
 		FROM credential WHERE space_id = $1 ORDER BY created_at DESC`, spaceID)
 	if err != nil {
 		return nil, mapErr(err)
@@ -514,7 +525,7 @@ func (p *Postgres) ListCredentials(ctx context.Context, spaceID uuid.UUID) ([]mo
 	out := []model.Credential{}
 	for rows.Next() {
 		var c model.Credential
-		if err := rows.Scan(&c.ID, &c.SpaceID, &c.OwnerUserID, &c.Visibility, &c.Type, &c.AllowedUses, &c.Fingerprint, &c.RevokedAt, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		if err := rows.Scan(&c.ID, &c.SpaceID, &c.OwnerUserID, &c.Visibility, &c.Type, &c.BaseURL, &c.AllowedUses, &c.Fingerprint, &c.RevokedAt, &c.CreatedAt, &c.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -525,9 +536,9 @@ func (p *Postgres) ListCredentials(ctx context.Context, spaceID uuid.UUID) ([]mo
 func (p *Postgres) GetCredential(ctx context.Context, spaceID, credentialID uuid.UUID) (model.Credential, error) {
 	var c model.Credential
 	err := p.pool.QueryRow(ctx, `
-		SELECT id, space_id, owner_user_id, visibility, type, allowed_uses, payload_enc, fingerprint, revoked_at, created_at, updated_at
+		SELECT id, space_id, owner_user_id, visibility, type, base_url, allowed_uses, payload_enc, fingerprint, revoked_at, created_at, updated_at
 		FROM credential WHERE space_id = $1 AND id = $2 AND revoked_at IS NULL`, spaceID, credentialID).
-		Scan(&c.ID, &c.SpaceID, &c.OwnerUserID, &c.Visibility, &c.Type, &c.AllowedUses, &c.PayloadEnc, &c.Fingerprint, &c.RevokedAt, &c.CreatedAt, &c.UpdatedAt)
+		Scan(&c.ID, &c.SpaceID, &c.OwnerUserID, &c.Visibility, &c.Type, &c.BaseURL, &c.AllowedUses, &c.PayloadEnc, &c.Fingerprint, &c.RevokedAt, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		return model.Credential{}, mapErr(err)
 	}
@@ -584,9 +595,9 @@ func (p *Postgres) CreateTargetWithCredential(ctx context.Context, t model.Targe
 		c.AllowedUses = []string{}
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO credential (id, space_id, owner_user_id, visibility, type, allowed_uses, payload_enc, fingerprint)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-		c.ID, c.SpaceID, c.OwnerUserID, c.Visibility, c.Type, c.AllowedUses, c.PayloadEnc, c.Fingerprint); err != nil {
+		INSERT INTO credential (id, space_id, owner_user_id, visibility, type, base_url, allowed_uses, payload_enc, fingerprint)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		c.ID, c.SpaceID, c.OwnerUserID, c.Visibility, c.Type, c.BaseURL, c.AllowedUses, c.PayloadEnc, c.Fingerprint); err != nil {
 		return model.Target{}, mapErr(err)
 	}
 
@@ -845,6 +856,77 @@ func (p *Postgres) GetSourceConnection(ctx context.Context, projectID uuid.UUID)
 		FROM source_connection WHERE project_id=$1 ORDER BY created_at LIMIT 1`, projectID).
 		Scan(&sc.ID, &sc.ProjectID, &sc.Kind, &sc.Endpoint, &sc.Path, &sc.DefaultBranch, &sc.LastValidatedAt, &sc.CreatedAt, &sc.UpdatedAt)
 	return sc, mapErr(err)
+}
+
+func (p *Postgres) GetOnboardingState(ctx context.Context, spaceID, userID uuid.UUID) (model.OnboardingState, error) {
+	var state model.OnboardingState
+	err := p.pool.QueryRow(ctx, `
+		SELECT space_id, user_id, skipped_at, completed_at, updated_at
+		FROM onboarding_state WHERE space_id=$1 AND user_id=$2`, spaceID, userID).
+		Scan(&state.SpaceID, &state.UserID, &state.SkippedAt, &state.CompletedAt, &state.UpdatedAt)
+	return state, mapErr(err)
+}
+
+func (p *Postgres) UpsertOnboardingState(ctx context.Context, state model.OnboardingState) (model.OnboardingState, error) {
+	var out model.OnboardingState
+	err := p.pool.QueryRow(ctx, `
+		INSERT INTO onboarding_state (space_id, user_id, skipped_at, completed_at, updated_at)
+		VALUES ($1,$2,$3,$4,now())
+		ON CONFLICT (space_id, user_id) DO UPDATE
+		SET skipped_at=EXCLUDED.skipped_at, completed_at=EXCLUDED.completed_at, updated_at=now()
+		RETURNING space_id, user_id, skipped_at, completed_at, updated_at`,
+		state.SpaceID, state.UserID, state.SkippedAt, state.CompletedAt).
+		Scan(&out.SpaceID, &out.UserID, &out.SkippedAt, &out.CompletedAt, &out.UpdatedAt)
+	return out, mapErr(err)
+}
+
+// purgeDemoResources 删除示例项目产生的部署、计划、规格与构建，保留项目本身。
+func (p *Postgres) purgeDemoResources(ctx context.Context, tx pgx.Tx, spaceID, projectID uuid.UUID) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM deployment WHERE space_id=$1 AND project_id=$2`, spaceID, projectID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM deploy_plan
+		WHERE space_id=$1 AND spec_id IN (SELECT id FROM deployment_spec WHERE project_id=$2)`,
+		spaceID, projectID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM deployment_spec WHERE space_id=$1 AND project_id=$2`, spaceID, projectID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM build WHERE space_id=$1 AND project_id=$2`, spaceID, projectID)
+	return err
+}
+
+func (p *Postgres) ResetDemoProject(ctx context.Context, spaceID, projectID uuid.UUID) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := p.purgeDemoResources(ctx, tx, spaceID, projectID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (p *Postgres) DeleteDemoProject(ctx context.Context, spaceID, projectID uuid.UUID) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := p.purgeDemoResources(ctx, tx, spaceID, projectID); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM project WHERE space_id=$1 AND id=$2`, spaceID, projectID)
+	if err != nil {
+		return mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return tx.Commit(ctx)
 }
 
 const buildColumns = `id, space_id, project_id, commit_sha, snapshot_hash, ref, idempotency_key,

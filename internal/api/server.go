@@ -266,6 +266,16 @@ func (s *Server) Handler() http.Handler {
 				r.With(s.requireRole(model.RoleMember)).Get("/credentials", s.handleListCredentials)
 				r.With(s.requireRole(model.RoleOwner)).Post("/credentials", s.handleCreateCredential)
 				r.With(s.requireRole(model.RoleOwner)).Delete("/credentials/{cid}", s.handleRevokeCredential)
+				r.With(s.requireRole(model.RoleOwner)).Patch("/credentials/{cid}", s.handleUpdateCredential)
+				r.With(s.requireRole(model.RoleOwner)).Post("/credentials/test", s.handleTestCredential)
+				r.With(s.requireRole(model.RoleOwner)).Post("/credentials/ssh-key", s.handleGenerateSSHKey)
+
+				r.With(s.requireRole(model.RoleViewer)).Get("/onboarding", s.handleGetOnboarding)
+				r.With(s.requireRole(model.RoleMember)).Patch("/onboarding", s.handlePatchOnboarding)
+
+				r.With(s.requireRole(model.RoleMember)).Post("/demo-projects", s.handleCreateDemoProject)
+				r.With(s.requireRole(model.RoleMember)).Post("/demo-projects/{pid}/reset", s.handleResetDemoProject)
+				r.With(s.requireRole(model.RoleMember)).Delete("/demo-projects/{pid}", s.handleDeleteDemoProject)
 
 				r.With(s.requireRole(model.RoleMember)).Get("/targets", s.handleListTargets)
 				r.With(s.requireRole(model.RoleOwner)).Post("/targets", s.handleCreateTarget)
@@ -275,6 +285,8 @@ func (s *Server) Handler() http.Handler {
 
 				r.With(s.requireRole(model.RoleViewer)).Get("/projects", s.handleListProjects)
 				r.With(s.requireRole(model.RoleMember)).Post("/projects", s.handleCreateProject)
+				r.With(s.requireRole(model.RoleMember)).Post("/projects/detect", s.handleDetectProject)
+				r.With(s.requireRole(model.RoleMember)).Get("/projects/recommend", s.handleRecommendProject)
 				r.With(s.requireRole(model.RoleViewer)).Get("/projects/{pid}", s.handleGetProject)
 				r.With(s.requireRole(model.RoleMember)).Post("/projects/{pid}/validate", s.handleValidateProject)
 				r.With(s.requireRole(model.RoleMember)).Get("/projects/{pid}/refs", s.handleProjectRefs)

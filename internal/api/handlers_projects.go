@@ -37,6 +37,9 @@ func sourceUse(kind string) string {
 	if kind == model.SourceSSH {
 		return "ssh_read"
 	}
+	if kind == model.SourceDemo {
+		return ""
+	}
 	return "git_read"
 }
 
@@ -102,6 +105,14 @@ func kubeError(code, message string) error {
 }
 
 func (s *Server) projectSource(ctx context.Context, project model.Project, sc model.SourceConnection) (source.Provider, error) {
+	if project.SourceKind == model.SourceDemo {
+		return s.sourceFactory(source.Config{
+			Kind:     model.SourceDemo,
+			Endpoint: "embedded://demo-node",
+			RepoRef:  "demo-node",
+			Path:     "",
+		})
+	}
 	if project.SourceCredentialID == nil {
 		return nil, kubeError("INVALID_CREDENTIAL", "项目未绑定源码凭证")
 	}

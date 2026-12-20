@@ -195,6 +195,15 @@ func (s *sshProvider) DetectDockerfile(ctx context.Context, ref, dockerfilePath 
 	return false, sshCommandError(err, "检查 Dockerfile")
 }
 
+func (s *sshProvider) ReadFile(ctx context.Context, _ string, filePath string) ([]byte, error) {
+	path := strings.TrimRight(s.path, "/") + "/" + strings.TrimLeft(filePath, "/")
+	out, err := s.run(ctx, "head -c 262144 "+shellQuote(path))
+	if err != nil {
+		return nil, sshCommandError(err, "读取文件")
+	}
+	return out, nil
+}
+
 func (s *sshProvider) OpenSnapshot(ctx context.Context, commit string) (io.ReadCloser, error) {
 	session, err := s.client.NewSession()
 	if err != nil {

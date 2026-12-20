@@ -175,6 +175,21 @@ func githubStatusError(status int, action string) error {
 	}
 }
 
+func (g *githubProvider) DefaultBranch(ctx context.Context) (string, error) {
+	resp, err := g.do(ctx, "/repos/"+g.repo, "application/vnd.github+json")
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var info struct {
+		DefaultBranch string `json:"default_branch"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return "", NewError(CodeUnreachable, "解析 GitHub 仓库信息失败")
+	}
+	return info.DefaultBranch, nil
+}
+
 func (g *githubProvider) ListRefs(ctx context.Context) ([]string, error) {
 	resp, err := g.do(ctx, "/repos/"+g.repo+"/branches?per_page=100", "application/vnd.github+json")
 	if err != nil {
@@ -220,6 +235,16 @@ func (g *githubProvider) DetectDockerfile(ctx context.Context, ref, dockerfilePa
 	}
 	resp.Body.Close()
 	return true, nil
+}
+
+func (g *githubProvider) ReadFile(ctx context.Context, ref, filePath string) ([]byte, error) {
+	path := "/repos/" + g.repo + "/contents/" + escapeRepoPath(filePath) + "?ref=" + url.QueryEscape(ref)
+	resp, err := g.do(ctx, path, "application/vnd.github.raw+json")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 }
 
 func (g *githubProvider) OpenSnapshot(ctx context.Context, commit string) (io.ReadCloser, error) {

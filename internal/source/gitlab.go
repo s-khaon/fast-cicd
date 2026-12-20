@@ -94,6 +94,21 @@ func gitlabStatusError(status int, action string) error {
 	}
 }
 
+func (g *gitlabProvider) DefaultBranch(ctx context.Context) (string, error) {
+	resp, err := g.do(ctx, "/projects/"+g.repo)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var info struct {
+		DefaultBranch string `json:"default_branch"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return "", NewError(CodeUnreachable, "解析 GitLab 项目信息失败")
+	}
+	return info.DefaultBranch, nil
+}
+
 func (g *gitlabProvider) ListRefs(ctx context.Context) ([]string, error) {
 	resp, err := g.do(ctx, "/projects/"+g.repo+"/repository/branches?per_page=100")
 	if err != nil {
@@ -140,6 +155,17 @@ func (g *gitlabProvider) DetectDockerfile(ctx context.Context, ref, dockerfilePa
 	}
 	resp.Body.Close()
 	return true, nil
+}
+
+func (g *gitlabProvider) ReadFile(ctx context.Context, ref, filePath string) ([]byte, error) {
+	path := "/projects/" + g.repo + "/repository/files/" + url.PathEscape(strings.TrimPrefix(filePath, "/")) +
+		"/raw?ref=" + url.QueryEscape(ref)
+	resp, err := g.do(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 }
 
 func (g *gitlabProvider) OpenSnapshot(ctx context.Context, commit string) (io.ReadCloser, error) {

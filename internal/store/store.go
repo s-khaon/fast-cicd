@@ -87,6 +87,7 @@ type Store interface {
 	CreateCredential(ctx context.Context, c model.Credential) (model.Credential, error)
 	ListCredentials(ctx context.Context, spaceID uuid.UUID) ([]model.Credential, error)
 	GetCredential(ctx context.Context, spaceID, credentialID uuid.UUID) (model.Credential, error)
+	UpdateCredentialPayload(ctx context.Context, spaceID, credentialID uuid.UUID, payloadEnc string, fingerprint string) (model.Credential, error)
 	RevokeCredential(ctx context.Context, spaceID, credentialID uuid.UUID) error
 
 	CreateTarget(ctx context.Context, t model.Target) (model.Target, error)
@@ -111,6 +112,12 @@ type Store interface {
 	ListProjects(ctx context.Context, spaceID uuid.UUID) ([]model.Project, error)
 	UpdateProjectValidated(ctx context.Context, projectID uuid.UUID, status string, validatedAt time.Time) (model.Project, error)
 	GetSourceConnection(ctx context.Context, projectID uuid.UUID) (model.SourceConnection, error)
+
+	// v3 引导层：跳过/完成状态与内置示例项目清理。
+	GetOnboardingState(ctx context.Context, spaceID, userID uuid.UUID) (model.OnboardingState, error)
+	UpsertOnboardingState(ctx context.Context, state model.OnboardingState) (model.OnboardingState, error)
+	ResetDemoProject(ctx context.Context, spaceID, projectID uuid.UUID) error
+	DeleteDemoProject(ctx context.Context, spaceID, projectID uuid.UUID) error
 
 	CreateBuild(ctx context.Context, b model.Build) (model.Build, bool, error)
 	GetBuild(ctx context.Context, buildID uuid.UUID) (model.Build, error)
