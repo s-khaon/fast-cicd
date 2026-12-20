@@ -2,7 +2,7 @@
 
 本文件描述 fast-cicd 的公开路线图。范围与顺序来自 MVP 方案，**不是交付承诺**；优先级会根据真实使用反馈调整。
 
-## 当前：v0.1.2（MVP）
+## 当前：v0.1.3（MVP）
 
 已完成：接入（GitHub / GitLab / SSH 路径）、rootless BuildKit 构建、Harbor 推送、AI AppSpec 与确认闸门、K3s 部署、revision、Pod 日志、手动/自动回滚、Helm/kustomize 安装。
 

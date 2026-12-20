@@ -41,6 +41,22 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- end -}}
 
+{{- define "fast-cicd.selfDispatchServiceAccountName" -}}
+{{- printf "%s-self-dispatch" (include "fast-cicd.selfLiteDeployment" .) -}}
+{{- end -}}
+
+{{- define "fast-cicd.selfUpgraderServiceAccountName" -}}
+{{- printf "%s-self-upgrader" (include "fast-cicd.selfLiteDeployment" .) -}}
+{{- end -}}
+
+{{- define "fast-cicd.selfLiteNamespace" -}}
+{{- default .Release.Namespace .Values.selfManagement.lite.namespace -}}
+{{- end -}}
+
+{{- define "fast-cicd.selfLiteDeployment" -}}
+{{- default (include "fast-cicd.fullname" .) .Values.selfManagement.lite.deployment -}}
+{{- end -}}
+
 {{- define "fast-cicd.image" -}}
 {{- printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) -}}
 {{- end -}}

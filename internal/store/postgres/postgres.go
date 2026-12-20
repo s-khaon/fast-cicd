@@ -65,7 +65,7 @@ func mapErr(err error) error {
 
 func scanUser(row pgx.Row) (model.User, error) {
 	var u model.User
-	err := row.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.DisplayName, &u.Status, &u.CreatedAt, &u.UpdatedAt)
+	err := row.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.DisplayName, &u.Status, &u.IsPlatformAdmin, &u.CreatedAt, &u.UpdatedAt)
 	return u, mapErr(err)
 }
 
@@ -73,22 +73,31 @@ func (p *Postgres) CreateUser(ctx context.Context, in store.CreateUserParams) (m
 	row := p.pool.QueryRow(ctx, `
 		INSERT INTO "user" (email, password_hash, display_name)
 		VALUES ($1, $2, $3)
-		RETURNING id, email, password_hash, display_name, status, created_at, updated_at`,
+		RETURNING id, email, password_hash, display_name, status, is_platform_admin, created_at, updated_at`,
 		in.Email, in.PasswordHash, in.DisplayName)
 	return scanUser(row)
 }
 
 func (p *Postgres) GetUserByEmail(ctx context.Context, email string) (model.User, error) {
 	row := p.pool.QueryRow(ctx, `
-		SELECT id, email, password_hash, display_name, status, created_at, updated_at
+		SELECT id, email, password_hash, display_name, status, is_platform_admin, created_at, updated_at
 		FROM "user" WHERE email = $1`, email)
 	return scanUser(row)
 }
 
 func (p *Postgres) GetUser(ctx context.Context, id uuid.UUID) (model.User, error) {
 	row := p.pool.QueryRow(ctx, `
-		SELECT id, email, password_hash, display_name, status, created_at, updated_at
+		SELECT id, email, password_hash, display_name, status, is_platform_admin, created_at, updated_at
 		FROM "user" WHERE id = $1`, id)
+	return scanUser(row)
+}
+
+func (p *Postgres) SetUserPlatformAdmin(ctx context.Context, userID uuid.UUID, admin bool) (model.User, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE "user" SET is_platform_admin = $2, updated_at = now()
+		WHERE id = $1
+		RETURNING id, email, password_hash, display_name, status, is_platform_admin, created_at, updated_at`,
+		userID, admin)
 	return scanUser(row)
 }
 
@@ -1037,6 +1046,147 @@ func (p *Postgres) AppendDeploymentEvent(ctx context.Context, event model.Deploy
 	var out model.DeploymentEvent
 	err := row.Scan(&out.ID, &out.DeploymentID, &out.Phase, &out.Message, &out.CreatedAt)
 	return out, mapErr(err)
+}
+
+// ---- P1-lite：system_upgrade ----
+
+const systemUpgradeColumns = `id, scope, namespace, deployment_name, from_image, to_image,
+	from_digest, to_digest, plan_hash, status, phase, job_name, backup_ref, migration_ack,
+	error_code, error_detail, rollback_of, requested_by, approved_by, expires_at, used_at,
+	started_at, finished_at, created_at, updated_at`
+
+func scanSystemUpgrade(row pgx.Row) (model.SystemUpgrade, error) {
+	var u model.SystemUpgrade
+	err := row.Scan(&u.ID, &u.Scope, &u.Namespace, &u.DeploymentName, &u.FromImage, &u.ToImage,
+		&u.FromDigest, &u.ToDigest, &u.PlanHash, &u.Status, &u.Phase, &u.JobName, &u.BackupRef,
+		&u.MigrationAck, &u.ErrorCode, &u.ErrorDetail, &u.RollbackOf, &u.RequestedBy, &u.ApprovedBy,
+		&u.ExpiresAt, &u.UsedAt, &u.StartedAt, &u.FinishedAt, &u.CreatedAt, &u.UpdatedAt)
+	if err != nil {
+		return model.SystemUpgrade{}, mapErr(err)
+	}
+	return u, nil
+}
+
+func (p *Postgres) CreateSystemUpgrade(ctx context.Context, u model.SystemUpgrade) (model.SystemUpgrade, error) {
+	if u.Scope == "" {
+		u.Scope = model.UpgradeScopeImageOnly
+	}
+	if u.Status == "" {
+		u.Status = model.UpgradePendingConfirm
+	}
+	if u.CreatedAt.IsZero() {
+		u.CreatedAt = time.Now().UTC()
+	}
+	row := p.pool.QueryRow(ctx, `
+		INSERT INTO system_upgrade (id, scope, namespace, deployment_name, from_image, to_image,
+			from_digest, to_digest, plan_hash, status, phase, job_name, backup_ref, migration_ack,
+			error_code, error_detail, rollback_of, requested_by, approved_by, expires_at, used_at,
+			started_at, finished_at, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
+		RETURNING `+systemUpgradeColumns,
+		u.ID, u.Scope, u.Namespace, u.DeploymentName, u.FromImage, u.ToImage, u.FromDigest,
+		u.ToDigest, u.PlanHash, u.Status, u.Phase, u.JobName, u.BackupRef, u.MigrationAck,
+		u.ErrorCode, u.ErrorDetail, u.RollbackOf, u.RequestedBy, u.ApprovedBy, u.ExpiresAt,
+		u.UsedAt, u.StartedAt, u.FinishedAt, u.CreatedAt)
+	return scanSystemUpgrade(row)
+}
+
+func (p *Postgres) GetSystemUpgrade(ctx context.Context, id uuid.UUID) (model.SystemUpgrade, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+systemUpgradeColumns+` FROM system_upgrade WHERE id=$1`, id)
+	return scanSystemUpgrade(row)
+}
+
+func (p *Postgres) GetSystemUpgradeByHash(ctx context.Context, planHash string) (model.SystemUpgrade, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+systemUpgradeColumns+` FROM system_upgrade WHERE plan_hash=$1`, planHash)
+	return scanSystemUpgrade(row)
+}
+
+func (p *Postgres) GetActiveSystemUpgrade(ctx context.Context, namespace, deployment string) (model.SystemUpgrade, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+systemUpgradeColumns+`
+		FROM system_upgrade
+		WHERE namespace=$1 AND deployment_name=$2 AND status IN ('APPROVED','RUNNING')
+		ORDER BY created_at DESC LIMIT 1`, namespace, deployment)
+	return scanSystemUpgrade(row)
+}
+
+func (p *Postgres) ListSystemUpgrades(ctx context.Context, limit int) ([]model.SystemUpgrade, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := p.pool.Query(ctx, `SELECT `+systemUpgradeColumns+`
+		FROM system_upgrade ORDER BY created_at DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.SystemUpgrade{}
+	for rows.Next() {
+		item, err := scanSystemUpgrade(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) ListOpenSystemUpgrades(ctx context.Context) ([]model.SystemUpgrade, error) {
+	rows, err := p.pool.Query(ctx, `SELECT `+systemUpgradeColumns+`
+		FROM system_upgrade WHERE status IN ('APPROVED','RUNNING') ORDER BY created_at`)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.SystemUpgrade{}
+	for rows.Next() {
+		item, err := scanSystemUpgrade(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) SupersedePendingSystemUpgrades(ctx context.Context, namespace, deployment string) (int, error) {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE system_upgrade SET status='SUPERSEDED', finished_at=now(), updated_at=now()
+		WHERE namespace=$1 AND deployment_name=$2 AND status='PENDING_CONFIRM'`, namespace, deployment)
+	if err != nil {
+		return 0, mapErr(err)
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+func (p *Postgres) ConfirmSystemUpgrade(ctx context.Context, id uuid.UUID, planHash, jobName, backupRef string, acknowledged bool, approvedBy uuid.UUID) (model.SystemUpgrade, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE system_upgrade
+		SET status='APPROVED', job_name=$3, backup_ref=$4, migration_ack=$5,
+			approved_by=$6, used_at=now(), updated_at=now()
+		WHERE id=$1 AND status='PENDING_CONFIRM' AND plan_hash=$2
+		RETURNING `+systemUpgradeColumns, id, planHash, jobName, backupRef, acknowledged, approvedBy)
+	return scanSystemUpgrade(row)
+}
+
+func (p *Postgres) TransitionSystemUpgrade(ctx context.Context, id uuid.UUID, from, to, phase, errorCode, errorDetail string, started, finished bool) (model.SystemUpgrade, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE system_upgrade
+		SET status=$3, phase=$4, error_code=$5, error_detail=$6,
+			started_at = CASE WHEN $7 THEN now() ELSE started_at END,
+			finished_at = CASE WHEN $8 THEN now() ELSE finished_at END,
+			updated_at = now()
+		WHERE id=$1 AND status=$2
+		RETURNING `+systemUpgradeColumns, id, from, to, phase, errorCode, errorDetail, started, finished)
+	return scanSystemUpgrade(row)
+}
+
+func (p *Postgres) AbortSystemUpgrade(ctx context.Context, id uuid.UUID) (model.SystemUpgrade, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE system_upgrade
+		SET status='ABORTED', finished_at=now(), updated_at=now()
+		WHERE id=$1 AND status IN ('PENDING_CONFIRM','APPROVED')
+		RETURNING `+systemUpgradeColumns, id)
+	return scanSystemUpgrade(row)
 }
 
 func (p *Postgres) ListDeploymentEvents(ctx context.Context, deploymentID uuid.UUID, afterID int64, limit int) ([]model.DeploymentEvent, error) {

@@ -43,13 +43,14 @@ const (
 
 // User 对应 user 表。
 type User struct {
-	ID           uuid.UUID `json:"id"`
-	Email        string    `json:"email"`
-	PasswordHash string    `json:"-"`
-	DisplayName  string    `json:"display_name"`
-	Status       string    `json:"status"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID              uuid.UUID `json:"id"`
+	Email           string    `json:"email"`
+	PasswordHash    string    `json:"-"`
+	DisplayName     string    `json:"display_name"`
+	Status          string    `json:"status"`
+	IsPlatformAdmin bool      `json:"is_platform_admin"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 // Space 对应 space 表。
@@ -369,6 +370,52 @@ type DeploymentEvent struct {
 	Message      string    `json:"message"`
 	CreatedAt    time.Time `json:"created_at"`
 }
+
+// P1-lite 平台镜像自升级状态。
+const (
+	UpgradePendingConfirm    = "PENDING_CONFIRM"
+	UpgradeSuperseded        = "SUPERSEDED"
+	UpgradeApproved          = "APPROVED"
+	UpgradeRunning           = "RUNNING"
+	UpgradeSucceeded         = "SUCCEEDED"
+	UpgradeFailedPreflight   = "FAILED_PREFLIGHT"
+	UpgradeFailedRolledBack  = "FAILED_ROLLED_BACK"
+	UpgradeFailedRollbackReq = "FAILED_ROLLBACK_REQUIRED"
+	UpgradeAborted           = "ABORTED"
+	UpgradeStale             = "STALE"
+	UpgradeScopeImageOnly    = "image_only"
+	UpgradeScopeFull         = "full"
+)
+
+// SystemUpgrade 对应 system_upgrade 表（P1-lite 只使用 image_only）。
+type SystemUpgrade struct {
+	ID             uuid.UUID  `json:"id"`
+	Scope          string     `json:"scope"`
+	Namespace      string     `json:"namespace"`
+	DeploymentName string     `json:"deployment_name"`
+	FromImage      string     `json:"from_image"`
+	ToImage        string     `json:"to_image"`
+	FromDigest     string     `json:"from_digest"`
+	ToDigest       string     `json:"to_digest"`
+	PlanHash       string     `json:"plan_hash"`
+	Status         string     `json:"status"`
+	Phase          string     `json:"phase"`
+	JobName        string     `json:"job_name"`
+	BackupRef      string     `json:"backup_ref"`
+	MigrationAck   bool       `json:"migration_ack"`
+	ErrorCode      string     `json:"error_code"`
+	ErrorDetail    string     `json:"error_detail"`
+	RollbackOf     *uuid.UUID `json:"rollback_of,omitempty"`
+	RequestedBy    *uuid.UUID `json:"requested_by,omitempty"`
+	ApprovedBy     *uuid.UUID `json:"approved_by,omitempty"`
+	ExpiresAt      time.Time  `json:"expires_at"`
+	UsedAt         *time.Time `json:"used_at,omitempty"`
+	StartedAt      *time.Time `json:"started_at,omitempty"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
 type DeployPlan struct {
 	ID                uuid.UUID  `json:"id"`
 	SpaceID           uuid.UUID  `json:"space_id"`

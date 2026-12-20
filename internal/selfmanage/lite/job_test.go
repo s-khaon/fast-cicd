@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package lite
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+func testPlan(t *testing.T) Plan {
+	t.Helper()
+	plan, err := NewPlan(uuid.New(), "fast-cicd", "fast-cicd", testFrom, testTo, testRepo, time.Now(), 20*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return plan
+}
+
+func TestBuildJob(t *testing.T) {
+	plan := testPlan(t)
+	job, err := BuildJob(testFrom, plan)
+	if err != nil {
+		t.Fatalf("BuildJob: %v", err)
+	}
+	if job.Name != JobName(plan.PlanHash) {
+		t.Fatalf("job name = %s", job.Name)
+	}
+	if job.Namespace != plan.Namespace {
+		t.Fatalf("namespace = %s", job.Namespace)
+	}
+	if *job.Spec.BackoffLimit != 2 || *job.Spec.ActiveDeadlineSeconds != 1800 || *job.Spec.TTLSecondsAfterFinished != 86400 {
+		t.Fatalf("job policy = %+v", job.Spec)
+	}
+	pod := job.Spec.Template.Spec
+	if pod.ServiceAccountName != plan.Deployment+UpgraderServiceAccountSuffix {
+		t.Fatalf("serviceAccountName = %s", pod.ServiceAccountName)
+	}
+	if pod.AutomountServiceAccountToken == nil || !*pod.AutomountServiceAccountToken {
+		t.Fatal("upgrader 需要 automount token")
+	}
+	if len(pod.Containers) != 1 {
+		t.Fatalf("containers = %d", len(pod.Containers))
+	}
+	c := pod.Containers[0]
+	if c.Name != "upgrader" || len(c.Command) != 3 || c.Command[1] != "self-upgrade" || c.Command[2] != "image" {
+		t.Fatalf("container = %+v", c)
+	}
+	if c.Image != testFrom {
+		t.Fatalf("upgrader image = %s", c.Image)
+	}
+	env := map[string]string{}
+	for _, item := range c.Env {
+		env[item.Name] = item.Value
+	}
+	if env[EnvPlan] == "" || env[EnvUpgradeID] != plan.UpgradeID.String() {
+		t.Fatalf("env = %+v", env)
+	}
+	if strings.Contains(env[EnvPlan], "secret") || len(env) != 4 {
+		t.Fatalf("Job 不应注入额外环境变量: %+v", env)
+	}
+	if c.SecurityContext == nil || c.SecurityContext.ReadOnlyRootFilesystem == nil || !*c.SecurityContext.ReadOnlyRootFilesystem {
+		t.Fatal("upgrader 必须只读根文件系统")
+	}
+	if len(pod.Volumes) != 1 || pod.Volumes[0].EmptyDir == nil {
+		t.Fatalf("volumes = %+v", pod.Volumes)
+	}
+}
+
+func TestBuildJobRejectsBrokenPlan(t *testing.T) {
+	plan := testPlan(t)
+	plan.PlanHash = "bad"
+	if _, err := BuildJob(testFrom, plan); err == nil {
+		t.Fatal("plan hash 不一致时应拒绝")
+	}
+}

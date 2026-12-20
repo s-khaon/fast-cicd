@@ -53,6 +53,8 @@ function statusTone(status) {
     FAILED: "err", TIMEOUT: "err", INVALID: "err",
     ROLLED_BACK: "warn", CANCELED: "warn", NEEDS_INPUT: "warn", PENDING: "warn",
     BUILDING: "info", PUSHING: "info", QUEUED: "info", DEPLOYING: "info", PENDING_CONFIRM: "info",
+    APPROVED: "info", RUNNING: "info", FAILED_PREFLIGHT: "err", FAILED_ROLLED_BACK: "warn",
+    FAILED_ROLLBACK_REQUIRED: "err", ABORTED: "muted", STALE: "muted",
     SUPERSEDED: "muted", DRAFT: "muted",
   };
   return map[status] || "muted";
@@ -136,6 +138,11 @@ const state = {
   planState: null,
   wizard: null,
   list: {},
+  self: null,
+  selfUpgrades: [],
+  selfError: "",
+  selfTimer: null,
+  selfCountdown: null,
 };
 
 function listState(key) {
@@ -224,6 +231,8 @@ async function loadMe() {
   $("#logout").hidden = false;
   const version = await api("/version").catch(() => null);
   if (version && version.version) $("#version").textContent = `v${version.version}`;
+  const navPlatform = $("#nav-platform");
+  if (navPlatform) navPlatform.hidden = !(state.user && state.user.is_platform_admin);
   const saved = localStorage.getItem("fc.space");
   const space = state.spaces.find((item) => item.id === saved) || state.spaces[0];
   if (!space) {
@@ -293,6 +302,8 @@ function cleanupView() {
   if (state.events) { state.events.close(); state.events = null; }
   if (state.depTimer) { clearTimeout(state.depTimer); state.depTimer = null; }
   if (state.planTimer) { clearInterval(state.planTimer); state.planTimer = null; }
+  if (state.selfTimer) { clearTimeout(state.selfTimer); state.selfTimer = null; }
+  if (state.selfCountdown) { clearInterval(state.selfCountdown); state.selfCountdown = null; }
   closeDrawer();
   closeModal();
 }
@@ -347,7 +358,7 @@ function setCrumbs(route) {
   if (route.name === "deployment") parts = ["部署", route.id.slice(0, 8)];
   if (route.name === "deploy") parts = ["部署", "新建部署"];
   if (route.name === "resources") parts = ["资源", route.tab === "targets" ? "K8s 目标" : "凭证与仓库"];
-  if (route.name === "settings") parts = ["设置与审计", { members: "成员", runners: "执行器", audit: "审计", space: "空间设置" }[route.tab] || route.tab];
+  if (route.name === "settings") parts = ["设置与审计", { members: "成员", runners: "执行器", audit: "审计", space: "空间设置", platform: "平台升级" }[route.tab] || route.tab];
   $("#crumbs").innerHTML = crumb(parts);
 }
 
@@ -399,6 +410,7 @@ async function loadRouteData(route) {
   if (route.name === "deployments") { await loadAllDeps(); return; }
   if (route.name === "deployment") { await loadDeployment(route.id); return; }
   if (route.name === "deploy") { await initWizard(route.query); }
+  if (route.name === "settings" && route.tab === "platform") { await loadSelf(); }
 }
 
 function renderCurrent() {
@@ -1289,6 +1301,11 @@ function afterRender(route) {
     }
   }
   if (route.name === "deploy" && state.wizard && state.wizard.plan) startPlanTimer();
+  if (route.name === "settings" && route.tab === "platform") {
+    startSelfCountdown();
+    const active = state.self && state.self.active_upgrade;
+    if (active && ["APPROVED", "RUNNING"].includes(active.status)) scheduleSelfPoll();
+  }
 }
 
 function openBuildStream(id) {
@@ -1441,12 +1458,16 @@ function renderTargets() {
 
 // ---------- 设置与审计 ----------
 function renderSettings(route) {
-  const tab = ["members", "runners", "audit", "space"].includes(route.tab) ? route.tab : "members";
+  const isAdmin = !!(state.user && state.user.is_platform_admin);
+  const tab = ["members", "runners", "audit", "space", "platform"].includes(route.tab) ? route.tab : "members";
   const labels = { members: "成员", runners: "执行器", audit: "审计", space: "空间设置" };
+  if (isAdmin) labels.platform = "平台升级";
   const tabs = `<div class="tabs">${Object.entries(labels).map(([key, label]) => `<a class="tab ${tab === key ? "active" : ""}" href="#/settings/${key}">${label}</a>`).join("")}</div>`;
   const head = pageHead("设置与审计", "团队、执行器与空间级配置", `<button class="btn" type="button" data-action="refresh">刷新</button>`);
   let body = "";
-  if (tab === "members") body = renderMembers();
+  if (tab === "platform") {
+    body = isAdmin ? renderPlatform() : renderPlatformForbidden();
+  } else if (tab === "members") body = renderMembers();
   else if (tab === "runners") body = renderRunners();
   else if (tab === "audit") body = renderAudit();
   else body = renderSpaceSettings();
@@ -1566,6 +1587,242 @@ function renderSpaceSettings() {
       </div>
     </div>
   </div>`;
+}
+
+// ---------- 平台升级（P1-lite） ----------
+async function loadSelf() {
+  state.selfError = "";
+  try {
+    state.self = await api("/self");
+  } catch (err) {
+    state.self = null;
+    state.selfError = err.message;
+  }
+  try {
+    const data = await api("/self/upgrades");
+    state.selfUpgrades = data.items || [];
+  } catch {
+    state.selfUpgrades = [];
+  }
+}
+
+function renderPlatformForbidden() {
+  return `<div class="card">
+      <div class="card-head"><div><div class="card-title">平台升级</div><div class="card-sub">仅平台管理员可访问</div></div><div class="right"><span class="badge err">403</span></div></div>
+      <div class="card-body">${notice("err", "当前账号不是平台管理员，无法查看或执行平台自升级。请联系管理员使用 self-upgrade grant 授权。")}</div>
+    </div>`;
+}
+
+function renderPlatform() {
+  if (state.selfError) {
+    return `<div class="card"><div class="card-body">${notice("err", "读取平台状态失败：" + esc(state.selfError))}</div></div>`;
+  }
+  const info = state.self || {};
+  const active = info.active_upgrade || null;
+  const running = !!(active && ["APPROVED", "RUNNING"].includes(active.status));
+  const canPlan = !!(info.enabled && info.available && !running);
+  const images = info.images || {};
+  const recent = info.recent_upgrade || null;
+
+  const current = `<div class="card">
+      <div class="card-head">
+        <div><div class="card-title">当前平台</div><div class="card-sub">${esc(info.namespace || "—")} / ${esc(info.deployment || "—")}</div></div>
+        <div class="right"><span class="badge ${info.healthy ? "ok" : "warn"}">${info.healthy ? "Ready" : "未就绪"}</span></div>
+      </div>
+      <div class="card-body">
+        <div class="summary-list">
+          <div class="summary-row"><b>migrate image</b><span class="mono">${esc(images.migrate || "—")}</span></div>
+          <div class="summary-row"><b>control-plane image</b><span class="mono">${esc(images.control_plane || "—")}</span></div>
+          <div class="summary-row"><b>两镜像一致</b><span>${images.same ? '<span class="badge ok">是</span>' : (info.available ? '<span class="badge err">否，P1-lite 不可用</span>' : '<span class="badge muted">—</span>')}</span></div>
+          <div class="summary-row"><b>副本 / Ready</b><span>${esc(info.replicas ?? "—")} / ${esc(info.ready_replicas ?? "—")}</span></div>
+          <div class="summary-row"><b>Generation</b><span class="mono">${esc(info.observed_generation ?? "—")} / ${esc(info.generation ?? "—")}</span></div>
+          <div class="summary-row"><b>镜像仓库</b><span class="mono">${esc(info.repository || "—")}</span></div>
+          <div class="summary-row"><b>最近升级</b><span>${recent ? `${badge(recent.status)} <span class="mono">${esc(fmtTime(recent.created_at))}</span>` : "暂无"}</span></div>
+        </div>
+        ${info.message ? notice("warn", esc(info.message)) : ""}
+      </div>
+    </div>`;
+
+  const warn = notice("warn", "本页只替换 migrate 与 control-plane 两个 image，不改副本/资源/Env/探针/Ingress；结构变更请用 Helm。注意：Helm 升级会覆盖镜像。首次从 0.1.2 到 0.1.3 必须先执行一次 helm upgrade。");
+
+  const planForm = `<div class="card">
+      <div class="card-head"><div><div class="card-title">新版本</div><div class="card-sub">只接受同仓库 digest：${esc(info.repository || "repo")}@sha256:&lt;64hex&gt;</div></div></div>
+      <div class="card-body">
+        ${warn}
+        <form class="stack-form" data-form="self-plan">
+          <label class="field">目标镜像 digest
+            <input name="image" class="input mono" placeholder="${esc(info.repository || "registry/repo")}@sha256:..." autocomplete="off" required ${canPlan ? "" : "disabled"}>
+          </label>
+          <label class="field">原因（选填）
+            <input name="reason" class="input" maxlength="200" placeholder="例如：修复登录会话 bug" ${canPlan ? "" : "disabled"}>
+          </label>
+          <div class="form-actions">
+            <button class="btn primary" type="submit" ${canPlan ? "" : "disabled"}>生成计划</button>
+            ${running ? '<span class="badge warn">已有进行中的升级</span>' : ""}
+            ${!info.enabled ? '<span class="badge muted">开关未启用</span>' : ""}
+            ${info.enabled && !info.available ? '<span class="badge err">无 in-cluster 凭据</span>' : ""}
+          </div>
+        </form>
+      </div>
+    </div>`;
+
+  const planBox = active ? renderSelfActive(active) : "";
+  const history = renderSelfHistory();
+  return `${current}${planForm}${planBox}${history}`;
+}
+
+function renderSelfActive(upgrade) {
+  const status = upgrade.status;
+  const plan = status === "PENDING_CONFIRM";
+  const timeline = [
+    ["创建", fmtTime(upgrade.created_at)],
+    ["过期", fmtTime(upgrade.expires_at)],
+    ["开始", upgrade.started_at ? fmtTime(upgrade.started_at) : "—"],
+    ["结束", upgrade.finished_at ? fmtTime(upgrade.finished_at) : "—"],
+  ];
+  const rows = timeline.map(([key, value]) => `<div class="summary-row"><b>${esc(key)}</b><span>${esc(value)}</span></div>`).join("");
+  const head = `<div class="card-head">
+      <div><div class="card-title">${plan ? "待确认计划" : "升级进行中"}</div><div class="card-sub">${esc(upgrade.namespace)} / ${esc(upgrade.deployment_name)}</div></div>
+      <div class="right">${badge(status)}</div>
+    </div>`;
+  const compare = `<div class="card-body">
+      <div class="summary-list">
+        <div class="summary-row"><b>from</b><span class="mono">${esc(upgrade.from_image)}</span></div>
+        <div class="summary-row"><b>to</b><span class="mono">${esc(upgrade.to_image)}</span></div>
+        <div class="summary-row"><b>plan hash</b><span class="plan-hash">${esc(upgrade.plan_hash)}</span></div>
+        ${rows}
+        ${upgrade.job_name ? `<div class="summary-row"><b>Job</b><span class="mono">${esc(upgrade.job_name)}</span></div>` : ""}
+        ${upgrade.error_code ? `<div class="summary-row"><b>错误码</b><span><span class="badge err">${esc(upgrade.error_code)}</span> ${esc(upgrade.error_detail || "")}</span></div>` : ""}
+      </div>
+      ${upgrade.job_name ? `<p class="hint">查看日志：<code class="mono">${esc(selfLogHint(upgrade))}</code></p>` : ""}
+    </div>`;
+
+  if (plan) {
+    return `<div class="card">
+      ${head}
+      ${compare}
+      <div class="card-body">
+        <p class="hint">计划剩余有效时间：<b id="self-countdown">—</b></p>
+        <form class="stack-form" data-form="self-confirm" data-id="${esc(upgrade.id)}" data-plan-hash="${esc(upgrade.plan_hash)}">
+          <label class="check-field"><input type="checkbox" name="migration_ack" required> 我已阅读迁移风险：换镜像会触发 migrate initContainer，数据库 schema 会前滚且不自动回滚</label>
+          <label class="field">备份单号 / pg_dump 位置（可空，留空视为未备份）
+            <input name="backup_ref" class="input mono" maxlength="200" placeholder="例如：pgdump-20261220-1530">
+          </label>
+          <label class="field">输入 UPGRADE 确认
+            <input name="confirm_text" class="input mono" autocomplete="off" placeholder="UPGRADE" required>
+          </label>
+          <div class="form-actions">
+            <button id="self-confirm-btn" class="btn primary" type="submit">确认并创建升级 Job</button>
+            <button class="btn danger" type="button" data-action="self-abort" data-id="${esc(upgrade.id)}">中止计划</button>
+          </div>
+        </form>
+      </div>
+    </div>`;
+  }
+  return `<div class="card">
+      ${head}
+      ${compare}
+      <div class="card-body">
+        ${notice("info", "Job 已创建，正在轮询 rollout 与 /readyz。失败会自动回滚镜像；请勿在此期间执行 Helm 升级。")}
+        ${status === "APPROVED" ? `<button class="btn danger" type="button" data-action="self-abort" data-id="${esc(upgrade.id)}">中止（Job 可能已启动）</button>` : ""}
+      </div>
+    </div>`;
+}
+
+function renderSelfHistory() {
+  const items = state.selfUpgrades || [];
+  const rows = items.map((item) => [
+    td(esc(fmtTime(item.created_at))),
+    td(badge(item.status)),
+    td(`<span class="mono">${esc(shortDigest(item.from_image, 34))}</span><div class="cell-sub mono">${esc(shortDigest(item.to_image, 34))}</div>`),
+    td(esc(item.job_name || "—"), "col-optional mono"),
+    td(esc(item.error_code || "—"), "col-optional"),
+  ]);
+  return `<div class="card">
+      <div class="card-head"><div><div class="card-title">升级历史</div><div class="card-sub">最近 50 条 system_upgrade</div></div><div class="right"><span class="badge outline">${items.length} 条</span></div></div>
+      <div class="card-body tight">${table([th("时间"), th("状态"), th("from → to"), th("Job", "col-optional"), th("错误码", "col-optional")], rows, "暂无升级记录。")}</div>
+    </div>`;
+}
+
+function selfLogHint(upgrade) {
+  return `kubectl -n ${upgrade.namespace} logs job/${upgrade.job_name}`;
+}
+
+function startSelfCountdown() {
+  if (state.selfCountdown) { clearInterval(state.selfCountdown); state.selfCountdown = null; }
+  const node = $("#self-countdown");
+  const active = state.self && state.self.active_upgrade;
+  if (!node || !active || active.status !== "PENDING_CONFIRM") return;
+  const tick = () => {
+    const left = Math.floor((new Date(active.expires_at).getTime() - Date.now()) / 1000);
+    if (left <= 0) {
+      node.textContent = "已过期";
+      node.classList.add("expired");
+      const button = $("#self-confirm-btn");
+      if (button) button.disabled = true;
+      clearInterval(state.selfCountdown);
+      state.selfCountdown = null;
+      return;
+    }
+    const min = Math.floor(left / 60);
+    node.textContent = `${min}m ${String(left % 60).padStart(2, "0")}s`;
+  };
+  tick();
+  state.selfCountdown = setInterval(tick, 1000);
+}
+
+function scheduleSelfPoll() {
+  if (state.selfTimer) clearTimeout(state.selfTimer);
+  state.selfTimer = setTimeout(async () => {
+    state.selfTimer = null;
+    if (state.route.name !== "settings" || state.route.tab !== "platform") return;
+    try {
+      await loadSelf();
+      renderCurrent();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }, 2000);
+}
+
+async function submitSelfPlan(form) {
+  const image = field(form, "image").value.trim();
+  const reason = field(form, "reason").value.trim();
+  await api("/self/upgrades/plan", { method: "POST", body: { image, reason } });
+  toast("计划已生成，请确认", "ok");
+  await loadSelf();
+  renderCurrent();
+}
+
+async function submitSelfConfirm(form) {
+  const id = form.dataset.id;
+  const planHash = form.dataset.planHash;
+  const confirmText = field(form, "confirm_text").value.trim();
+  const ack = field(form, "migration_ack").checked;
+  const backupRef = field(form, "backup_ref").value.trim();
+  if (!ack) {
+    toast("必须勾选迁移风险确认", "err");
+    return;
+  }
+  if (confirmText !== "UPGRADE") {
+    toast("请输入 UPGRADE 确认", "err");
+    return;
+  }
+  await api(`/self/upgrades/${id}/confirm`, {
+    method: "POST",
+    body: { plan_hash: planHash, confirm_text: confirmText, migration_ack: ack, backup_ref: backupRef },
+  });
+  toast("升级 Job 已创建", "ok");
+  await loadSelf();
+  renderCurrent();
+}
+
+async function abortSelfUpgrade(id) {
+  if (!window.confirm("确认中止该升级计划？")) return;
+  await api(`/self/upgrades/${id}/abort`, { method: "POST" });
+  toast("计划已中止", "ok");
+  await loadSelf();
+  renderCurrent();
 }
 
 // ---------- 抽屉与弹窗 ----------
@@ -2349,6 +2606,8 @@ async function refreshCurrent() {
       await loadDeployment(current.id, true);
     } else if (current.name === "deploy" && state.wizard && state.wizard.projectId) {
       await loadProjectDetail(state.wizard.projectId, true);
+    } else if (current.name === "settings" && current.tab === "platform") {
+      await loadSelf();
     }
     renderCurrent();
     toast("已刷新", "ok");
@@ -2421,6 +2680,7 @@ async function handleAction(action, element) {
     case "revoke-credential": confirmRevoke(element.dataset.id); break;
     case "do-revoke": await revokeCredential(element.dataset.id); break;
     case "probe-target": await probeTarget(element.dataset.id); break;
+    case "self-abort": await abortSelfUpgrade(element.dataset.id); break;
     default: break;
   }
 }
@@ -2456,6 +2716,8 @@ async function onSubmit(event) {
     else if (kind === "build") await submitBuild(form);
     else if (kind === "member") await submitMember(form);
     else if (kind === "space") await submitSpace(form);
+    else if (kind === "self-plan") await submitSelfPlan(form);
+    else if (kind === "self-confirm") await submitSelfConfirm(form);
   } catch (err) {
     showApiError(err);
   } finally {

@@ -130,3 +130,47 @@ func TestLoadRejectsInvalidRunnerSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestSelfLiteDefaultsDisabled(t *testing.T) {
+	cfg, err := load(validEnv())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SelfLiteEnabled {
+		t.Fatal("默认必须关闭")
+	}
+	if cfg.SelfLiteRepository != defaultSelfLiteRepository || cfg.SelfLiteTimeout != 20*time.Minute {
+		t.Fatalf("defaults = %+v", cfg)
+	}
+}
+
+func TestSelfLiteEnabledValidation(t *testing.T) {
+	env := validEnv()
+	env["FAST_CICD_SELF_LITE_ENABLED"] = "true"
+	env["FAST_CICD_SELF_LITE_REPOSITORY"] = "ccr.ccs.tencentyun.com/skhaon/fast-cicd"
+	env["FAST_CICD_SELF_LITE_NAMESPACE"] = "fast-cicd"
+	env["FAST_CICD_SELF_LITE_DEPLOYMENT"] = "fast-cicd"
+	env["FAST_CICD_SELF_LITE_TIMEOUT"] = "15m"
+	cfg, err := load(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.SelfLiteEnabled || cfg.SelfLiteTimeout != 15*time.Minute {
+		t.Fatalf("cfg = %+v", cfg)
+	}
+
+	for _, repo := range []string{"https://ccr.example.com/repo", "ccr.example.com/repo:tag", "ccr.example.com/repo@sha256:abc"} {
+		env := validEnv()
+		env["FAST_CICD_SELF_LITE_ENABLED"] = "true"
+		env["FAST_CICD_SELF_LITE_REPOSITORY"] = repo
+		if _, err := load(env); err == nil {
+			t.Fatalf("repo %q 应被拒绝", repo)
+		}
+	}
+	env = validEnv()
+	env["FAST_CICD_SELF_LITE_ENABLED"] = "true"
+	env["FAST_CICD_SELF_LITE_TIMEOUT"] = "1m"
+	if _, err := load(env); err == nil {
+		t.Fatal("过短 timeout 应被拒绝")
+	}
+}

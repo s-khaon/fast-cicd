@@ -23,8 +23,13 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
+{{- if .Values.selfManagement.lite.enabled }}
+      serviceAccountName: {{ include "fast-cicd.selfDispatchServiceAccountName" . }}
+      automountServiceAccountToken: true
+{{- else }}
       serviceAccountName: {{ include "fast-cicd.serviceAccountName" . }}
       automountServiceAccountToken: false
+{{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

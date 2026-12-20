@@ -37,6 +37,7 @@ type Store interface {
 	GetUserByEmail(ctx context.Context, email string) (model.User, error)
 	GetUser(ctx context.Context, id uuid.UUID) (model.User, error)
 	CountUsers(ctx context.Context) (int, error)
+	SetUserPlatformAdmin(ctx context.Context, userID uuid.UUID, admin bool) (model.User, error)
 
 	CreateSpaceWithOwner(ctx context.Context, name, slug, spaceType string, ownerID uuid.UUID) (model.Space, error)
 	GetSpace(ctx context.Context, id uuid.UUID) (model.Space, error)
@@ -106,4 +107,16 @@ type Store interface {
 	LatestSuccessfulDeployment(ctx context.Context, targetID uuid.UUID, namespace, appName string, beforeRevision int) (model.Deployment, error)
 	AppendDeploymentEvent(ctx context.Context, event model.DeploymentEvent) (model.DeploymentEvent, error)
 	ListDeploymentEvents(ctx context.Context, deploymentID uuid.UUID, afterID int64, limit int) ([]model.DeploymentEvent, error)
+
+	// P1-lite 平台镜像自升级。
+	CreateSystemUpgrade(ctx context.Context, u model.SystemUpgrade) (model.SystemUpgrade, error)
+	GetSystemUpgrade(ctx context.Context, id uuid.UUID) (model.SystemUpgrade, error)
+	GetSystemUpgradeByHash(ctx context.Context, planHash string) (model.SystemUpgrade, error)
+	GetActiveSystemUpgrade(ctx context.Context, namespace, deployment string) (model.SystemUpgrade, error)
+	ListSystemUpgrades(ctx context.Context, limit int) ([]model.SystemUpgrade, error)
+	ListOpenSystemUpgrades(ctx context.Context) ([]model.SystemUpgrade, error)
+	SupersedePendingSystemUpgrades(ctx context.Context, namespace, deployment string) (int, error)
+	ConfirmSystemUpgrade(ctx context.Context, id uuid.UUID, planHash, jobName, backupRef string, acknowledged bool, approvedBy uuid.UUID) (model.SystemUpgrade, error)
+	TransitionSystemUpgrade(ctx context.Context, id uuid.UUID, from, to, phase, errorCode, errorDetail string, started, finished bool) (model.SystemUpgrade, error)
+	AbortSystemUpgrade(ctx context.Context, id uuid.UUID) (model.SystemUpgrade, error)
 }

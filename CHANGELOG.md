@@ -5,6 +5,27 @@
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-20
+
+平台自管理 P1-lite：只做镜像自升级，Helm 继续拥有全部结构。
+
+### Added
+
+- `selfManagement.lite.enabled`（默认 false）与 dispatcher/upgrader 两套最小权限 ServiceAccount/Role。
+- `internal/selfmanage/lite`：plan/digest 校验、确定性 Job、只改两个 image 与 3 个注解的 JSON Patch、rollout/readyz/自动回滚。
+- platform-admin-only API：`GET /api/v1/self`、plan/confirm/get/list/abort；`/me` 返回 `is_platform_admin`。
+- `0005_self_upgrade_lite.sql`：`system_upgrade` 表、唯一 `plan_hash`、活动升级唯一索引、`user.is_platform_admin`。
+- 控制台“设置与审计 → 平台升级”页面；bootstrap 管理员默认授权。
+- `fast-cicd self-upgrade image|grant|revoke` 子命令。
+
+### Notes
+
+- 只替换 `migrate` 与 `control-plane` 的 image，不改副本/资源/Env/探针/Ingress、Service、ConfigMap、SA/RBAC、Secret、PG。
+- 关闭开关时 Helm 渲染与 v0.1.2 字节级一致；旧 `fast-cicd` SA/Role 保留。
+- 首次从 0.1.2 升级到 0.1.3 必须先执行一次 Helm 安装/升级；0.1.2 没有 `self-upgrade` 子命令。
+- **Helm 升级会覆盖镜像**：每次 `helm upgrade` 后需在页面重新应用期望 digest，或直接把 chart `image.tag` 设为期望版本。
+- 真实 K3s 的权限/Helm 覆盖/迁移失败回滚（L-3/L-4/L-5）需在 K3s 环境验证，本次未声称已验证。
+
 ## [0.1.2] - 2026-12-20
 
 控制台 v2：常驻侧栏、hash 分区路由、部署确认四步向导与独立滚动内容区。
@@ -47,7 +68,8 @@
 - 图标全部为内联 SVG；无新增图片资源。
 - 未修改任何 API、数据模型、迁移或部署/回滚逻辑。
 
-[Unreleased]: https://github.com/s-khaon/fast-cicd/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/s-khaon/fast-cicd/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.3
 [0.1.2]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.2
 [0.1.1]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.1
 

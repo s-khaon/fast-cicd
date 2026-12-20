@@ -22,3 +22,10 @@ data:
   FAST_CICD_DEPLOY_TIMEOUT: {{ .Values.config.deployTimeout | quote }}
   FAST_CICD_DEPLOY_POLL: {{ .Values.config.deployPoll | quote }}
   FAST_CICD_DEPLOY_DRY_RUN: {{ .Values.config.deployDryRun | quote }}
+{{- if .Values.selfManagement.lite.enabled }}
+  FAST_CICD_SELF_LITE_ENABLED: "true"
+  FAST_CICD_SELF_LITE_NAMESPACE: {{ include "fast-cicd.selfLiteNamespace" . | quote }}
+  FAST_CICD_SELF_LITE_DEPLOYMENT: {{ include "fast-cicd.selfLiteDeployment" . | quote }}
+  FAST_CICD_SELF_LITE_TIMEOUT: {{ .Values.selfManagement.lite.timeout | quote }}
+  FAST_CICD_SELF_LITE_REPOSITORY: {{ .Values.selfManagement.lite.repository | quote }}
+{{- end }}

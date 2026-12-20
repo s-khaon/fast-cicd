@@ -128,6 +128,18 @@ export FAST_CICD_DEPLOY_TIMEOUT=5m     # rollout/readiness 等待上限（30s–
 export FAST_CICD_DEPLOY_POLL=2s        # 轮询间隔（500ms–30s）
 ```
 
+平台镜像自升级（P1-lite）默认关闭；本地 `serve` 没有 in-cluster token 时页面会显示“无 in-cluster 凭据”，这是预期行为，升级 Job 只能在集群内运行：
+
+```bash
+export FAST_CICD_SELF_LITE_ENABLED=false
+export FAST_CICD_SELF_LITE_NAMESPACE=fast-cicd
+export FAST_CICD_SELF_LITE_DEPLOYMENT=fast-cicd
+export FAST_CICD_SELF_LITE_TIMEOUT=20m          # 5m–25m
+export FAST_CICD_SELF_LITE_REPOSITORY=ccr.ccs.tencentyun.com/skhaon/fast-cicd
+```
+
+`lite` 包的 fake clientset 测试覆盖成功、迁移失败、ImagePullBackOff、rollout 超时、回滚失败与幂等重跑；`self-upgrade image` 在 Pod 外会以 `NOT_IN_CLUSTER` 明确拒绝。
+
 `internal/deploy` 的 `Cluster` 接口把集群操作收敛到 6 个方法；`FakeCluster` 用于 API 层测试，`KubeCluster` 用 client-go 的 typed client（Deployment/Pod/Ingress/Quota）与 dynamic client（server-side apply）。
 
 调试部署链路：

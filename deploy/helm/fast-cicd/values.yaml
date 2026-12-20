@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# fast-cicd v0.1.2 默认 values。所有密钥为空时由 Helm 首次安装生成并复用。
+# fast-cicd v0.1.3 默认 values。所有密钥为空时由 Helm 首次安装生成并复用。
 
 image:
   repository: ghcr.io/fast-cicd/fast-cicd
@@ -151,3 +151,17 @@ serviceAccount:
   create: true
   name: ""
   annotations: {}
+
+# P1-lite 平台镜像自升级：Helm 仍拥有 Deployment/Service/Ingress/ConfigMap/SA/RBAC/Secret/PG。
+# 开启后控制面只获得“创建/查询 Job”的 dispatcher 权限；Job 内 upgrader 仅能 patch 两个 image。
+# 关闭时渲染结果与 v0.1.2 完全一致。
+selfManagement:
+  lite:
+    enabled: false
+    # 只允许把镜像换成同仓库的 digest，拒绝跨仓库与裸 tag。
+    repository: ccr.ccs.tencentyun.com/skhaon/fast-cicd
+    # 留空时使用 .Release.Namespace / fullname。
+    namespace: ""
+    deployment: ""
+    # Job 内 rollout 等待上限；超时后自动回滚。
+    timeout: 20m

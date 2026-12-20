@@ -17,6 +17,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/fast-cicd/fast-cicd/internal/ai"
 	"github.com/fast-cicd/fast-cicd/internal/auth"
@@ -74,6 +75,15 @@ type Server struct {
 	deployPoll    time.Duration
 	deployDryRun  bool
 	deployAsync   bool
+
+	// P1-lite 平台镜像自升级：selfKube 为空表示未启用或不在集群内。
+	selfKube       kubernetes.Interface
+	selfEnabled    bool
+	selfNamespace  string
+	selfDeployment string
+	selfTimeout    time.Duration
+	selfRepository string
+	selfPlanTTL    time.Duration
 }
 
 // New 构造 API Server。
@@ -108,7 +118,7 @@ func New(cfg config.Config, st store.Store, log *slog.Logger, build BuildInfo) (
 	if cfg.DeployPoll <= 0 {
 		cfg.DeployPoll = 2 * time.Second
 	}
-	return &Server{
+	srv := &Server{
 		cfg:      cfg,
 		store:    st,
 		sessions: sessions,
@@ -136,7 +146,32 @@ func New(cfg config.Config, st store.Store, log *slog.Logger, build BuildInfo) (
 		deployPoll:    cfg.DeployPoll,
 		deployDryRun:  cfg.DeployDryRun,
 		deployAsync:   true,
-	}, nil
+
+		selfEnabled:    cfg.SelfLiteEnabled,
+		selfNamespace:  cfg.SelfLiteNamespace,
+		selfDeployment: cfg.SelfLiteDeployment,
+		selfTimeout:    cfg.SelfLiteTimeout,
+		selfRepository: cfg.SelfLiteRepository,
+		selfPlanTTL:    cfg.PlanTTL,
+	}
+	srv.enableSelfClient()
+	return srv, nil
+}
+
+// enableSelfClient 在启用开关时构造 in-cluster dispatcher 客户端。
+// Pod 外（例如本地 serve）拿不到 token 时保持 selfKube 为空，API 返回不可用而不是回退。
+func (s *Server) enableSelfClient() {
+	if !s.selfEnabled || s.selfKube != nil {
+		return
+	}
+	cs, err := kube.InClusterClientset(kube.SelfDispatchUserAgent)
+	if err != nil {
+		if s.log != nil {
+			s.log.Warn("self-upgrade enabled but in-cluster client unavailable", "error", err)
+		}
+		return
+	}
+	s.selfKube = cs
 }
 
 // Handler 返回完整路由。
@@ -204,6 +239,13 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/builds/{bid}", s.handleGetBuild)
 			r.Get("/builds/{bid}/logs", s.handleBuildLogs)
 			r.Post("/builds/{bid}/cancel", s.handleCancelBuild)
+
+			r.With(s.requirePlatformAdmin).Get("/self", s.handleSelfStatus)
+			r.With(s.requirePlatformAdmin).Post("/self/upgrades/plan", s.handleSelfPlan)
+			r.With(s.requirePlatformAdmin).Get("/self/upgrades", s.handleSelfList)
+			r.With(s.requirePlatformAdmin).Get("/self/upgrades/{id}", s.handleSelfGet)
+			r.With(s.requirePlatformAdmin).Post("/self/upgrades/{id}/confirm", s.handleSelfConfirm)
+			r.With(s.requirePlatformAdmin).Post("/self/upgrades/{id}/abort", s.handleSelfAbort)
 
 			r.Get("/specs/{spec_id}", s.handleGetSpec)
 			r.Patch("/specs/{spec_id}", s.handlePatchSpec)
@@ -396,6 +438,22 @@ func (s *Server) requireRole(min string) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxMembership, &m)))
 		})
 	}
+}
+
+// requirePlatformAdmin 只允许 is_platform_admin=true 的用户访问平台自升级接口。
+func (s *Server) requirePlatformAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user := userFrom(r.Context())
+		if user == nil {
+			writeError(w, r, http.StatusUnauthorized, CodeAuthRequired, "请先登录")
+			return
+		}
+		if !user.IsPlatformAdmin {
+			writeError(w, r, http.StatusForbidden, CodeForbidden, "仅平台管理员可执行该操作")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func userFrom(ctx context.Context) *model.User {

@@ -18,7 +18,7 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 
 ```bash
 helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
-  --version 0.1.2 \
+  --version 0.1.3 \
   --namespace fast-cicd --create-namespace \
   --set ingress.host=fast-cicd.example.com
 ```
@@ -27,10 +27,10 @@ helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
 
 ```bash
 # 1. 构建并推送镜像（只在这一步需要 Docker/BuildKit）
-docker build -t registry.example.com/fast-cicd/fast-cicd:0.1.2 .
-docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:0.1.2 .
-docker push registry.example.com/fast-cicd/fast-cicd:0.1.2
-docker push registry.example.com/fast-cicd/fast-cicd-runner:0.1.2
+docker build -t registry.example.com/fast-cicd/fast-cicd:0.1.3 .
+docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:0.1.3 .
+docker push registry.example.com/fast-cicd/fast-cicd:0.1.3
+docker push registry.example.com/fast-cicd/fast-cicd-runner:0.1.3
 
 # 2. 安装
 helm install fast-cicd ./deploy/helm/fast-cicd \
@@ -75,13 +75,35 @@ curl -fsS http://fast-cicd.example.com/api/v1/version
 ```bash
 # Helm：复用已有 Secret，不会轮换主密钥
 helm upgrade fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
-  --version 0.1.2 -n fast-cicd --reuse-values
+  --version 0.1.3 -n fast-cicd --reuse-values
 # 或本地 chart
 helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd \
   -f examples/helm/values-quickstart.yaml --reuse-values
 ```
 
 迁移由控制面 Deployment 的 initContainer 自动执行；升级前建议备份数据库与 `fast-cicd-app` Secret。
+
+## 平台镜像自升级（P1-lite）
+
+启用后可在控制台“设置与审计 → 平台升级”只替换 `migrate` 与 `control-plane` 两个 image：
+
+```bash
+helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd --reuse-values \
+  --set selfManagement.lite.enabled=true \
+  --set selfManagement.lite.repository=<registry>/<repo>
+```
+
+- 输入必须是 `repo@sha256:<64hex>`，且与 `selfManagement.lite.repository` 同源；拒绝裸 tag 和跨仓库。
+- 只换镜像，不改副本/资源/Env/探针/Ingress；结构变更仍用 Helm。
+- 失败会自动把两个 image 换回旧值；`kubectl -n fast-cicd logs job/<job-name>` 可看 Job 日志。
+- **首次从 0.1.2 升级到 0.1.3 必须先执行一次 `helm upgrade`**，因为 0.1.2 没有 `self-upgrade` 子命令。
+- **Helm 升级会覆盖镜像**：每次 `helm upgrade` 后 image 会回到 chart values，需要在页面重新应用期望 digest。
+- 非平台管理员访问 `/api/v1/self/*` 返回 403；授权：
+
+```bash
+kubectl -n fast-cicd exec deploy/fast-cicd -c control-plane -- \
+  /fast-cicd self-upgrade grant --email admin@example.com
+```
 
 ## 卸载
 

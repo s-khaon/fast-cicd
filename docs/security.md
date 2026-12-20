@@ -1,4 +1,4 @@
-# 安全模型（v0.1.2）
+# 安全模型（v0.1.3）
 
 ## 信任边界
 
@@ -7,6 +7,15 @@
 - 平台访问用户集群时，只使用用户上传的 namespace 级凭证；凭证经加密后落库。
 - 构建 Runner 与控制面分离，不挂载宿主机 `docker.sock`，不使用 `privileged`/`hostPath`/`hostNetwork`。
 - Runner 只接收「只读快照 + BuildKit 任务 + Harbor 登录信息 + 构建 secret」，**不接收源码凭证**；控制面不把源码写入磁盘。
+
+### P1-lite 平台自升级权限
+
+`selfManagement.lite.enabled=true` 时，控制面 Deployment 的 `serviceAccountName` 切换到 `<deployment>-self-dispatch`，并自动挂载该 SA 的 token：
+
+- dispatcher：`batch/jobs` create/get/list/watch/delete；`apps/deployments` get；`pods` get/list/watch；`pods/log` get。**不能 patch Deployment、不能读 Secret。**
+- upgrader：仅升级 Job Pod 使用，`apps/deployments` get/patch（`resourceNames` 只含配置的 Deployment）、`apps/replicasets` get/list/watch、`pods` get/list/watch、`pods/log` get。**不能读 Secret、不能 delete、不能 cluster-admin。**
+- Job 只 JSON Patch `initContainers[migrate].image` 与 `containers[control-plane].image` 及 3 个平台注解，不改副本/资源/Env/探针/Ingress。
+- 关闭开关时保留原有 `fast-cicd` SA/Role，渲染与 v0.1.2 字节级一致。
 
 ## 凭证用途（allowed_uses）
 

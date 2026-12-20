@@ -26,6 +26,11 @@ const (
 	defaultPlanTTL         = 30 * time.Minute
 	defaultDeployTimeout   = 5 * time.Minute
 	defaultDeployPoll      = 2 * time.Second
+
+	defaultSelfLiteNamespace  = "fast-cicd"
+	defaultSelfLiteDeployment = "fast-cicd"
+	defaultSelfLiteTimeout    = 20 * time.Minute
+	defaultSelfLiteRepository = "ccr.ccs.tencentyun.com/skhaon/fast-cicd"
 )
 
 // Config 是控制面进程的完整配置。
@@ -56,30 +61,50 @@ type Config struct {
 	DeployTimeout time.Duration
 	DeployPoll    time.Duration
 	DeployDryRun  bool
+
+	// P1-lite 平台镜像自升级（只换 image，不改其他字段）。
+	SelfLiteEnabled    bool
+	SelfLiteNamespace  string
+	SelfLiteDeployment string
+	SelfLiteTimeout    time.Duration
+	SelfLiteRepository string
 }
 
 // Load 读取并校验环境变量。getenv 便于测试注入。
 func Load(getenv func(string) string) (Config, error) {
 	cfg := Config{
-		Addr:            strings.TrimSpace(getenv("FAST_CICD_ADDR")),
-		DatabaseURL:     strings.TrimSpace(getenv("FAST_CICD_DATABASE_URL")),
-		CookieSecure:    true,
-		SessionTTL:      defaultSessionTTL,
-		LogLevel:        slog.LevelInfo,
-		BootstrapEmail:  strings.ToLower(strings.TrimSpace(getenv("FAST_CICD_BOOTSTRAP_EMAIL"))),
-		BootstrapSecret: getenv("FAST_CICD_BOOTSTRAP_PASSWORD"),
-		ShutdownTimeout: defaultShutdownTimeout,
-		RunnerToken:     getenv("FAST_CICD_RUNNER_TOKEN"),
-		BuildTimeout:    defaultBuildTimeout,
-		MaxSnapshotSize: defaultSnapshotLimit,
-		RunnerLease:     defaultRunnerLease,
-		AIEndpoint:      strings.TrimSpace(getenv("FAST_CICD_AI_ENDPOINT")),
-		AIModel:         strings.TrimSpace(getenv("FAST_CICD_AI_MODEL")),
-		AIAPIKey:        strings.TrimSpace(getenv("FAST_CICD_AI_API_KEY")),
-		AITimeout:       defaultAITimeout,
-		PlanTTL:         defaultPlanTTL,
-		DeployTimeout:   defaultDeployTimeout,
-		DeployPoll:      defaultDeployPoll,
+		Addr:               strings.TrimSpace(getenv("FAST_CICD_ADDR")),
+		DatabaseURL:        strings.TrimSpace(getenv("FAST_CICD_DATABASE_URL")),
+		CookieSecure:       true,
+		SessionTTL:         defaultSessionTTL,
+		LogLevel:           slog.LevelInfo,
+		BootstrapEmail:     strings.ToLower(strings.TrimSpace(getenv("FAST_CICD_BOOTSTRAP_EMAIL"))),
+		BootstrapSecret:    getenv("FAST_CICD_BOOTSTRAP_PASSWORD"),
+		ShutdownTimeout:    defaultShutdownTimeout,
+		RunnerToken:        getenv("FAST_CICD_RUNNER_TOKEN"),
+		BuildTimeout:       defaultBuildTimeout,
+		MaxSnapshotSize:    defaultSnapshotLimit,
+		RunnerLease:        defaultRunnerLease,
+		AIEndpoint:         strings.TrimSpace(getenv("FAST_CICD_AI_ENDPOINT")),
+		AIModel:            strings.TrimSpace(getenv("FAST_CICD_AI_MODEL")),
+		AIAPIKey:           strings.TrimSpace(getenv("FAST_CICD_AI_API_KEY")),
+		AITimeout:          defaultAITimeout,
+		PlanTTL:            defaultPlanTTL,
+		DeployTimeout:      defaultDeployTimeout,
+		DeployPoll:         defaultDeployPoll,
+		SelfLiteNamespace:  defaultSelfLiteNamespace,
+		SelfLiteDeployment: defaultSelfLiteDeployment,
+		SelfLiteTimeout:    defaultSelfLiteTimeout,
+		SelfLiteRepository: defaultSelfLiteRepository,
+	}
+	if raw := strings.TrimSpace(getenv("FAST_CICD_SELF_LITE_NAMESPACE")); raw != "" {
+		cfg.SelfLiteNamespace = raw
+	}
+	if raw := strings.TrimSpace(getenv("FAST_CICD_SELF_LITE_DEPLOYMENT")); raw != "" {
+		cfg.SelfLiteDeployment = raw
+	}
+	if raw := strings.TrimSpace(getenv("FAST_CICD_SELF_LITE_REPOSITORY")); raw != "" {
+		cfg.SelfLiteRepository = raw
 	}
 	if cfg.Addr == "" {
 		cfg.Addr = defaultAddr
@@ -207,7 +232,61 @@ func Load(getenv func(string) string) (Config, error) {
 		cfg.DeployDryRun = v == "true" || v == "1"
 	}
 
+	if v := strings.TrimSpace(getenv("FAST_CICD_SELF_LITE_ENABLED")); v != "" {
+		cfg.SelfLiteEnabled = v == "true" || v == "1"
+	}
+	if v := strings.TrimSpace(getenv("FAST_CICD_SELF_LITE_TIMEOUT")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 5*time.Minute || d > 25*time.Minute {
+			return Config{}, errors.New("FAST_CICD_SELF_LITE_TIMEOUT 必须在 5m 到 25m 之间（Job activeDeadline 为 30m）")
+		}
+		cfg.SelfLiteTimeout = d
+	}
+	if cfg.SelfLiteEnabled {
+		if err := validateSelfLiteRepository(cfg.SelfLiteRepository); err != nil {
+			return Config{}, err
+		}
+		if !validDNSLabel(cfg.SelfLiteNamespace) {
+			return Config{}, errors.New("FAST_CICD_SELF_LITE_NAMESPACE 不是合法 namespace")
+		}
+		if !validDNSLabel(cfg.SelfLiteDeployment) {
+			return Config{}, errors.New("FAST_CICD_SELF_LITE_DEPLOYMENT 不是合法 Deployment 名")
+		}
+	}
+
 	return cfg, nil
+}
+
+// validateSelfLiteRepository 只接受不带 scheme、tag 的镜像仓库前缀。
+func validateSelfLiteRepository(repo string) error {
+	if repo == "" {
+		return errors.New("FAST_CICD_SELF_LITE_REPOSITORY 未配置")
+	}
+	if strings.ContainsAny(repo, " \t\r\n") || strings.Contains(repo, "://") || strings.Contains(repo, "@") {
+		return errors.New("FAST_CICD_SELF_LITE_REPOSITORY 必须是纯仓库前缀（不含 scheme/@）")
+	}
+	parts := strings.Split(repo, "/")
+	last := parts[len(parts)-1]
+	if strings.Contains(last, ":") {
+		return errors.New("FAST_CICD_SELF_LITE_REPOSITORY 不能包含 tag")
+	}
+	return nil
+}
+
+func validDNSLabel(s string) bool {
+	if len(s) == 0 || len(s) > 63 {
+		return false
+	}
+	for i, r := range s {
+		ok := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-'
+		if !ok {
+			return false
+		}
+		if r == '-' && (i == 0 || i == len(s)-1) {
+			return false
+		}
+	}
+	return true
 }
 
 // LoadFromEnv 是 Load(os.Getenv) 的便捷封装。
