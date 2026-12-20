@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/fast-cicd/fast-cicd/internal/authz"
 	"github.com/fast-cicd/fast-cicd/internal/kube"
 	"github.com/fast-cicd/fast-cicd/internal/model"
 	"github.com/fast-cicd/fast-cicd/internal/source"
@@ -81,6 +82,15 @@ func (s *Server) credentialPayload(ctx context.Context, spaceID, credentialID uu
 	}
 	if user != nil && cred.Visibility == "private" && cred.OwnerUserID != user.ID {
 		return model.Credential{}, nil, kubeError("CREDENTIAL_FORBIDDEN", "无权使用该私有凭证")
+	}
+	if user != nil {
+		allowed, permErr := s.hasSpacePermission(ctx, spaceID, user.ID, authz.CredentialUse)
+		if permErr != nil {
+			return model.Credential{}, nil, permErr
+		}
+		if !allowed {
+			return model.Credential{}, nil, kubeError("CREDENTIAL_FORBIDDEN", "当前角色缺少 credential.use 权限")
+		}
 	}
 	allowed := false
 	for _, u := range cred.AllowedUses {

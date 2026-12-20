@@ -13,9 +13,26 @@ import (
 // 空间成员角色。
 const (
 	RoleOwner  = "owner"
+	RoleAdmin  = "admin"
 	RoleMember = "member"
 	RoleViewer = "viewer"
 )
+
+// 系统角色名称（全局种子，space_id 为空）。
+var SystemRoleNames = []string{RoleOwner, RoleAdmin, RoleMember, RoleViewer}
+
+// Role 对应 role 表；系统角色 SpaceID 为空且不可编辑。
+type Role struct {
+	ID          uuid.UUID  `json:"id"`
+	SpaceID     *uuid.UUID `json:"space_id,omitempty"`
+	Name        string     `json:"name"`
+	Description string     `json:"description"`
+	Permissions []string   `json:"permissions"`
+	IsSystem    bool       `json:"is_system"`
+	CreatedBy   *uuid.UUID `json:"created_by,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+}
 
 // 空间类型。
 const (
@@ -67,16 +84,20 @@ type Space struct {
 // SpaceWithRole 用于「当前用户可见空间」列表。
 type SpaceWithRole struct {
 	Space
-	Role string `json:"role"`
+	Role        string    `json:"role"`
+	RoleID      uuid.UUID `json:"role_id"`
+	Permissions []string  `json:"permissions"`
 }
 
 // Membership 对应 membership 表。
 type Membership struct {
-	ID        uuid.UUID `json:"id"`
-	SpaceID   uuid.UUID `json:"space_id"`
-	UserID    uuid.UUID `json:"user_id"`
-	Role      string    `json:"role"`
-	CreatedAt time.Time `json:"created_at"`
+	ID          uuid.UUID `json:"id"`
+	SpaceID     uuid.UUID `json:"space_id"`
+	UserID      uuid.UUID `json:"user_id"`
+	Role        string    `json:"role"`
+	RoleID      uuid.UUID `json:"role_id"`
+	Permissions []string  `json:"permissions"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // Member 是带用户信息的成员视图。
@@ -85,6 +106,8 @@ type Member struct {
 	Email       string    `json:"email"`
 	DisplayName string    `json:"display_name"`
 	Role        string    `json:"role"`
+	RoleID      uuid.UUID `json:"role_id"`
+	Permissions []string  `json:"permissions"`
 	CreatedAt   time.Time `json:"created_at"`
 }
 
@@ -102,6 +125,7 @@ type Invitation struct {
 	SpaceID       uuid.UUID  `json:"space_id"`
 	Email         string     `json:"email"`
 	Role          string     `json:"role"`
+	RoleID        uuid.UUID  `json:"role_id"`
 	TokenHash     string     `json:"-"`
 	InvitedBy     uuid.UUID  `json:"invited_by"`
 	InvitedByName string     `json:"invited_by_name,omitempty"`

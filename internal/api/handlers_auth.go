@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/fast-cicd/fast-cicd/internal/auth"
+	"github.com/fast-cicd/fast-cicd/internal/authz"
 	"github.com/fast-cicd/fast-cicd/internal/model"
 	"github.com/fast-cicd/fast-cicd/internal/store"
 )
@@ -100,7 +101,29 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"user": user, "spaces": spaces})
+	payload := map[string]any{"user": user, "spaces": spaces}
+	if raw := strings.TrimSpace(r.URL.Query().Get("space_id")); raw != "" {
+		sid, parseErr := uuid.Parse(raw)
+		if parseErr != nil {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "space_id 不是合法 UUID")
+			return
+		}
+		m, memberErr := s.store.GetMembership(r.Context(), sid, user.ID)
+		if memberErr != nil {
+			s.writeStoreError(w, r, memberErr)
+			return
+		}
+		role, roleErr := s.store.GetRole(r.Context(), sid, m.RoleID)
+		if roleErr != nil {
+			s.writeStoreError(w, r, roleErr)
+			return
+		}
+		payload["current_space_id"] = sid
+		payload["role"] = role
+		payload["role_id"] = role.ID
+		payload["permissions"] = role.Permissions
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 type createSpaceRequest struct {
@@ -156,8 +179,9 @@ func (s *Server) handleCreateSpace(w http.ResponseWriter, r *http.Request) {
 }
 
 type addMemberRequest struct {
-	Email string `json:"email"`
-	Role  string `json:"role"`
+	Email  string     `json:"email"`
+	Role   string     `json:"role"`
+	RoleID *uuid.UUID `json:"role_id"`
 }
 
 func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
@@ -187,13 +211,37 @@ func (s *Server) handleAddMember(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, CodeValidation, "邮箱不能为空且必须合法")
 		return
 	}
-	if req.Role != model.RoleOwner && req.Role != model.RoleMember && req.Role != model.RoleViewer {
-		writeError(w, r, http.StatusBadRequest, CodeValidation, "角色必须是 owner、member 或 viewer")
+	var role model.Role
+	var err error
+	if req.RoleID != nil {
+		role, err = s.store.GetRole(r.Context(), sid, *req.RoleID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, r, http.StatusBadRequest, CodeValidation, "角色不存在或不属于当前空间")
+				return
+			}
+			s.writeStoreError(w, r, err)
+			return
+		}
+	} else {
+		role, err = s.store.GetSystemRole(r.Context(), req.Role)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "role_id 或系统角色名称不能为空")
+			return
+		}
+	}
+	if role.Name == model.RoleOwner {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "owner 唯一；只能通过空间转让变更所有者")
+		return
+	}
+	actor := roleFrom(r.Context())
+	if denied, ok := authz.CanGrant(*actor, role.Permissions); !ok {
+		writePermissionForbidden(w, r, "member.invite", []string{denied}, "不能邀请包含自己不具备权限的角色")
 		return
 	}
 	targetUser, err := s.store.GetUserByEmail(r.Context(), email)
 	if err == nil {
-		member, addErr := s.store.AddMember(r.Context(), sid, targetUser.ID, req.Role)
+		member, addErr := s.store.AddMemberWithRole(r.Context(), sid, targetUser.ID, role.ID)
 		if addErr != nil {
 			if errors.Is(addErr, store.ErrConflict) {
 				writeError(w, r, http.StatusConflict, CodeAlreadyMember, "该用户已经是空间成员")
@@ -211,21 +259,21 @@ func (s *Server) handleAddMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 未注册邮箱：创建邀请。邀请角色禁止 owner，避免通过邮件提升为空间所有者。
-	if req.Role == model.RoleOwner {
-		writeError(w, r, http.StatusBadRequest, CodeValidation, "owner 角色只能直接添加已注册用户，邀请仅支持 member 或 viewer")
-		return
-	}
 	token, tokenHash, err := newInviteToken()
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	legacyRole := model.RoleMember
+	if role.Name == model.RoleAdmin || role.Name == model.RoleViewer {
+		legacyRole = role.Name
+	}
 	user := userFrom(r.Context())
 	inv, err := s.store.CreateInvitation(r.Context(), model.Invitation{
 		SpaceID:   sid,
 		Email:     email,
-		Role:      req.Role,
+		Role:      legacyRole,
+		RoleID:    role.ID,
 		TokenHash: tokenHash,
 		InvitedBy: user.ID,
 		ExpiresAt: s.now().Add(inviteTTL),

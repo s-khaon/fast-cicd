@@ -11,23 +11,20 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/fast-cicd/fast-cicd/internal/kube"
-	"github.com/fast-cicd/fast-cicd/internal/model"
 	"github.com/fast-cicd/fast-cicd/internal/store"
 )
 
 // API 错误码（稳定契约，前端按 code 分支）。
 const (
-	CodeAuthRequired        = "AUTH_REQUIRED"
-	CodeInvalidCredentials  = "INVALID_CREDENTIALS"
-	CodeAccountDisabled     = "ACCOUNT_DISABLED"
-	CodeNotFound            = "NOT_FOUND"
-	CodeForbidden           = "FORBIDDEN"
-	CodeForbiddenRole       = "FORBIDDEN_ROLE"
-	CodeForbiddenCredential = "FORBIDDEN_CREDENTIAL"
-	CodeValidation          = "VALIDATION_ERROR"
-	CodeConflict            = "CONFLICT"
-	CodeUnsupportedMedia    = "UNSUPPORTED_MEDIA_TYPE"
-	CodeInternal            = "INTERNAL_ERROR"
+	CodeAuthRequired       = "AUTH_REQUIRED"
+	CodeInvalidCredentials = "INVALID_CREDENTIALS"
+	CodeAccountDisabled    = "ACCOUNT_DISABLED"
+	CodeNotFound           = "NOT_FOUND"
+	CodeForbidden          = "FORBIDDEN"
+	CodeValidation         = "VALIDATION_ERROR"
+	CodeConflict           = "CONFLICT"
+	CodeUnsupportedMedia   = "UNSUPPORTED_MEDIA_TYPE"
+	CodeInternal           = "INTERNAL_ERROR"
 
 	// 成员邀请错误码（前端按 code 给出明确下一步）。
 	CodeInvitationInvalid       = "INVITATION_INVALID"
@@ -50,12 +47,12 @@ const (
 )
 
 type errorBody struct {
-	Code          string   `json:"code"`
-	Message       string   `json:"message"`
-	Details       []string `json:"details,omitempty"`
-	Action        string   `json:"action,omitempty"`
-	RequiredRoles []string `json:"required_roles,omitempty"`
-	RequestID     string   `json:"request_id,omitempty"`
+	Code                string   `json:"code"`
+	Message             string   `json:"message"`
+	Details             []string `json:"details,omitempty"`
+	Action              string   `json:"action,omitempty"`
+	RequiredPermissions []string `json:"required_permissions,omitempty"`
+	RequestID           string   `json:"request_id,omitempty"`
 }
 
 type errorEnvelope struct {
@@ -77,44 +74,17 @@ func writeError(w http.ResponseWriter, r *http.Request, status int, code, messag
 	}})
 }
 
-// requiredRolesFor 返回满足最小角色的角色集合，供 403 响应声明所需角色。
-func requiredRolesFor(min string) []string {
-	switch min {
-	case model.RoleOwner:
-		return []string{model.RoleOwner}
-	case model.RoleMember:
-		return []string{model.RoleMember, model.RoleOwner}
-	case model.RoleViewer:
-		return []string{model.RoleViewer, model.RoleMember, model.RoleOwner}
-	default:
-		return nil
-	}
-}
-
-// writeRoleForbidden 返回稳定的角色不足错误；只暴露动作与所需角色，不包含资源细节。
-func writeRoleForbidden(w http.ResponseWriter, r *http.Request, action, min, message string) {
+// writePermissionForbidden 返回稳定的权限不足错误；不泄露资源细节。
+func writePermissionForbidden(w http.ResponseWriter, r *http.Request, action string, required []string, message string) {
 	if message == "" {
 		message = "当前角色无权执行该操作"
 	}
 	writeJSON(w, http.StatusForbidden, errorEnvelope{Error: errorBody{
-		Code:          CodeForbiddenRole,
-		Message:       message,
-		Action:        action,
-		RequiredRoles: requiredRolesFor(min),
-		RequestID:     middleware.GetReqID(r.Context()),
-	}})
-}
-
-// writeCredentialForbidden 用于私有凭证越权；不泄露凭证是否存在。
-func writeCredentialForbidden(w http.ResponseWriter, r *http.Request, action, message string) {
-	if message == "" {
-		message = "私有凭证仅创建者可用；共享凭证由空间 owner 管理"
-	}
-	writeJSON(w, http.StatusForbidden, errorEnvelope{Error: errorBody{
-		Code:      CodeForbiddenCredential,
-		Message:   message,
-		Action:    action,
-		RequestID: middleware.GetReqID(r.Context()),
+		Code:                "FORBIDDEN_PERMISSION",
+		Message:             message,
+		Action:              action,
+		RequiredPermissions: required,
+		RequestID:           middleware.GetReqID(r.Context()),
 	}})
 }
 

@@ -594,3 +594,16 @@ details.advanced .advanced-body { padding: 2px 0 12px; }
   .help-tabs { overflow-x: auto; }
   .drawer-body { padding: 14px; }
 }
+
+/* RBAC：权限勾选与角色矩阵（390 宽度可用，无外部依赖） */
+.perm-grid { display: grid; gap: 12px; max-height: 46vh; overflow: auto; padding-right: 4px; }
+.perm-group { border: 1px solid var(--line, #e3e6ea); border-radius: 10px; padding: 10px; }
+.perm-group > b { display: block; margin-bottom: 8px; font-size: 13px; }
+.perm-items { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 6px 12px; }
+.perm-item { display: grid; grid-template-columns: 16px 1fr; gap: 4px 8px; align-items: center; font-size: 12px; }
+.perm-item code { grid-column: 2; font-size: 11px; opacity: .65; overflow-wrap: anywhere; }
+.perm-item input { margin: 0; }
+@media (max-width: 480px) {
+  .perm-items { grid-template-columns: 1fr; }
+}
+[hidden] { display: none !important; }

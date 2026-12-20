@@ -126,7 +126,53 @@ func (p *Postgres) CreateSpaceWithOwner(ctx context.Context, name, slug, spaceTy
 		return model.Space{}, mapErr(err)
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO membership (space_id, user_id, role) VALUES ($1, $2, 'owner')`, s.ID, ownerID); err != nil {
+		INSERT INTO membership (space_id, user_id, role, role_id)
+		VALUES ($1, $2, 'owner', (SELECT id FROM role WHERE space_id IS NULL AND name = 'owner'))`, s.ID, ownerID); err != nil {
+		return model.Space{}, mapErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.Space{}, err
+	}
+	return s, nil
+}
+
+func (p *Postgres) TransferSpaceOwner(ctx context.Context, spaceID, newOwnerID uuid.UUID) (model.Space, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return model.Space{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var currentOwner uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT owner_user_id FROM space WHERE id = $1 FOR UPDATE`, spaceID).Scan(&currentOwner); err != nil {
+		return model.Space{}, mapErr(err)
+	}
+	if currentOwner == newOwnerID {
+		return p.GetSpace(ctx, spaceID)
+	}
+	tag, err := tx.Exec(ctx, `
+		UPDATE membership m
+		SET role = 'owner', role_id = (SELECT id FROM role WHERE space_id IS NULL AND name = 'owner')
+		WHERE m.space_id = $1 AND m.user_id = $2`, spaceID, newOwnerID)
+	if err != nil {
+		return model.Space{}, mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return model.Space{}, store.ErrNotFound
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE membership m
+		SET role = 'admin', role_id = (SELECT id FROM role WHERE space_id IS NULL AND name = 'admin')
+		WHERE m.space_id = $1 AND m.user_id = $2`, spaceID, currentOwner); err != nil {
+		return model.Space{}, mapErr(err)
+	}
+	var s model.Space
+	err = tx.QueryRow(ctx, `
+		UPDATE space SET owner_user_id = $2, updated_at = now()
+		WHERE id = $1
+		RETURNING id, type, name, slug, owner_user_id, created_at, updated_at`, spaceID, newOwnerID).
+		Scan(&s.ID, &s.Type, &s.Name, &s.Slug, &s.OwnerUserID, &s.CreatedAt, &s.UpdatedAt)
+	if err != nil {
 		return model.Space{}, mapErr(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -149,9 +195,11 @@ func (p *Postgres) GetSpace(ctx context.Context, id uuid.UUID) (model.Space, err
 
 func (p *Postgres) ListSpacesForUser(ctx context.Context, userID uuid.UUID) ([]model.SpaceWithRole, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT s.id, s.type, s.name, s.slug, s.owner_user_id, s.created_at, s.updated_at, m.role
+		SELECT s.id, s.type, s.name, s.slug, s.owner_user_id, s.created_at, s.updated_at,
+		       r.name, r.id, r.permissions
 		FROM space s
 		JOIN membership m ON m.space_id = s.id
+		JOIN role r ON r.id = COALESCE(m.role_id, (SELECT id FROM role WHERE space_id IS NULL AND name = m.role))
 		WHERE m.user_id = $1
 		ORDER BY s.created_at`, userID)
 	if err != nil {
@@ -162,8 +210,14 @@ func (p *Postgres) ListSpacesForUser(ctx context.Context, userID uuid.UUID) ([]m
 	out := []model.SpaceWithRole{}
 	for rows.Next() {
 		var s model.SpaceWithRole
-		if err := rows.Scan(&s.ID, &s.Type, &s.Name, &s.Slug, &s.OwnerUserID, &s.CreatedAt, &s.UpdatedAt, &s.Role); err != nil {
+		var perms []byte
+		if err := rows.Scan(&s.ID, &s.Type, &s.Name, &s.Slug, &s.OwnerUserID, &s.CreatedAt, &s.UpdatedAt,
+			&s.Role, &s.RoleID, &perms); err != nil {
 			return nil, err
+		}
+		_ = json.Unmarshal(perms, &s.Permissions)
+		if s.Permissions == nil {
+			s.Permissions = []string{}
 		}
 		out = append(out, s)
 	}
@@ -172,36 +226,103 @@ func (p *Postgres) ListSpacesForUser(ctx context.Context, userID uuid.UUID) ([]m
 
 func (p *Postgres) GetMembership(ctx context.Context, spaceID, userID uuid.UUID) (model.Membership, error) {
 	var m model.Membership
+	var perms []byte
 	err := p.pool.QueryRow(ctx, `
-		SELECT id, space_id, user_id, role, created_at
-		FROM membership WHERE space_id = $1 AND user_id = $2`, spaceID, userID).
-		Scan(&m.ID, &m.SpaceID, &m.UserID, &m.Role, &m.CreatedAt)
+		SELECT m.id, m.space_id, m.user_id, r.name, r.id, m.created_at, r.permissions
+		FROM membership m
+		JOIN role r ON r.id = COALESCE(m.role_id, (SELECT id FROM role WHERE space_id IS NULL AND name = m.role))
+		WHERE m.space_id = $1 AND m.user_id = $2`, spaceID, userID).
+		Scan(&m.ID, &m.SpaceID, &m.UserID, &m.Role, &m.RoleID, &m.CreatedAt, &perms)
 	if err != nil {
 		return model.Membership{}, mapErr(err)
+	}
+	_ = json.Unmarshal(perms, &m.Permissions)
+	if m.Permissions == nil {
+		m.Permissions = []string{}
 	}
 	return m, nil
 }
 
 func (p *Postgres) AddMember(ctx context.Context, spaceID, userID uuid.UUID, role string) (model.Member, error) {
-	var m model.Member
-	err := p.pool.QueryRow(ctx, `
-		INSERT INTO membership (space_id, user_id, role) VALUES ($1, $2, $3)
-		RETURNING user_id, role, created_at`, spaceID, userID, role).
-		Scan(&m.UserID, &m.Role, &m.CreatedAt)
+	roleRow, err := p.GetSystemRole(ctx, role)
 	if err != nil {
+		return model.Member{}, store.ErrRoleNotFound
+	}
+	return p.AddMemberWithRole(ctx, spaceID, userID, roleRow.ID)
+}
+
+func (p *Postgres) AddMemberWithRole(ctx context.Context, spaceID, userID, roleID uuid.UUID) (model.Member, error) {
+	var member model.Member
+	err := p.pool.QueryRow(ctx, `
+		INSERT INTO membership (space_id, user_id, role, role_id)
+		SELECT $1, $2,
+		       CASE WHEN r.name IN ('owner', 'admin', 'viewer') THEN r.name ELSE 'member' END,
+		       r.id
+		FROM role r
+		WHERE r.id = $3 AND (r.space_id = $1 OR r.space_id IS NULL)
+		RETURNING user_id, role, role_id, created_at`, spaceID, userID, roleID).
+		Scan(&member.UserID, &member.Role, &member.RoleID, &member.CreatedAt)
+	if err != nil {
+		if errors.Is(mapErr(err), store.ErrNotFound) {
+			return model.Member{}, store.ErrRoleNotFound
+		}
 		return model.Member{}, mapErr(err)
 	}
 	if err := p.pool.QueryRow(ctx, `SELECT email, display_name FROM "user" WHERE id = $1`, userID).
-		Scan(&m.Email, &m.DisplayName); err != nil {
+		Scan(&member.Email, &member.DisplayName); err != nil {
 		return model.Member{}, mapErr(err)
 	}
-	return m, nil
+	roleRow, err := p.GetRole(ctx, spaceID, roleID)
+	if err == nil {
+		member.Permissions = roleRow.Permissions
+	}
+	return member, nil
+}
+
+func (p *Postgres) UpdateMemberRole(ctx context.Context, spaceID, userID, roleID uuid.UUID) (model.Member, error) {
+	var member model.Member
+	err := p.pool.QueryRow(ctx, `
+		UPDATE membership m
+		SET role = CASE WHEN r.name IN ('owner', 'admin', 'viewer') THEN r.name ELSE 'member' END,
+		    role_id = r.id
+		FROM role r
+		WHERE m.space_id = $1 AND m.user_id = $2 AND r.id = $3
+		  AND (r.space_id = $1 OR r.space_id IS NULL)
+		RETURNING m.user_id, m.role, m.role_id, m.created_at`, spaceID, userID, roleID).
+		Scan(&member.UserID, &member.Role, &member.RoleID, &member.CreatedAt)
+	if err != nil {
+		if errors.Is(mapErr(err), store.ErrNotFound) {
+			return model.Member{}, store.ErrNotFound
+		}
+		return model.Member{}, mapErr(err)
+	}
+	if err := p.pool.QueryRow(ctx, `SELECT email, display_name FROM "user" WHERE id = $1`, userID).
+		Scan(&member.Email, &member.DisplayName); err != nil {
+		return model.Member{}, mapErr(err)
+	}
+	if roleRow, err := p.GetRole(ctx, spaceID, roleID); err == nil {
+		member.Permissions = roleRow.Permissions
+	}
+	return member, nil
+}
+
+func (p *Postgres) RemoveMember(ctx context.Context, spaceID, userID uuid.UUID) error {
+	tag, err := p.pool.Exec(ctx, `DELETE FROM membership WHERE space_id = $1 AND user_id = $2 AND role <> 'owner'`, spaceID, userID)
+	if err != nil {
+		return mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
 }
 
 func (p *Postgres) ListMembers(ctx context.Context, spaceID uuid.UUID) ([]model.Member, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT u.id, u.email, u.display_name, m.role, m.created_at
-		FROM membership m JOIN "user" u ON u.id = m.user_id
+		SELECT u.id, u.email, u.display_name, r.name, r.id, r.permissions, m.created_at
+		FROM membership m
+		JOIN "user" u ON u.id = m.user_id
+		JOIN role r ON r.id = COALESCE(m.role_id, (SELECT id FROM role WHERE space_id IS NULL AND name = m.role))
 		WHERE m.space_id = $1
 		ORDER BY m.created_at`, spaceID)
 	if err != nil {
@@ -212,8 +333,13 @@ func (p *Postgres) ListMembers(ctx context.Context, spaceID uuid.UUID) ([]model.
 	out := []model.Member{}
 	for rows.Next() {
 		var m model.Member
-		if err := rows.Scan(&m.UserID, &m.Email, &m.DisplayName, &m.Role, &m.CreatedAt); err != nil {
+		var perms []byte
+		if err := rows.Scan(&m.UserID, &m.Email, &m.DisplayName, &m.Role, &m.RoleID, &perms, &m.CreatedAt); err != nil {
 			return nil, err
+		}
+		_ = json.Unmarshal(perms, &m.Permissions)
+		if m.Permissions == nil {
+			m.Permissions = []string{}
 		}
 		out = append(out, m)
 	}
@@ -221,7 +347,9 @@ func (p *Postgres) ListMembers(ctx context.Context, spaceID uuid.UUID) ([]model.
 }
 
 const invitationSelect = `
-	SELECT i.id, i.space_id, i.email, i.role, i.token_hash, i.invited_by,
+	SELECT i.id, i.space_id, i.email, i.role,
+	       COALESCE(i.role_id, (SELECT id FROM role WHERE space_id IS NULL AND name = i.role)),
+	       i.token_hash, i.invited_by,
 	       COALESCE(u.display_name, ''), i.expires_at, i.accepted_at, i.revoked_at,
 	       i.created_at, i.last_sent_at,
 	       CASE
@@ -235,7 +363,7 @@ const invitationSelect = `
 
 func scanInvitation(row pgx.Row) (model.Invitation, error) {
 	var inv model.Invitation
-	err := row.Scan(&inv.ID, &inv.SpaceID, &inv.Email, &inv.Role, &inv.TokenHash, &inv.InvitedBy,
+	err := row.Scan(&inv.ID, &inv.SpaceID, &inv.Email, &inv.Role, &inv.RoleID, &inv.TokenHash, &inv.InvitedBy,
 		&inv.InvitedByName, &inv.ExpiresAt, &inv.AcceptedAt, &inv.RevokedAt,
 		&inv.CreatedAt, &inv.LastSentAt, &inv.Status)
 	return inv, mapErr(err)
@@ -249,12 +377,19 @@ func (p *Postgres) CreateInvitation(ctx context.Context, inv model.Invitation) (
 	if inv.ID == uuid.Nil {
 		inv.ID = uuid.New()
 	}
+	if inv.RoleID == uuid.Nil {
+		role, err := p.GetSystemRole(ctx, inv.Role)
+		if err != nil {
+			return model.Invitation{}, store.ErrRoleNotFound
+		}
+		inv.RoleID = role.ID
+	}
 	var id uuid.UUID
 	err := p.pool.QueryRow(ctx, `
-		INSERT INTO invitation (id, space_id, email, role, token_hash, invited_by, expires_at, last_sent_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+		INSERT INTO invitation (id, space_id, email, role, role_id, token_hash, invited_by, expires_at, last_sent_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
 		RETURNING id`,
-		inv.ID, inv.SpaceID, inv.Email, inv.Role, inv.TokenHash, inv.InvitedBy, inv.ExpiresAt).Scan(&id)
+		inv.ID, inv.SpaceID, inv.Email, inv.Role, inv.RoleID, inv.TokenHash, inv.InvitedBy, inv.ExpiresAt).Scan(&id)
 	if err != nil {
 		if errors.Is(mapErr(err), store.ErrConflict) {
 			return model.Invitation{}, store.ErrInvitationAlreadyExists
@@ -331,9 +466,11 @@ func (p *Postgres) ResendInvitation(ctx context.Context, spaceID, id uuid.UUID, 
 func lockInvitation(ctx context.Context, tx pgx.Tx, tokenHash, email string) (model.Invitation, error) {
 	var inv model.Invitation
 	err := tx.QueryRow(ctx, `
-		SELECT id, space_id, email, role, token_hash, invited_by, expires_at, accepted_at, revoked_at, created_at, last_sent_at
+		SELECT id, space_id, email, role,
+		       COALESCE(role_id, (SELECT id FROM role WHERE space_id IS NULL AND name = invitation.role)),
+		       token_hash, invited_by, expires_at, accepted_at, revoked_at, created_at, last_sent_at
 		FROM invitation WHERE token_hash = $1 FOR UPDATE`, tokenHash).
-		Scan(&inv.ID, &inv.SpaceID, &inv.Email, &inv.Role, &inv.TokenHash, &inv.InvitedBy,
+		Scan(&inv.ID, &inv.SpaceID, &inv.Email, &inv.Role, &inv.RoleID, &inv.TokenHash, &inv.InvitedBy,
 			&inv.ExpiresAt, &inv.AcceptedAt, &inv.RevokedAt, &inv.CreatedAt, &inv.LastSentAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -363,7 +500,7 @@ func insertTxAudit(ctx context.Context, tx pgx.Tx, e model.AuditEvent) error {
 }
 
 // addMemberTx 插入 membership 并返回成员视图；已是成员时返回 ErrInvitationAlreadyMember。
-func addMemberTx(ctx context.Context, tx pgx.Tx, spaceID, userID uuid.UUID, role string) (model.Member, model.User, error) {
+func addMemberTx(ctx context.Context, tx pgx.Tx, spaceID, userID, roleID uuid.UUID) (model.Member, model.User, error) {
 	var user model.User
 	err := tx.QueryRow(ctx, `
 		SELECT id, email, password_hash, display_name, status, is_platform_admin, created_at, updated_at
@@ -377,12 +514,20 @@ func addMemberTx(ctx context.Context, tx pgx.Tx, spaceID, userID uuid.UUID, role
 	}
 	var member model.Member
 	err = tx.QueryRow(ctx, `
-		INSERT INTO membership (space_id, user_id, role) VALUES ($1, $2, $3)
-		RETURNING user_id, role, created_at`, spaceID, userID, role).
-		Scan(&member.UserID, &member.Role, &member.CreatedAt)
+		INSERT INTO membership (space_id, user_id, role, role_id)
+		SELECT $1, $2,
+		       CASE WHEN r.name IN ('owner', 'admin', 'viewer') THEN r.name ELSE 'member' END,
+		       r.id
+		FROM role r
+		WHERE r.id = $3 AND (r.space_id = $1 OR r.space_id IS NULL)
+		RETURNING user_id, role, role_id, created_at`, spaceID, userID, roleID).
+		Scan(&member.UserID, &member.Role, &member.RoleID, &member.CreatedAt)
 	if err != nil {
 		if errors.Is(mapErr(err), store.ErrConflict) {
 			return model.Member{}, model.User{}, store.ErrInvitationAlreadyMember
+		}
+		if errors.Is(mapErr(err), store.ErrNotFound) {
+			return model.Member{}, model.User{}, store.ErrRoleNotFound
 		}
 		return model.Member{}, model.User{}, mapErr(err)
 	}
@@ -402,7 +547,7 @@ func (p *Postgres) AcceptInvitation(ctx context.Context, in store.AcceptInvitati
 	if err != nil {
 		return model.Invitation{}, model.Member{}, err
 	}
-	member, _, err := addMemberTx(ctx, tx, inv.SpaceID, in.UserID, inv.Role)
+	member, _, err := addMemberTx(ctx, tx, inv.SpaceID, in.UserID, inv.RoleID)
 	if err != nil {
 		return model.Invitation{}, model.Member{}, err
 	}
@@ -460,7 +605,7 @@ func (p *Postgres) RegisterWithInvitation(ctx context.Context, in store.Register
 		}
 		return model.User{}, model.Invitation{}, model.Member{}, mapErr(err)
 	}
-	member, _, err := addMemberTx(ctx, tx, inv.SpaceID, user.ID, inv.Role)
+	member, _, err := addMemberTx(ctx, tx, inv.SpaceID, user.ID, inv.RoleID)
 	if err != nil {
 		return model.User{}, model.Invitation{}, model.Member{}, err
 	}

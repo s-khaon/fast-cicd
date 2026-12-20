@@ -393,12 +393,12 @@ func TestListInvitationsReturnsDerivedStatuses(t *testing.T) {
 	}
 }
 
-func TestViewerCannotListOrRevokeInvitations(t *testing.T) {
+func TestViewerCanReadButCannotRevokeInvitations(t *testing.T) {
 	srv, token, spaceA, _, fs := newInviteServer(t)
 	created := createInvite(t, srv.Handler(), token, spaceA, "frank@example.com", model.RoleMember)
 	fs.memberships[spaceA] = model.Membership{SpaceID: spaceA, UserID: fs.user.ID, Role: model.RoleViewer}
 
-	if rec := doRequest(t, srv.Handler(), http.MethodGet, "/api/v1/spaces/"+spaceA.String()+"/invitations", nil, token); rec.Code != http.StatusForbidden {
+	if rec := doRequest(t, srv.Handler(), http.MethodGet, "/api/v1/spaces/"+spaceA.String()+"/invitations", nil, token); rec.Code != http.StatusOK {
 		t.Fatalf("list status = %d", rec.Code)
 	}
 	if rec := doRequest(t, srv.Handler(), http.MethodDelete, "/api/v1/spaces/"+spaceA.String()+"/invitations/"+created.Invitation.ID.String(), map[string]any{}, token); rec.Code != http.StatusForbidden {

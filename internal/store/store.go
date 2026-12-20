@@ -32,6 +32,13 @@ var (
 	ErrInvitationUserAlready     = fmt.Errorf("该邮箱已注册: %w", ErrConflict)
 	ErrInvitationAlreadyMember   = fmt.Errorf("已经是空间成员: %w", ErrConflict)
 	ErrInvitationUserUnavailable = errors.New("邀请接受者不可用")
+
+	// RBAC 角色相关错误。
+	ErrRoleNotFound     = errors.New("角色不存在")
+	ErrRoleSystem       = errors.New("系统角色不可编辑或删除")
+	ErrRoleAssigned     = errors.New("角色已分配给成员，不能删除")
+	ErrRoleOwner        = errors.New("owner 角色不可删除或变更")
+	ErrRoleNotGrantable = errors.New("包含不可授予的权限")
 )
 
 // CreateUserParams 描述新建用户所需字段。
@@ -70,11 +77,22 @@ type Store interface {
 	SetUserPlatformAdmin(ctx context.Context, userID uuid.UUID, admin bool) (model.User, error)
 
 	CreateSpaceWithOwner(ctx context.Context, name, slug, spaceType string, ownerID uuid.UUID) (model.Space, error)
+	TransferSpaceOwner(ctx context.Context, spaceID, newOwnerID uuid.UUID) (model.Space, error)
 	GetSpace(ctx context.Context, id uuid.UUID) (model.Space, error)
 	ListSpacesForUser(ctx context.Context, userID uuid.UUID) ([]model.SpaceWithRole, error)
 	GetMembership(ctx context.Context, spaceID, userID uuid.UUID) (model.Membership, error)
 	AddMember(ctx context.Context, spaceID, userID uuid.UUID, role string) (model.Member, error)
+	AddMemberWithRole(ctx context.Context, spaceID, userID, roleID uuid.UUID) (model.Member, error)
+	UpdateMemberRole(ctx context.Context, spaceID, userID, roleID uuid.UUID) (model.Member, error)
+	RemoveMember(ctx context.Context, spaceID, userID uuid.UUID) error
 	ListMembers(ctx context.Context, spaceID uuid.UUID) ([]model.Member, error)
+
+	ListRoles(ctx context.Context, spaceID uuid.UUID) ([]model.Role, error)
+	GetRole(ctx context.Context, spaceID, roleID uuid.UUID) (model.Role, error)
+	GetSystemRole(ctx context.Context, name string) (model.Role, error)
+	CreateRole(ctx context.Context, role model.Role) (model.Role, error)
+	UpdateRole(ctx context.Context, spaceID, roleID uuid.UUID, name, description string, permissions []string) (model.Role, error)
+	DeleteRole(ctx context.Context, spaceID, roleID uuid.UUID) error
 
 	CreateInvitation(ctx context.Context, inv model.Invitation) (model.Invitation, error)
 	ListInvitations(ctx context.Context, spaceID uuid.UUID) ([]model.Invitation, error)

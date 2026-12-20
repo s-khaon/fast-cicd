@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/fast-cicd/fast-cicd/internal/authz"
 	"github.com/fast-cicd/fast-cicd/internal/config"
 	"github.com/fast-cicd/fast-cicd/internal/model"
 	"github.com/fast-cicd/fast-cicd/internal/store"
@@ -27,6 +28,8 @@ type fakeStore struct {
 	users           map[string]model.User
 	spaces          map[uuid.UUID]model.Space
 	memberships     map[uuid.UUID]model.Membership
+	extraMembers    []model.Membership
+	roles           map[uuid.UUID]model.Role
 	invitations     map[uuid.UUID]model.Invitation
 	credentials     []model.Credential
 	targets         []model.Target
@@ -65,6 +68,45 @@ func (f *fakeStore) GetUserByEmail(_ context.Context, email string) (model.User,
 		return f.user, nil
 	}
 	return model.User{}, store.ErrNotFound
+}
+
+func (f *fakeStore) TransferSpaceOwner(_ context.Context, spaceID, newOwnerID uuid.UUID) (model.Space, error) {
+	space, ok := f.spaces[spaceID]
+	if !ok {
+		return model.Space{}, store.ErrNotFound
+	}
+	found := false
+	if m, exists := f.memberships[spaceID]; exists && m.UserID == newOwnerID {
+		m.Role, m.RoleID = model.RoleOwner, fakeSystemRoleID(model.RoleOwner)
+		f.memberships[spaceID] = m
+		found = true
+	}
+	for i, m := range f.extraMembers {
+		if m.SpaceID == spaceID && m.UserID == newOwnerID {
+			m.Role, m.RoleID = model.RoleOwner, fakeSystemRoleID(model.RoleOwner)
+			f.extraMembers[i] = m
+			found = true
+		}
+	}
+	if !found {
+		return model.Space{}, store.ErrNotFound
+	}
+	old := space.OwnerUserID
+	for _, m := range f.memberships {
+		if m.SpaceID == spaceID && m.Role == model.RoleOwner {
+			old = m.UserID
+		}
+	}
+	if old == uuid.Nil {
+		old = f.user.ID
+	}
+	if m, ok := f.memberships[spaceID]; ok && m.UserID == old {
+		m.Role, m.RoleID = model.RoleAdmin, fakeSystemRoleID(model.RoleAdmin)
+		f.memberships[spaceID] = m
+	}
+	space.OwnerUserID = newOwnerID
+	f.spaces[spaceID] = space
+	return space, nil
 }
 
 func (f *fakeStore) GetSpace(_ context.Context, id uuid.UUID) (model.Space, error) {
@@ -220,22 +262,215 @@ func (f *fakeStore) RegisterWithInvitation(_ context.Context, p store.RegisterWi
 	return user, inv, member, nil
 }
 
-func (f *fakeStore) AddMember(_ context.Context, spaceID, userID uuid.UUID, role string) (model.Member, error) {
+func fakeSystemRoleID(name string) uuid.UUID {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("fast-cicd-role:"+name))
+}
+
+func fakeSystemRole(name string) model.Role {
+	return model.Role{
+		ID:          fakeSystemRoleID(name),
+		Name:        name,
+		Permissions: authz.SystemPermissions(name),
+		IsSystem:    true,
+	}
+}
+
+func (f *fakeStore) GetSystemRole(_ context.Context, name string) (model.Role, error) {
+	for _, n := range model.SystemRoleNames {
+		if n == name {
+			return fakeSystemRole(n), nil
+		}
+	}
+	return model.Role{}, store.ErrRoleNotFound
+}
+
+func (f *fakeStore) GetRole(_ context.Context, spaceID, roleID uuid.UUID) (model.Role, error) {
+	for _, n := range model.SystemRoleNames {
+		if fakeSystemRoleID(n) == roleID {
+			return fakeSystemRole(n), nil
+		}
+	}
+	if r, ok := f.roles[roleID]; ok && (r.SpaceID == nil || *r.SpaceID == spaceID) {
+		return r, nil
+	}
+	return model.Role{}, store.ErrRoleNotFound
+}
+
+func (f *fakeStore) ListRoles(_ context.Context, spaceID uuid.UUID) ([]model.Role, error) {
+	out := []model.Role{}
+	for _, n := range model.SystemRoleNames {
+		out = append(out, fakeSystemRole(n))
+	}
+	for _, r := range f.roles {
+		if r.SpaceID != nil && *r.SpaceID == spaceID {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeStore) CreateRole(_ context.Context, role model.Role) (model.Role, error) {
+	for _, r := range f.roles {
+		if r.SpaceID != nil && role.SpaceID != nil && *r.SpaceID == *role.SpaceID && r.Name == role.Name {
+			return model.Role{}, store.ErrConflict
+		}
+	}
+	role.ID = uuid.New()
+	role.IsSystem = false
+	role.CreatedAt = time.Now()
+	role.UpdatedAt = time.Now()
+	f.roles[role.ID] = role
+	return role, nil
+}
+
+func (f *fakeStore) UpdateRole(_ context.Context, spaceID, roleID uuid.UUID, name, description string, permissions []string) (model.Role, error) {
+	r, ok := f.roles[roleID]
+	if !ok || r.SpaceID == nil || *r.SpaceID != spaceID {
+		return model.Role{}, store.ErrRoleNotFound
+	}
+	r.Name = name
+	r.Description = description
+	r.Permissions = permissions
+	r.UpdatedAt = time.Now()
+	f.roles[roleID] = r
+	return r, nil
+}
+
+func (f *fakeStore) DeleteRole(_ context.Context, spaceID, roleID uuid.UUID) error {
+	r, ok := f.roles[roleID]
+	if !ok || r.SpaceID == nil || *r.SpaceID != spaceID {
+		return store.ErrRoleNotFound
+	}
+	for _, m := range f.memberships {
+		if m.SpaceID == spaceID && m.RoleID == roleID {
+			return store.ErrRoleAssigned
+		}
+	}
+	for _, m := range f.extraMembers {
+		if m.SpaceID == spaceID && m.RoleID == roleID {
+			return store.ErrRoleAssigned
+		}
+	}
+	delete(f.roles, roleID)
+	return nil
+}
+
+func (f *fakeStore) AddMember(ctx context.Context, spaceID, userID uuid.UUID, role string) (model.Member, error) {
+	r, err := f.GetSystemRole(ctx, role)
+	if err != nil {
+		return model.Member{}, store.ErrRoleNotFound
+	}
+	return f.AddMemberWithRole(ctx, spaceID, userID, r.ID)
+}
+
+func (f *fakeStore) AddMemberWithRole(_ context.Context, spaceID, userID, roleID uuid.UUID) (model.Member, error) {
 	if m, ok := f.memberships[spaceID]; ok && m.UserID == userID {
 		return model.Member{}, store.ErrConflict
+	}
+	for _, m := range f.extraMembers {
+		if m.SpaceID == spaceID && m.UserID == userID {
+			return model.Member{}, store.ErrConflict
+		}
 	}
 	user, ok := f.usersByID(userID)
 	if !ok {
 		return model.Member{}, store.ErrNotFound
 	}
-	f.memberships[spaceID] = model.Membership{SpaceID: spaceID, UserID: userID, Role: role, CreatedAt: time.Now()}
-	return model.Member{UserID: userID, Email: user.Email, DisplayName: user.DisplayName, Role: role, CreatedAt: time.Now()}, nil
+	role, err := f.GetRole(context.Background(), spaceID, roleID)
+	if err != nil {
+		return model.Member{}, store.ErrRoleNotFound
+	}
+	member := model.Membership{SpaceID: spaceID, UserID: userID, Role: role.Name, RoleID: role.ID, Permissions: role.Permissions, CreatedAt: time.Now()}
+	if _, exists := f.memberships[spaceID]; !exists {
+		f.memberships[spaceID] = member
+	} else {
+		f.extraMembers = append(f.extraMembers, member)
+	}
+	return model.Member{UserID: userID, Email: user.Email, DisplayName: user.DisplayName, Role: role.Name, RoleID: role.ID, Permissions: role.Permissions, CreatedAt: member.CreatedAt}, nil
+}
+
+func (f *fakeStore) UpdateMemberRole(ctx context.Context, spaceID, userID, roleID uuid.UUID) (model.Member, error) {
+	role, err := f.GetRole(ctx, spaceID, roleID)
+	if err != nil {
+		return model.Member{}, store.ErrRoleNotFound
+	}
+	apply := func(m model.Membership) model.Membership {
+		m.Role = role.Name
+		m.RoleID = role.ID
+		m.Permissions = role.Permissions
+		return m
+	}
+	if m, ok := f.memberships[spaceID]; ok && m.UserID == userID {
+		m = apply(m)
+		f.memberships[spaceID] = m
+		user, _ := f.usersByID(userID)
+		return model.Member{UserID: userID, Email: user.Email, DisplayName: user.DisplayName, Role: role.Name, RoleID: role.ID, Permissions: role.Permissions, CreatedAt: m.CreatedAt}, nil
+	}
+	for i, m := range f.extraMembers {
+		if m.SpaceID == spaceID && m.UserID == userID {
+			m = apply(m)
+			f.extraMembers[i] = m
+			user, _ := f.usersByID(userID)
+			return model.Member{UserID: userID, Email: user.Email, DisplayName: user.DisplayName, Role: role.Name, RoleID: role.ID, Permissions: role.Permissions, CreatedAt: m.CreatedAt}, nil
+		}
+	}
+	return model.Member{}, store.ErrNotFound
+}
+
+func (f *fakeStore) RemoveMember(_ context.Context, spaceID, userID uuid.UUID) error {
+	if m, ok := f.memberships[spaceID]; ok && m.UserID == userID {
+		if m.Role == model.RoleOwner {
+			return store.ErrNotFound
+		}
+		delete(f.memberships, spaceID)
+		return nil
+	}
+	for i, m := range f.extraMembers {
+		if m.SpaceID == spaceID && m.UserID == userID {
+			f.extraMembers = append(f.extraMembers[:i], f.extraMembers[i+1:]...)
+			return nil
+		}
+	}
+	return store.ErrNotFound
+}
+
+func (f *fakeStore) ListMembers(_ context.Context, spaceID uuid.UUID) ([]model.Member, error) {
+	m, ok := f.memberships[spaceID]
+	if !ok {
+		return []model.Member{}, nil
+	}
+	user, _ := f.usersByID(m.UserID)
+	out := []model.Member{{UserID: m.UserID, Email: user.Email, DisplayName: user.DisplayName, Role: m.Role, RoleID: m.RoleID, Permissions: m.Permissions, CreatedAt: m.CreatedAt}}
+	for _, extra := range f.extraMembers {
+		if extra.SpaceID != spaceID {
+			continue
+		}
+		u, _ := f.usersByID(extra.UserID)
+		out = append(out, model.Member{UserID: extra.UserID, Email: u.Email, DisplayName: u.DisplayName, Role: extra.Role, RoleID: extra.RoleID, Permissions: extra.Permissions, CreatedAt: extra.CreatedAt})
+	}
+	return out, nil
 }
 
 func (f *fakeStore) GetMembership(_ context.Context, spaceID, userID uuid.UUID) (model.Membership, error) {
 	m, ok := f.memberships[spaceID]
 	if !ok || m.UserID != userID {
-		return model.Membership{}, store.ErrNotFound
+		found := false
+		for _, extra := range f.extraMembers {
+			if extra.SpaceID == spaceID && extra.UserID == userID {
+				m, found = extra, true
+				break
+			}
+		}
+		if !found {
+			return model.Membership{}, store.ErrNotFound
+		}
+	}
+	if m.RoleID == uuid.Nil {
+		m.RoleID = fakeSystemRoleID(m.Role)
+	}
+	if r, err := f.GetRole(context.Background(), spaceID, m.RoleID); err == nil {
+		m.Role = r.Name
+		m.Permissions = r.Permissions
 	}
 	return m, nil
 }
@@ -380,13 +615,22 @@ func (f *fakeStore) ListAuditEvents(_ context.Context, _ uuid.UUID, limit int) (
 
 func (f *fakeStore) ListSpacesForUser(_ context.Context, userID uuid.UUID) ([]model.SpaceWithRole, error) {
 	out := []model.SpaceWithRole{}
-	for sid, m := range f.memberships {
+	all := []model.Membership{}
+	for _, m := range f.memberships {
+		all = append(all, m)
+	}
+	all = append(all, f.extraMembers...)
+	for _, m := range all {
 		if m.UserID != userID {
 			continue
 		}
+		sid := m.SpaceID
+		membership, _ := f.GetMembership(context.Background(), sid, userID)
 		out = append(out, model.SpaceWithRole{
-			Space: model.Space{ID: sid, Type: model.SpaceTeam, Name: "team", Slug: "team"},
-			Role:  m.Role,
+			Space:       model.Space{ID: sid, Type: model.SpaceTeam, Name: "team", Slug: "team"},
+			Role:        membership.Role,
+			RoleID:      membership.RoleID,
+			Permissions: membership.Permissions,
 		})
 	}
 	return out, nil
@@ -431,6 +675,7 @@ func newFakeStore() *fakeStore {
 		user:        owner,
 		users:       map[string]model.User{},
 		spaces:      map[uuid.UUID]model.Space{},
+		roles:       map[uuid.UUID]model.Role{},
 		invitations: map[uuid.UUID]model.Invitation{},
 		settings:    map[string]model.SystemSetting{},
 	}

@@ -218,6 +218,7 @@ func (s *Server) handleGetInvitation(w http.ResponseWriter, r *http.Request) {
 		"status":       inv.Status,
 		"space":        map[string]string{"name": space.Name},
 		"role":         inv.Role,
+		"role_id":      inv.RoleID,
 		"invited_by":   inv.InvitedByName,
 		"email_masked": maskEmail(inv.Email),
 		"expires_at":   inv.ExpiresAt,

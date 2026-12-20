@@ -17,6 +17,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	"github.com/fast-cicd/fast-cicd/internal/authz"
 	"github.com/fast-cicd/fast-cicd/internal/model"
 	"github.com/fast-cicd/fast-cicd/internal/store"
 )
@@ -33,7 +34,7 @@ type createBuildRequest struct {
 var buildArgKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
 var secretIDPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`)
 
-func (s *Server) authorizeBuild(w http.ResponseWriter, r *http.Request, minRole, action string) (model.Build, *model.User, bool) {
+func (s *Server) authorizeBuild(w http.ResponseWriter, r *http.Request, perm, action string) (model.Build, *model.User, bool) {
 	user := userFrom(r.Context())
 	bid, err := uuid.Parse(chi.URLParam(r, "bid"))
 	if err != nil {
@@ -49,7 +50,7 @@ func (s *Server) authorizeBuild(w http.ResponseWriter, r *http.Request, minRole,
 		s.writeStoreError(w, r, err)
 		return model.Build{}, nil, false
 	}
-	m, err := s.store.GetMembership(r.Context(), build.SpaceID, user.ID)
+	allowed, err := s.hasSpacePermission(r.Context(), build.SpaceID, user.ID, perm)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
@@ -58,8 +59,8 @@ func (s *Server) authorizeBuild(w http.ResponseWriter, r *http.Request, minRole,
 		s.writeStoreError(w, r, err)
 		return model.Build{}, nil, false
 	}
-	if roleRank(m.Role) < roleRank(minRole) {
-		writeRoleForbidden(w, r, action, minRole, "当前角色无权执行该操作")
+	if !allowed {
+		writePermissionForbidden(w, r, action, []string{perm}, "当前角色无权执行该操作")
 		return model.Build{}, nil, false
 	}
 	return build, user, true
@@ -260,7 +261,7 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetBuild(w http.ResponseWriter, r *http.Request) {
-	build, _, ok := s.authorizeBuild(w, r, model.RoleViewer, "build.read")
+	build, _, ok := s.authorizeBuild(w, r, authz.BuildRead, "build.read")
 	if !ok {
 		return
 	}
@@ -284,7 +285,7 @@ func (s *Server) handleGetBuild(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCancelBuild(w http.ResponseWriter, r *http.Request) {
-	build, _, ok := s.authorizeBuild(w, r, model.RoleMember, "build.cancel")
+	build, _, ok := s.authorizeBuild(w, r, authz.BuildCancel, "build.cancel")
 	if !ok {
 		return
 	}
@@ -308,7 +309,7 @@ func (s *Server) handleCancelBuild(w http.ResponseWriter, r *http.Request) {
 
 // handleBuildLogs 通过 SSE 回放并持续推送构建日志。
 func (s *Server) handleBuildLogs(w http.ResponseWriter, r *http.Request) {
-	build, _, ok := s.authorizeBuild(w, r, model.RoleViewer, "build.logs")
+	build, _, ok := s.authorizeBuild(w, r, authz.BuildRead, "build.logs")
 	if !ok {
 		return
 	}

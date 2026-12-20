@@ -17,6 +17,7 @@ import (
 
 	"github.com/fast-cicd/fast-cicd/internal/ai"
 	"github.com/fast-cicd/fast-cicd/internal/appspec"
+	"github.com/fast-cicd/fast-cicd/internal/authz"
 	"github.com/fast-cicd/fast-cicd/internal/model"
 	"github.com/fast-cicd/fast-cicd/internal/store"
 )
@@ -374,7 +375,7 @@ func (s *Server) selectAIProvider(ctx context.Context, choice string) (ai.Provid
 }
 
 func (s *Server) handleGetSpec(w http.ResponseWriter, r *http.Request) {
-	spec, project, _, ok := s.authorizeSpec(w, r, model.RoleViewer, "spec.read")
+	spec, project, _, ok := s.authorizeSpec(w, r, authz.DeploymentRead, "spec.read")
 	if !ok {
 		return
 	}
@@ -385,7 +386,7 @@ func (s *Server) handleGetSpec(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePatchSpec(w http.ResponseWriter, r *http.Request) {
-	spec, project, user, ok := s.authorizeSpec(w, r, model.RoleMember, "spec.update")
+	spec, project, user, ok := s.authorizeSpec(w, r, authz.DeploymentCreate, "spec.update")
 	if !ok {
 		return
 	}
@@ -502,7 +503,7 @@ func (s *Server) handlePatchSpec(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
-	spec, project, user, ok := s.authorizeSpec(w, r, model.RoleMember, "spec.confirm")
+	spec, project, user, ok := s.authorizeSpec(w, r, authz.DeploymentConfirm, "spec.confirm")
 	if !ok {
 		return
 	}
@@ -664,7 +665,7 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request) {
-	plan, spec, project, ok := s.authorizePlan(w, r, model.RoleViewer, "plan.read")
+	plan, spec, project, ok := s.authorizePlan(w, r, authz.DeploymentRead, "plan.read")
 	if !ok {
 		return
 	}
@@ -679,7 +680,7 @@ func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePlanManifest(w http.ResponseWriter, r *http.Request) {
-	plan, _, _, ok := s.authorizePlan(w, r, model.RoleViewer, "plan.read")
+	plan, _, _, ok := s.authorizePlan(w, r, authz.DeploymentRead, "plan.read")
 	if !ok {
 		return
 	}
@@ -689,7 +690,7 @@ func (s *Server) handlePlanManifest(w http.ResponseWriter, r *http.Request) {
 }
 
 // authorizeSpec 解析 spec 所属项目并执行空间角色校验。
-func (s *Server) authorizeSpec(w http.ResponseWriter, r *http.Request, minRole, action string) (model.DeploymentSpec, model.Project, *model.User, bool) {
+func (s *Server) authorizeSpec(w http.ResponseWriter, r *http.Request, perm, action string) (model.DeploymentSpec, model.Project, *model.User, bool) {
 	specID, err := uuid.Parse(chi.URLParam(r, "spec_id"))
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
@@ -706,7 +707,7 @@ func (s *Server) authorizeSpec(w http.ResponseWriter, r *http.Request, minRole, 
 		return model.DeploymentSpec{}, model.Project{}, nil, false
 	}
 	user := userFrom(r.Context())
-	m, err := s.store.GetMembership(r.Context(), spec.SpaceID, user.ID)
+	allowed, err := s.hasSpacePermission(r.Context(), spec.SpaceID, user.ID, perm)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
@@ -715,14 +716,14 @@ func (s *Server) authorizeSpec(w http.ResponseWriter, r *http.Request, minRole, 
 		s.writeStoreError(w, r, err)
 		return model.DeploymentSpec{}, model.Project{}, nil, false
 	}
-	if roleRank(m.Role) < roleRank(minRole) {
-		writeRoleForbidden(w, r, action, minRole, "当前角色无权执行该操作")
+	if !allowed {
+		writePermissionForbidden(w, r, action, []string{perm}, "当前角色无权执行该操作")
 		return model.DeploymentSpec{}, model.Project{}, nil, false
 	}
 	return spec, project, user, true
 }
 
-func (s *Server) authorizePlan(w http.ResponseWriter, r *http.Request, minRole, action string) (model.DeployPlan, model.DeploymentSpec, model.Project, bool) {
+func (s *Server) authorizePlan(w http.ResponseWriter, r *http.Request, perm, action string) (model.DeployPlan, model.DeploymentSpec, model.Project, bool) {
 	hash := strings.TrimSpace(chi.URLParam(r, "plan_hash"))
 	if hash == "" || len(hash) != 64 {
 		writeError(w, r, http.StatusNotFound, CodeNotFound, "plan 不存在")
@@ -744,7 +745,7 @@ func (s *Server) authorizePlan(w http.ResponseWriter, r *http.Request, minRole, 
 		return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
 	}
 	user := userFrom(r.Context())
-	m, err := s.store.GetMembership(r.Context(), spec.SpaceID, user.ID)
+	allowed, err := s.hasSpacePermission(r.Context(), spec.SpaceID, user.ID, perm)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
@@ -753,8 +754,8 @@ func (s *Server) authorizePlan(w http.ResponseWriter, r *http.Request, minRole, 
 		s.writeStoreError(w, r, err)
 		return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
 	}
-	if roleRank(m.Role) < roleRank(minRole) {
-		writeRoleForbidden(w, r, action, minRole, "当前角色无权执行该操作")
+	if !allowed {
+		writePermissionForbidden(w, r, action, []string{perm}, "当前角色无权执行该操作")
 		return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
 	}
 	return plan, spec, project, true

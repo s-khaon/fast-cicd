@@ -2,7 +2,7 @@
 
 成员邀请用于把**尚未注册**的邮箱加入空间：邮箱已注册时直接成为成员；未注册时创建一条 72 小时有效、单次使用的邀请。被邀请人打开链接，登录或注册（邮箱必须与邀请一致）后接受邀请。
 
-角色模型与现有 schema 一致：`owner`、`member`、`viewer`，没有独立的 `admin` 角色。只有 `owner` 可以添加成员、查看/撤销/重发邀请；邀请角色只能是 `member` 或 `viewer`。`owner` 角色只能直接添加**已注册**用户，不能通过邀请授予。
+角色模型使用系统角色 `owner`、`admin`、`member`、`viewer` 与空间自定义角色，权限细节见 [rbac.md](rbac.md)。邀请与添加成员需要 `member.invite`，邀请/成员角色使用 `role_id`；`owner` 唯一，不能通过邀请或成员接口授予。只有具备 `member.read` 的角色可以查看成员与邀请；撤销/重发邀请需要 `member.invite`。
 
 ## 流程
 
@@ -23,10 +23,12 @@
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
-| POST | `/api/v1/spaces/{sid}/members` | owner | 已注册直加；未注册创建邀请 |
-| GET | `/api/v1/spaces/{sid}/invitations` | owner | 邀请列表，含推导状态 |
-| DELETE | `/api/v1/spaces/{sid}/invitations/{id}` | owner | 撤销待接受或已过期邀请 |
-| POST | `/api/v1/spaces/{sid}/invitations/{id}/resend` | owner | 轮换 token 并重发 |
+| POST | `/api/v1/spaces/{sid}/members` | `member.invite` | 已注册直加；未注册创建邀请；`role_id` 必填，不能授予 owner |
+| PATCH | `/api/v1/spaces/{sid}/members/{uid}` | `member.update` | 修改成员角色；不能修改 owner |
+| DELETE | `/api/v1/spaces/{sid}/members/{uid}` | `member.remove` | 移除成员；不能移除 owner |
+| GET | `/api/v1/spaces/{sid}/invitations` | `member.read` | 邀请列表，含推导状态 |
+| DELETE | `/api/v1/spaces/{sid}/invitations/{id}` | `member.invite` | 撤销待接受或已过期邀请 |
+| POST | `/api/v1/spaces/{sid}/invitations/{id}/resend` | `member.invite` | 轮换 token 并重发 |
 | GET | `/api/v1/invitations/{token}` | 匿名 | 空间名、角色、邀请人、过期时间、掩码邮箱 |
 | POST | `/api/v1/invitations/{token}/accept` | 登录 | 邮箱匹配后接受，单次事务 |
 | POST | `/api/v1/auth/register` | 匿名 | 必须携带 `invite_token`，邮箱必须匹配 |

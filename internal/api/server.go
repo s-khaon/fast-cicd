@@ -21,6 +21,7 @@ import (
 
 	"github.com/fast-cicd/fast-cicd/internal/ai"
 	"github.com/fast-cicd/fast-cicd/internal/auth"
+	"github.com/fast-cicd/fast-cicd/internal/authz"
 	"github.com/fast-cicd/fast-cicd/internal/config"
 	"github.com/fast-cicd/fast-cicd/internal/crypto"
 	"github.com/fast-cicd/fast-cicd/internal/deploy"
@@ -46,6 +47,7 @@ type ctxKey int
 const (
 	ctxUser ctxKey = iota
 	ctxMembership
+	ctxRole
 )
 
 // BuildInfo 由 main 注入 ldflags 信息。
@@ -260,43 +262,52 @@ func (s *Server) Handler() http.Handler {
 			r.Post("/spaces", s.handleCreateSpace)
 
 			r.Route("/spaces/{sid}", func(r chi.Router) {
-				r.With(s.requireRole(model.RoleViewer, "member.list")).Get("/members", s.handleListMembers)
-				r.With(s.requireRole(model.RoleOwner, "member.add"), s.rateLimit("member-add", 30, time.Minute)).Post("/members", s.handleAddMember)
-				r.With(s.requireRole(model.RoleOwner, "invitation.list")).Get("/invitations", s.handleListInvitations)
-				r.With(s.requireRole(model.RoleOwner, "invitation.revoke")).Delete("/invitations/{iid}", s.handleRevokeInvitation)
-				r.With(s.requireRole(model.RoleOwner, "invitation.resend"), s.rateLimit("invite-resend", 30, time.Minute)).Post("/invitations/{iid}/resend", s.handleResendInvitation)
+				r.With(s.requirePermission(authz.SpaceRead, "permissions.read")).Get("/permissions", s.handleGetPermissions)
+				r.With(s.requirePermission(authz.SpaceTransfer, "space.transfer")).Post("/transfer", s.handleTransferSpace)
+				r.With(s.requirePermission(authz.RoleRead, "role.list")).Get("/roles", s.handleListRoles)
+				r.With(s.requirePermission(authz.RoleManage, "role.create")).Post("/roles", s.handleCreateRole)
+				r.With(s.requirePermission(authz.RoleManage, "role.update")).Patch("/roles/{rid}", s.handleUpdateRole)
+				r.With(s.requirePermission(authz.RoleManage, "role.delete")).Delete("/roles/{rid}", s.handleDeleteRole)
 
-				r.With(s.requireRole(model.RoleMember, "credential.list")).Get("/credentials", s.handleListCredentials)
-				r.With(s.requireRole(model.RoleMember, "credential.create")).Post("/credentials", s.handleCreateCredential)
-				r.With(s.requireRole(model.RoleMember, "credential.revoke")).Delete("/credentials/{cid}", s.handleRevokeCredential)
-				r.With(s.requireRole(model.RoleMember, "credential.update")).Patch("/credentials/{cid}", s.handleUpdateCredential)
-				r.With(s.requireRole(model.RoleMember, "credential.test")).Post("/credentials/test", s.handleTestCredential)
-				r.With(s.requireRole(model.RoleMember, "credential.ssh_key.generate")).Post("/credentials/ssh-key", s.handleGenerateSSHKey)
+				r.With(s.requirePermission(authz.MemberRead, "member.list")).Get("/members", s.handleListMembers)
+				r.With(s.requirePermission(authz.MemberInvite, "member.invite"), s.rateLimit("member-add", 30, time.Minute)).Post("/members", s.handleAddMember)
+				r.With(s.requirePermission(authz.MemberUpdate, "member.update")).Patch("/members/{uid}", s.handleUpdateMemberRole)
+				r.With(s.requirePermission(authz.MemberRemove, "member.remove")).Delete("/members/{uid}", s.handleRemoveMember)
+				r.With(s.requirePermission(authz.MemberRead, "invitation.list")).Get("/invitations", s.handleListInvitations)
+				r.With(s.requirePermission(authz.MemberInvite, "invitation.revoke")).Delete("/invitations/{iid}", s.handleRevokeInvitation)
+				r.With(s.requirePermission(authz.MemberInvite, "invitation.resend"), s.rateLimit("invite-resend", 30, time.Minute)).Post("/invitations/{iid}/resend", s.handleResendInvitation)
 
-				r.With(s.requireRole(model.RoleViewer, "onboarding.read")).Get("/onboarding", s.handleGetOnboarding)
-				r.With(s.requireRole(model.RoleMember, "onboarding.update")).Patch("/onboarding", s.handlePatchOnboarding)
+				r.With(s.requirePermission(authz.CredentialRead, "credential.list")).Get("/credentials", s.handleListCredentials)
+				r.With(s.requireAnyPermission([]string{authz.CredentialCreatePrivate, authz.CredentialCreateShared}, "credential.create")).Post("/credentials", s.handleCreateCredential)
+				r.With(s.requireAnyPermission([]string{authz.CredentialDeleteOwn, authz.CredentialDeleteShared}, "credential.revoke")).Delete("/credentials/{cid}", s.handleRevokeCredential)
+				r.With(s.requireAnyPermission([]string{authz.CredentialUpdateOwn, authz.CredentialUpdateShared}, "credential.update")).Patch("/credentials/{cid}", s.handleUpdateCredential)
+				r.With(s.requireAnyPermission([]string{authz.CredentialTestOwn, authz.CredentialTestShared}, "credential.test")).Post("/credentials/test", s.handleTestCredential)
+				r.With(s.requireAnyPermission([]string{authz.CredentialCreatePrivate, authz.CredentialCreateShared}, "credential.ssh_key.generate")).Post("/credentials/ssh-key", s.handleGenerateSSHKey)
 
-				r.With(s.requireRole(model.RoleMember, "demo.create")).Post("/demo-projects", s.handleCreateDemoProject)
-				r.With(s.requireRole(model.RoleMember, "demo.reset")).Post("/demo-projects/{pid}/reset", s.handleResetDemoProject)
-				r.With(s.requireRole(model.RoleMember, "demo.delete")).Delete("/demo-projects/{pid}", s.handleDeleteDemoProject)
+				r.With(s.requirePermission(authz.SpaceRead, "onboarding.read")).Get("/onboarding", s.handleGetOnboarding)
+				r.With(s.requirePermission(authz.SpaceOnboarding, "onboarding.update")).Patch("/onboarding", s.handlePatchOnboarding)
 
-				r.With(s.requireRole(model.RoleMember, "target.list")).Get("/targets", s.handleListTargets)
-				r.With(s.requireRole(model.RoleOwner, "target.create")).Post("/targets", s.handleCreateTarget)
-				r.With(s.requireRole(model.RoleOwner, "target.delete")).Delete("/targets/{tid}", s.handleDeleteTarget)
-				r.With(s.requireRole(model.RoleMember, "target.probe")).Post("/targets/{tid}/probe", s.handleProbeTarget)
-				r.With(s.requireRole(model.RoleMember, "target.namespaces")).Get("/targets/{tid}/namespaces", s.handleTargetNamespaces)
+				r.With(s.requirePermission(authz.ProjectCreate, "demo.create")).Post("/demo-projects", s.handleCreateDemoProject)
+				r.With(s.requirePermission(authz.ProjectCreate, "demo.reset")).Post("/demo-projects/{pid}/reset", s.handleResetDemoProject)
+				r.With(s.requirePermission(authz.ProjectCreate, "demo.delete")).Delete("/demo-projects/{pid}", s.handleDeleteDemoProject)
 
-				r.With(s.requireRole(model.RoleViewer, "project.list")).Get("/projects", s.handleListProjects)
-				r.With(s.requireRole(model.RoleMember, "project.create")).Post("/projects", s.handleCreateProject)
-				r.With(s.requireRole(model.RoleMember, "project.detect")).Post("/projects/detect", s.handleDetectProject)
-				r.With(s.requireRole(model.RoleMember, "project.recommend")).Get("/projects/recommend", s.handleRecommendProject)
-				r.With(s.requireRole(model.RoleViewer, "project.read")).Get("/projects/{pid}", s.handleGetProject)
-				r.With(s.requireRole(model.RoleMember, "project.validate")).Post("/projects/{pid}/validate", s.handleValidateProject)
-				r.With(s.requireRole(model.RoleMember, "project.refs")).Get("/projects/{pid}/refs", s.handleProjectRefs)
-				r.With(s.requireRole(model.RoleMember, "build.create")).Post("/projects/{pid}/builds", s.handleCreateBuild)
-				r.With(s.requireRole(model.RoleMember, "spec.generate")).Post("/projects/{pid}/specs/generate", s.handleGenerateSpec)
+				r.With(s.requirePermission(authz.TargetRead, "target.list")).Get("/targets", s.handleListTargets)
+				r.With(s.requirePermission(authz.TargetCreate, "target.create")).Post("/targets", s.handleCreateTarget)
+				r.With(s.requirePermission(authz.TargetDelete, "target.delete")).Delete("/targets/{tid}", s.handleDeleteTarget)
+				r.With(s.requirePermission(authz.TargetTest, "target.test")).Post("/targets/{tid}/probe", s.handleProbeTarget)
+				r.With(s.requirePermission(authz.TargetRead, "target.namespaces")).Get("/targets/{tid}/namespaces", s.handleTargetNamespaces)
 
-				r.With(s.requireRole(model.RoleOwner, "audit.list")).Get("/audit-events", s.handleListAuditEvents)
+				r.With(s.requirePermission(authz.ProjectRead, "project.list")).Get("/projects", s.handleListProjects)
+				r.With(s.requirePermission(authz.ProjectCreate, "project.create")).Post("/projects", s.handleCreateProject)
+				r.With(s.requirePermission(authz.ProjectCreate, "project.detect")).Post("/projects/detect", s.handleDetectProject)
+				r.With(s.requirePermission(authz.ProjectRead, "project.recommend")).Get("/projects/recommend", s.handleRecommendProject)
+				r.With(s.requirePermission(authz.ProjectRead, "project.read")).Get("/projects/{pid}", s.handleGetProject)
+				r.With(s.requirePermission(authz.ProjectUpdate, "project.validate")).Post("/projects/{pid}/validate", s.handleValidateProject)
+				r.With(s.requirePermission(authz.ProjectRead, "project.refs")).Get("/projects/{pid}/refs", s.handleProjectRefs)
+				r.With(s.requirePermission(authz.BuildTrigger, "build.create")).Post("/projects/{pid}/builds", s.handleCreateBuild)
+				r.With(s.requirePermission(authz.ProjectBuild, "spec.generate")).Post("/projects/{pid}/specs/generate", s.handleGenerateSpec)
+
+				r.With(s.requirePermission(authz.AuditRead, "audit.list")).Get("/audit-events", s.handleListAuditEvents)
 			})
 
 			r.Get("/builds/{bid}", s.handleGetBuild)
@@ -482,7 +493,12 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) requireRole(min, action string) func(http.Handler) http.Handler {
+func (s *Server) requirePermission(perm, action string) func(http.Handler) http.Handler {
+	return s.requireAnyPermission([]string{perm}, action)
+}
+
+// requireAnyPermission 要求至少具备一个权限；owner 由 authz.Has bypass。
+func (s *Server) requireAnyPermission(perms []string, action string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			user := userFrom(r.Context())
@@ -505,11 +521,25 @@ func (s *Server) requireRole(min, action string) func(http.Handler) http.Handler
 				s.writeStoreError(w, r, err)
 				return
 			}
-			if roleRank(m.Role) < roleRank(min) {
-				writeRoleForbidden(w, r, action, min, "当前角色无权执行该操作")
+			role, err := s.store.GetRole(r.Context(), sid, m.RoleID)
+			if err != nil {
+				s.writeStoreError(w, r, err)
 				return
 			}
-			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxMembership, &m)))
+			allowed := false
+			for _, p := range perms {
+				if authz.Has(role, p) {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				writePermissionForbidden(w, r, action, perms, "当前角色无权执行该操作")
+				return
+			}
+			ctx := context.WithValue(r.Context(), ctxMembership, &m)
+			ctx = context.WithValue(ctx, ctxRole, &role)
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }
@@ -540,17 +570,22 @@ func membershipFrom(ctx context.Context) *model.Membership {
 	return m
 }
 
-func roleRank(role string) int {
-	switch role {
-	case model.RoleOwner:
-		return 3
-	case model.RoleMember:
-		return 2
-	case model.RoleViewer:
-		return 1
-	default:
-		return 0
+func roleFrom(ctx context.Context) *model.Role {
+	r, _ := ctx.Value(ctxRole).(*model.Role)
+	return r
+}
+
+// hasSpacePermission 用于全局资源（build/spec/plan/deployment）按所属空间做权限判定。
+func (s *Server) hasSpacePermission(ctx context.Context, spaceID, userID uuid.UUID, perm string) (bool, error) {
+	m, err := s.store.GetMembership(ctx, spaceID, userID)
+	if err != nil {
+		return false, err
 	}
+	role, err := s.store.GetRole(ctx, spaceID, m.RoleID)
+	if err != nil {
+		return false, err
+	}
+	return authz.Has(role, perm), nil
 }
 
 func bearerToken(r *http.Request) string {

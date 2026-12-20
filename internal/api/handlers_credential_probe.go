@@ -23,6 +23,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 
+	"github.com/fast-cicd/fast-cicd/internal/authz"
 	"github.com/fast-cicd/fast-cicd/internal/crypto"
 	"github.com/fast-cicd/fast-cicd/internal/model"
 )
@@ -89,11 +90,16 @@ func (s *Server) handleTestCredential(w http.ResponseWriter, r *http.Request) {
 				writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
 				return
 			}
+			role := roleFrom(r.Context())
+			if role == nil || !authz.Has(*role, authz.CredentialTestOwn) {
+				writePermissionForbidden(w, r, "credential.test", []string{authz.CredentialTestOwn}, "测试自己的 private 凭证需要 credential.test_own")
+				return
+			}
 		} else {
-			membership := membershipFrom(r.Context())
-			if membership == nil || membership.Role != model.RoleOwner {
-				writeRoleForbidden(w, r, "credential.test", model.RoleOwner,
-					"共享凭证只能由空间 owner 测试；member 可以在项目与构建中引用")
+			role := roleFrom(r.Context())
+			if role == nil || !authz.Has(*role, authz.CredentialTestShared) {
+				writePermissionForbidden(w, r, "credential.test", []string{authz.CredentialTestShared},
+					"测试共享凭证需要 credential.test_shared；member 可以在项目与构建中引用")
 				return
 			}
 		}
@@ -127,6 +133,13 @@ func (s *Server) handleTestCredential(w http.ResponseWriter, r *http.Request) {
 			req.BaseURL = cred.BaseURL
 		}
 		resourceID = cred.ID.String()
+	} else {
+		// 未保存凭证属于连接向导，按 private 自助测试授权。
+		role := roleFrom(r.Context())
+		if role == nil || !authz.Has(*role, authz.CredentialTestOwn) {
+			writePermissionForbidden(w, r, "credential.test", []string{authz.CredentialTestOwn}, "测试未保存凭证需要 credential.test_own")
+			return
+		}
 	}
 	if provider == "" {
 		writeError(w, r, http.StatusBadRequest, CodeValidation, "provider 不能为空")
@@ -463,9 +476,9 @@ func (s *Server) handleGenerateSSHKey(w http.ResponseWriter, r *http.Request) {
 	if visibility == "shared" {
 		visibility = "space"
 	}
-	membership := membershipFrom(r.Context())
+	role := roleFrom(r.Context())
 	if visibility == "" {
-		if membership != nil && membership.Role == model.RoleOwner {
+		if role != nil && authz.Has(*role, authz.CredentialCreateShared) {
 			visibility = "space"
 		} else {
 			visibility = "private"
@@ -475,9 +488,15 @@ func (s *Server) handleGenerateSSHKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, CodeValidation, "visibility 必须是 private 或 shared")
 		return
 	}
-	if visibility == "space" && (membership == nil || membership.Role != model.RoleOwner) {
-		writeRoleForbidden(w, r, "credential.ssh_key.generate", model.RoleOwner,
-			"共享 SSH 凭证只能由空间 owner 生成；member 可以生成 private 只读密钥")
+	if visibility == "space" {
+		if role == nil || !authz.Has(*role, authz.CredentialCreateShared) {
+			writePermissionForbidden(w, r, "credential.ssh_key.generate", []string{authz.CredentialCreateShared},
+				"共享 SSH 凭证需要 credential.create_shared；member 可以生成 private 只读密钥")
+			return
+		}
+	} else if role == nil || !authz.Has(*role, authz.CredentialCreatePrivate) {
+		writePermissionForbidden(w, r, "credential.ssh_key.generate", []string{authz.CredentialCreatePrivate},
+			"生成 private SSH 凭证需要 credential.create_private")
 		return
 	}
 	username := strings.TrimSpace(req.Username)
