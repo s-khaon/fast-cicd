@@ -99,6 +99,10 @@ type Store interface {
 	InsertAuditEvent(ctx context.Context, e model.AuditEvent) error
 	ListAuditEvents(ctx context.Context, spaceID uuid.UUID, limit int) ([]model.AuditEvent, error)
 
+	// 平台系统设置（key 级 upsert；secret 值由 API 层加密后传入）。
+	ListSystemSettings(ctx context.Context) ([]model.SystemSetting, error)
+	UpsertSystemSetting(ctx context.Context, s model.SystemSetting) (model.SystemSetting, error)
+
 	InsertStateTransition(ctx context.Context, t model.StateTransition) error
 	ListStateTransitions(ctx context.Context, resourceType string, resourceID uuid.UUID) ([]model.StateTransition, error)
 

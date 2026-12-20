@@ -157,6 +157,16 @@ type StateTransition struct {
 	CreatedAt    time.Time  `json:"created_at"`
 }
 
+// SystemSetting 对应 system_setting 表；secret 的 Value 是 AES-GCM 密文，永不序列化。
+type SystemSetting struct {
+	Key       string     `json:"key"`
+	Value     string     `json:"-"`
+	IsSecret  bool       `json:"is_secret"`
+	UpdatedBy *uuid.UUID `json:"updated_by,omitempty"`
+	UpdatedAt time.Time  `json:"updated_at"`
+	Version   int        `json:"version"`
+}
+
 // AuditEvent 对应 audit_event 表（append-only）。
 type AuditEvent struct {
 	ID           uuid.UUID  `json:"id"`

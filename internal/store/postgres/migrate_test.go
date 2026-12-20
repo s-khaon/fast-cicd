@@ -30,6 +30,7 @@ func TestMigrationsEmbedAllTables(t *testing.T) {
 		"source_connection", "build", "image_artifact", "deployment_spec",
 		"deploy_plan", "deployment", "audit_event", "proxy_config", "state_transition",
 		"invitation",
+		"system_setting",
 	}
 	for _, table := range tables {
 		if !strings.Contains(sql, "CREATE TABLE IF NOT EXISTS "+table) {
@@ -43,6 +44,8 @@ func TestMigrationsEmbedAllTables(t *testing.T) {
 		"idempotency_key text NOT NULL UNIQUE",
 		"token_hash   text NOT NULL UNIQUE",
 		"invitation_pending_uniq",
+		"system_setting",
+		"is_secret  boolean NOT NULL DEFAULT false",
 	} {
 		if !strings.Contains(sql, guard) {
 			t.Errorf("migration missing guard: %s", guard)

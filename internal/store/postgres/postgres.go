@@ -695,6 +695,42 @@ func (p *Postgres) ListAuditEvents(ctx context.Context, spaceID uuid.UUID, limit
 	return out, rows.Err()
 }
 
+func (p *Postgres) ListSystemSettings(ctx context.Context) ([]model.SystemSetting, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT key, value, is_secret, updated_by, updated_at, version
+		FROM system_setting ORDER BY key`)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.SystemSetting{}
+	for rows.Next() {
+		var s model.SystemSetting
+		if err := rows.Scan(&s.Key, &s.Value, &s.IsSecret, &s.UpdatedBy, &s.UpdatedAt, &s.Version); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) UpsertSystemSetting(ctx context.Context, s model.SystemSetting) (model.SystemSetting, error) {
+	var out model.SystemSetting
+	err := p.pool.QueryRow(ctx, `
+		INSERT INTO system_setting (key, value, is_secret, updated_by)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (key) DO UPDATE
+		SET value = EXCLUDED.value,
+		    is_secret = EXCLUDED.is_secret,
+		    updated_by = EXCLUDED.updated_by,
+		    updated_at = now(),
+		    version = system_setting.version + 1
+		RETURNING key, value, is_secret, updated_by, updated_at, version`,
+		s.Key, s.Value, s.IsSecret, s.UpdatedBy).
+		Scan(&out.Key, &out.Value, &out.IsSecret, &out.UpdatedBy, &out.UpdatedAt, &out.Version)
+	return out, mapErr(err)
+}
+
 func (p *Postgres) InsertStateTransition(ctx context.Context, t model.StateTransition) error {
 	_, err := p.pool.Exec(ctx, `
 		INSERT INTO state_transition (space_id, resource_type, resource_id, from_state, to_state, actor_id)
