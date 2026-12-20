@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# fast-cicd v0.1.6 默认 values。所有密钥为空时由 Helm 首次安装生成并复用。
+# fast-cicd v0.1.7 默认 values。所有密钥为空时由 Helm 首次安装生成并复用。
 
 image:
   repository: ghcr.io/fast-cicd/fast-cicd
+  # 留空时使用 v<appVersion>（release 流水线推送的镜像 tag 为 vX.Y.Z）。
   tag: ""
   pullPolicy: IfNotPresent
 
@@ -122,6 +123,7 @@ runner:
   mode: internal
   image:
     repository: ghcr.io/fast-cicd/fast-cicd-runner
+    # 留空时与 image.tag 一致：v<appVersion>。
     tag: ""
     pullPolicy: IfNotPresent
   replicas: 1

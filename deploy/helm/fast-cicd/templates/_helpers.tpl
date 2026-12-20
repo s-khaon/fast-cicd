@@ -86,8 +86,18 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- default (include "fast-cicd.fullname" .) $lite.deployment -}}
 {{- end -}}
 
+{{/* release 流水线推送的镜像 tag 带 v 前缀（vX.Y.Z），chart 未显式设置 tag 时与之保持一致。 */}}
+{{- define "fast-cicd.imageTag" -}}
+{{- $app := .Chart.AppVersion | toString -}}
+{{- if hasPrefix "v" $app -}}
+{{- $app -}}
+{{- else -}}
+{{- printf "v%s" $app -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "fast-cicd.image" -}}
-{{- printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) -}}
+{{- printf "%s:%s" .Values.image.repository (default (include "fast-cicd.imageTag" .) .Values.image.tag) -}}
 {{- end -}}
 
 {{- define "fast-cicd.postgresName" -}}

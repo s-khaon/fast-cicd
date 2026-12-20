@@ -40,7 +40,7 @@ spec:
           type: Unconfined
       containers:
         - name: runner
-          image: "{{ .Values.runner.image.repository }}:{{ default .Chart.AppVersion .Values.runner.image.tag }}"
+          image: {{ printf "%s:%s" .Values.runner.image.repository (default (include "fast-cicd.imageTag" .) .Values.runner.image.tag) | quote }}
           imagePullPolicy: {{ .Values.runner.image.pullPolicy }}
           command: ["/fast-cicd-runner"]
           env:

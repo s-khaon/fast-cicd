@@ -3,7 +3,7 @@
 给「已经有 Dockerfile 和 K3s、发布还在手写 YAML」的小团队，一条 15 分钟跑通的路径：
 **接仓库 → 构建镜像 → AI 补全 AppSpec → 人工确认 → 部署到指定 namespace → 一键回滚。**
 
-当前版本 **0.1.6**（首个开源 MVP）· Apache-2.0 · Go 1.25 · K3s ≥ v1.27
+当前版本 **0.1.7**（首个开源 MVP）· Apache-2.0 · Go 1.25 · K3s ≥ v1.27
 
 ![架构](docs/assets/architecture.svg)
 
@@ -73,7 +73,7 @@ fast-cicd 把这条链路收进一个自托管平台：**平台不安装/不升�
 ```bash
 # 1. 安装（首次安装会生成主密钥、会话密钥、数据库密码、Runner 令牌与管理员初始密码）
 helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
-  --version 0.1.6 \
+  --version 0.1.7 \
   --namespace fast-cicd --create-namespace \
   --set ingress.host=fast-cicd.example.com
 
@@ -90,10 +90,10 @@ kubectl -n fast-cicd get secret fast-cicd-app \
 
 ```bash
 # 1. 构建并推送两个镜像（只有这一步需要 Docker/BuildKit）
-docker build -t registry.example.com/fast-cicd/fast-cicd:0.1.6 .
-docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:0.1.6 .
-docker push registry.example.com/fast-cicd/fast-cicd:0.1.6
-docker push registry.example.com/fast-cicd/fast-cicd-runner:0.1.6
+docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.7 .
+docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:v0.1.7 .
+docker push registry.example.com/fast-cicd/fast-cicd:v0.1.7
+docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.7
 
 # 2. 安装（示例 values 只使用保留域名，按需替换）
 helm install fast-cicd ./deploy/helm/fast-cicd \
@@ -122,7 +122,7 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 
 ```bash
 helm upgrade fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
-  --version 0.1.6 -n fast-cicd --reuse-values
+  --version 0.1.7 -n fast-cicd --reuse-values
 # 或：helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd -f <values> --reuse-values
 ```
 
@@ -138,7 +138,7 @@ P1-lite 只替换控制面 Deployment 中 `migrate` 与 `control-plane` 两个 i
 
 ```bash
 helm upgrade fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
-  --version 0.1.6 -n fast-cicd --reuse-values \
+  --version 0.1.7 -n fast-cicd --reuse-values \
   --set selfManagement.lite.enabled=true
   # 可选：--set selfManagement.lite.repository=<registry>/<repo>
 ```
@@ -147,7 +147,7 @@ helm upgrade fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
 - 私有仓库请配置 `imagePullSecrets`；chart 会把 `.Values.imagePullSecrets` 同时挂到控制面与 upgrader SA，Job 也会复制当前 Deployment 的 pull secrets。
 - 启用后控制面使用 dispatcher SA 创建 Job；Job 内 upgrader SA 只能 patch 指定 Deployment 的两个 image。
 - 平台管理员在控制台“设置与审计 → 平台升级”输入 `repo@sha256:<64hex>`，确认后 Job 执行并轮询 rollout/`readyz`；失败自动把镜像换回旧值。
-- **0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.6。0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。
+- **0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.7。0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。
 - **Helm 升级会覆盖镜像**：每次 `helm upgrade` 都会把 image 重置为 chart values；升级后需在页面重新应用期望 digest，或直接把 chart `image.tag` 设为期望版本。
 - 关闭 `selfManagement.lite.enabled` 时渲染结果与 v0.1.2 字节级一致，API 返回 `SELF_UPGRADE_DISABLED`。
 

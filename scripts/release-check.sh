@@ -29,7 +29,7 @@ check_contains cmd/fast-cicd/main.go "version = \"${version}\""
 check_contains cmd/runner/main.go "version = \"${version}\""
 check_contains Dockerfile "ARG VERSION=${version}"
 check_contains Dockerfile.runner "ARG VERSION=${version}"
-check_contains deploy/kustomize/kustomization.yaml "newTag: ${version}"
+check_contains deploy/kustomize/kustomization.yaml "newTag: v${version}"
 if grep -rn '0\.1\.0-m[0-9]' --include='*.go' --include='*.yaml' --include='*.yml' \
   --include='*.md' --include='Makefile' --include='Dockerfile*' . | grep -v '^./bin/' >/dev/null; then
   err "发现里程碑版本号残留（0.1.0-mN）"
@@ -79,6 +79,12 @@ if command -v helm >/dev/null 2>&1; then
   # P1-lite 渲染断言：关闭时零残留；开启时 upgrader SA 继承 imagePullSecrets；
   # namespace/deployment 只允许留空或等于实际值，其他值必须 fail。
   off_render="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0)"
+  # 默认镜像 tag 必须与 release 推送的 vX.Y.Z 一致（appVersion 本身不带 v 前缀）。
+  if [ "$(printf '%s' "${off_render}" | grep -c ":v${version}")" -ge 3 ]; then
+    info "默认镜像 tag 为 v${version}（与 release 推送一致）"
+  else
+    err "默认镜像 tag 不是 v${version}"
+  fi
   if printf '%s' "${off_render}" | grep -q 'self-dispatch\|self-upgrader'; then
     err "selfManagement.lite=false 仍渲染了自升级对象"
   else
