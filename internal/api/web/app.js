@@ -144,6 +144,48 @@ const ERROR_HELP = {
   VOLUME_MOUNT_INVALID: { title: "存储挂载配置不合法", what: "挂载只能通过 name 引用本 AppSpec 的存储卷，路径必须绝对且不能覆盖系统目录。", steps: ["挂载名必须与某个存储卷名一致", "mountPath 使用 /data 这类绝对路径，禁止 /、/proc、/sys、/dev", "subPath 不能以 / 开头，也不能包含 .."] },
   PVC_NOT_FOUND: { title: "引用的 PVC 不存在", what: "部署预检在目标 namespace 中没有找到 AppSpec 引用的 PVC。", steps: ["kubectl -n <namespace> apply 你的 PVC 清单", "确认 PVC 与 target 在同一 namespace", "若权限自检提示缺少 persistentvolumeclaims get，请让管理员补 Role"] },
   PVC_NOT_BOUND: { title: "PVC 尚未 Bound", what: "PVC 存在但未绑定到 PV，容器无法挂载。", steps: ["kubectl -n <namespace> get pvc 查看状态", "检查 StorageClass 与容量是否可满足", "状态为 Bound 后重新部署"] },
+  // 构建失败（internal/model/model.go 的稳定错误码）
+  DOCKERFILE_SYNTAX: { title: "Dockerfile 语法错误", what: "BuildKit 解析 Dockerfile 失败：指令拼写、参数或换行有误。", steps: ["按构建日志中的行号修正 Dockerfile", "确认指令大写、参数完整，续行只用反斜杠", "本地 docker build / buildctl 复现后再重新构建"] },
+  BASE_IMAGE_PULL: { title: "基础镜像拉取失败", what: "构建节点无法从 FROM 指定的仓库拉取基础镜像。", steps: ["核对镜像名、tag 与是否存在（含私有仓库路径）", "私有仓库需配置 registry 凭证，并确认构建节点可访问", "修正后点「重新构建」"] },
+  PROXY_UNREACHABLE: { title: "构建代理不可达", what: "构建节点到代理/镜像加速地址网络不可达或超时。", steps: ["检查代理地址、端口与协议是否正确", "确认 NO_PROXY 覆盖内网 GitLab / registry 域名", "由管理员在系统配置修正后重新构建"] },
+  REGISTRY_AUTH: { title: "镜像仓库认证失败", what: "推送构建产物时 registry 返回 401/403。", steps: ["确认 registry 凭证用户名与密码/Token 仍有效", "确认账号对目标 repository 有 push 权限", "在「凭证与仓库」重新测试后重新构建"] },
+  REGISTRY_UNREACHABLE: { title: "镜像仓库不可达", what: "构建节点无法连接 registry 主机。", steps: ["确认 registry 地址可从构建节点解析与访问", "内网仓库把域名加入 NO_PROXY 并放行端口", "确认 TLS 证书受信任后重新构建"] },
+  REGISTRY_DIGEST_MISMATCH: { title: "镜像 digest 回读不一致", what: "推送后仓库返回的 digest 与本地结果不一致，产物不可信。", steps: ["确认 registry 没有改写镜像（如代理缓存、镜像转换）", "重新构建一次确认是否稳定复现", "持续不一致请联系镜像仓库管理员"] },
+  REGISTRY_QUOTA: { title: "镜像仓库配额或限流", what: "registry 返回配额不足或 429 限流。", steps: ["清理不再使用的 tag / 项目", "提高仓库配额或等待限流窗口", "重新构建"] },
+  TIMEOUT: { title: "构建超时", what: "构建超过允许时长被中止，通常卡在依赖下载或大镜像层。", steps: ["检查构建日志最后阶段卡在哪里", "减少镜像层或使用缓存/内网镜像源", "必要时由管理员调整构建超时后重新构建"] },
+  DISK_FULL: { title: "构建节点磁盘不足", what: "Runner 工作目录或镜像存储空间耗尽。", steps: ["清理构建节点上的旧构建缓存与悬空镜像", "扩容磁盘或迁移构建目录", "确认空间充足后重新构建"] },
+  ARCHIVE_TOO_LARGE: { title: "源码快照超过上限", what: "仓库快照体积超过平台允许的最大值。", steps: ["在仓库添加 .dockerignore 排除 node_modules、dist 等", "不要提交大二进制或数据文件", "必要时由管理员调整快照上限"] },
+  SNAPSHOT_FAILED: { title: "读取源码快照失败", what: "Runner 拉取或打包只读快照失败。", steps: ["检查代码源凭证是否仍有效", "确认分支存在且仓库可读", "重新构建；持续失败时查看构建日志的网络错误"] },
+  NO_DOCKERFILE: { title: "分支中没有 Dockerfile", what: "构建时在所选分支的指定路径没有找到 Dockerfile。", steps: ["确认分支与 Dockerfile 路径", "在仓库根目录添加 Dockerfile 并提交", "重新构建"] },
+  CANCELED: { title: "构建已取消", what: "构建被用户或系统取消，未产生可用镜像。", steps: ["确认是否有人主动取消", "需要产物时点「重新构建」", "频繁被取消请检查并发与超时设置"] },
+  IMAGE_NOT_PUSHED: { title: "镜像尚未推送完成", what: "构建成功但镜像产物尚未写入仓库，无法部署。", steps: ["稍等后刷新构建详情，确认镜像产物 digest", "查看推送阶段日志是否被中断", "仍无产物时重新构建"] },
+  BUILD_NOT_FOUND: { title: "构建记录不存在", what: "构建 ID 不存在、已被清理或不属于当前空间。", steps: ["回到构建列表重新选择", "确认没有使用过期链接", "必要时重新触发构建"] },
+  BUILD_LEASE_LOST: { title: "Runner 租约丢失", what: "构建过程中 Runner 心跳中断，任务被回收。", steps: ["确认 Runner 进程与网络正常", "重新构建", "频繁出现请检查 Runner 副本与租约配置"] },
+  AI_UNAVAILABLE: { title: "AI 补全不可用", what: "配置的 AI 网关超时或不可达；平台会回退到规则生成。", steps: ["可直接使用内置规则生成的 AppSpec", "如需 AI 补全，请管理员检查网关与密钥", "重新生成 AppSpec"] },
+  AI_INVALID_OUTPUT: { title: "AI 返回内容不合法", what: "AI 输出不符合 AppSpec Schema，已被丢弃。", steps: ["使用规则结果或手动填写关键字段", "重试生成；持续失败请管理员检查模型配置"] },
+  // 部署失败（internal/deploy/types.go 与部署接口的稳定错误码）
+  PREFLIGHT_FAILED: { title: "部署预检未通过", what: "集群连通性、namespace、配额或 PVC 检查失败。", steps: ["确认 target 的 API 地址与 token 仍有效", "确认 namespace 存在且配额足够", "按事件里的具体资源修正后重试部署"] },
+  RBAC_DENIED: { title: "集群权限不足", what: "target 的 ServiceAccount 在目标 namespace 没有所需 verbs。", steps: ["按「K8s 目标 → 目标 SA 所需权限」补 Role", "在目标详情执行权限自检", "通过后重试部署；不要改用 cluster-admin"] },
+  APPLY_FAILED: { title: "清单应用失败", what: "server-side apply 被集群拒绝，常见于字段冲突或不可变字段。", steps: ["查看部署事件中的具体字段错误", "确认同名资源不是由其他工具创建（字段管理器冲突）", "修正后重试部署"] },
+  IMAGE_PULL_BACKOFF: { title: "镜像拉取失败（ImagePullBackOff）", what: "Pod 无法拉取镜像：地址、凭证或仓库不可达。", steps: ["确认镜像 digest 在仓库中存在", "确认 target 能访问 registry，且 pull secret 正确", "修正后重试部署"] },
+  IMAGE_PULL_SECRET_FAILED: { title: "镜像拉取凭证写入失败", what: "平台无法在 namespace 创建或更新 imagePullSecret。", steps: ["确认 target 具备 secrets 的 create/update 权限", "确认 registry 凭证未过期", "重试部署"] },
+  CRASH_LOOP_BACKOFF: { title: "容器反复重启（CrashLoopBackOff）", what: "应用启动即退出，通常是端口、启动命令或环境变量配置错误。", steps: ["查看部署事件中的 Pod 日志", "核对容器端口与 AppSpec 的 container_port", "修正镜像或配置后重试部署"] },
+  CREATE_CONTAINER_ERROR: { title: "容器创建失败", what: "kubelet 无法创建容器，常见于镜像入口或卷挂载错误。", steps: ["检查 Pod 事件中的 CreateContainerError 详情", "确认挂载路径与只读 PVC 配置", "修正后重试部署"] },
+  READINESS_TIMEOUT: { title: "Readiness 探测超时", what: "Pod 已启动但未在超时内通过就绪探针。", steps: ["确认探针路径与端口与应用实际监听一致", "确认 initialDelaySeconds 足够", "修正 AppSpec 后重新确认并部署"] },
+  ROLLOUT_TIMEOUT: { title: "Rollout 等待超时", what: "Deployment 在允许时间内没有完成可用副本更新。", steps: ["查看 Pod 状态与事件", "检查资源配额、调度与镜像拉取", "必要时回滚到上一 revision"] },
+  NAMESPACE_NOT_FOUND: { title: "namespace 不存在", what: "target 指向的 namespace 在集群中不存在。", steps: ["kubectl create namespace <ns> 或修正 target 配置", "确认 namespace 与项目一致", "重新部署"] },
+  HOST_CONFLICT: { title: "Ingress 域名冲突", what: "集群中已有其他 Ingress 使用相同 host/path。", steps: ["换一个唯一域名", "或先清理冲突的 Ingress", "重新生成 DeployPlan 后部署"] },
+  NO_PREVIOUS_REVISION: { title: "没有可回滚的 revision", what: "当前部署是首个 revision，或历史 revision 不可用。", steps: ["首个部署无法回滚，请修正后重新部署", "后续 revision 可在部署详情回滚"] },
+  DEPLOY_INTERRUPTED: { title: "部署被中断", what: "控制面重启或心跳超时，部署被标记为失败。", steps: ["确认集群中当前工作负载状态", "在部署详情点「重试部署」重新生成计划", "持续出现请检查控制面稳定性"] },
+  DEPLOY_IN_PROGRESS: { title: "已有进行中的部署", what: "同一应用同时只允许一个部署在执行。", steps: ["等待当前部署结束后重试", "在部署列表确认是否有卡住的任务", "不要重复点击确认部署"] },
+  DEPLOY_BUSY: { title: "部署暂时繁忙", what: "同一应用或 namespace 的执行槽被占用。", steps: ["稍后重试", "确认没有其他成员并发部署同一应用"] },
+  PLAN_USED: { title: "DeployPlan 已被使用", what: "该计划已执行过一次，不可重复部署。", steps: ["回到部署向导重新确认生成新计划", "核对摘要后再部署"] },
+  PLAN_UNUSABLE: { title: "DeployPlan 不可用", what: "计划已过期、已失效或字段被修改。", steps: ["在向导第 4 步重新生成 DeployPlan", "生成后立即部署"] },
+  PLAN_MISMATCH: { title: "DeployPlan 与当前内容不一致", what: "计划摘要与当前 spec / spec 版本不匹配。", steps: ["重新确认并生成计划", "不要在多处同时修改同一 spec"] },
+  PLAN_INCOMPLETE: { title: "DeployPlan 信息不完整", what: "计划缺少必需字段（namespace、镜像 digest 等）。", steps: ["回到向导检查第 1–3 步字段", "重新生成计划"] },
+  TARGET_MISMATCH: { title: "target 与项目不一致", what: "计划使用的 target 不是项目当前绑定的 target。", steps: ["确认项目绑定的 target", "重新生成 AppSpec 与计划"] },
+  APP_NAME_MISMATCH: { title: "应用名与项目不一致", what: "spec 中的应用名被改动，与项目固定应用名不一致。", steps: ["应用名由后端固定，请勿修改（输入框已只读）", "重新生成 AppSpec", "再确认生成计划"] },
+  APP_NAME_IMMUTABLE: { title: "应用名不可修改", what: "应用名在首次生成时固定，后续修改会被拒绝。", steps: ["应用名输入框已改为只读", "如确需改名，请新建项目", "重新生成 AppSpec 后再确认"] },
 };
 
 function errorTitle(code) {
@@ -217,6 +259,25 @@ function toast(message, tone = "ok") {
 
 function notice(tone, message) {
   return `<div class="notice ${tone}">${message}</div>`;
+}
+
+// 构建/部署详情的错误条：错误码 + 人话标题 + 就地「这是什么 / 怎么解决」+ 明确下一步。
+function errorNotice(code, detail, actions = "") {
+  const help = ERROR_HELP[code];
+  const title = help ? help.title : "操作未完成";
+  return `<div class="notice err error-notice">
+    <div class="error-head"><span class="help-code">${esc(code)}</span> · <b>${esc(title)}</b></div>
+    <div class="error-detail">${esc(detail || "详细信息见下方日志与事件。")}</div>
+    ${help ? `<details class="error-help"><summary>这是什么 / 怎么解决</summary>
+      <p><b>这是什么：</b>${esc(help.what)}</p>
+      <p><b>怎么解决：</b></p><ol>${help.steps.map((step) => `<li>${esc(step)}</li>`).join("")}</ol>
+    </details>` : `<p class="hint">暂无该错误码的内置说明，可打开帮助按错误码检索或联系空间 owner。</p>`}
+    ${actions ? `<div class="error-actions">${actions}</div>` : ""}
+  </div>`;
+}
+
+function helpErrorButton(code) {
+  return `<button class="btn sm" type="button" data-action="open-help" data-tab="error" data-code="${esc(code)}">打开帮助 · 排错</button>`;
 }
 
 async function api(path, options = {}) {
@@ -358,7 +419,7 @@ function pager(key, total, page, size) {
 }
 
 function table(headers, rows, empty = "暂无数据", dense = false) {
-  const head = headers.map((h) => (typeof h === "string" ? h : `<th class="${h.cls || ""}">${h.label}</th>`)).join("");
+  const head = headers.map((h) => (typeof h === "string" ? `<th scope="col">${h}</th>` : `<th scope="col" class="${h.cls || ""}">${h.label}</th>`)).join("");
   const body = rows.length
     ? rows.map((cells) => `<tr>${cells.join("")}</tr>`).join("")
     : `<tr><td colspan="${headers.length}">${esc(empty)}</td></tr>`;
@@ -403,6 +464,80 @@ function sourceCredentials() {
   return state.creds.filter((cred) => ["git", "gitlab", "ssh"].includes(cred.type) && !cred.revoked_at);
 }
 
+// 首次部署前置条件：只读现有 state.targets / state.creds / can()，不新增后端接口。
+// 没有对应 read 权限时标记为 unknown，既不谎报“已就绪”，也不在无权限时误禁用。
+function deployPreflight() {
+  const targetKnown = can("target.read");
+  const credKnown = can("credential.read");
+  const targets = targetKnown ? state.targets : [];
+  const registries = credKnown ? registryCredentials() : [];
+  const reasons = [];
+  if (!targetKnown) reasons.push("当前角色没有 target.read，无法确认 K3s 目标；请联系空间 owner 分配只读权限");
+  else if (!targets.length) reasons.push("缺少 K3s target：部署需要集群地址、namespace 与域名");
+  if (!credKnown) reasons.push("当前角色没有 credential.read，无法确认镜像仓库凭证");
+  else if (!registries.length) reasons.push("缺少 registry 凭证：构建会把镜像推送到你的镜像仓库");
+  return {
+    targetKnown,
+    credKnown,
+    targets,
+    registries,
+    targetReady: targetKnown && targets.length > 0,
+    registryReady: credKnown && registries.length > 0,
+    ready: targetKnown && targets.length > 0 && credKnown && registries.length > 0,
+    reasons,
+  };
+}
+
+function preflightRow(ok, label, detail, action = "") {
+  const tone = ok ? "ok" : "warn";
+  const mark = ok ? "✓" : "!";
+  return `<div class="preflight-row ${tone}">
+    <span class="preflight-dot ${tone}" aria-hidden="true">${mark}</span>
+    <div class="preflight-main"><b>${esc(label)}</b><span>${detail}</span></div>
+    ${action ? `<div class="preflight-action">${action}</div>` : ""}
+  </div>`;
+}
+
+function preflightCard() {
+  const pf = deployPreflight();
+  const canAddTarget = can("target.create");
+  const canAddRegistry = canAny(["credential.create_private", "credential.create_shared"]);
+  const targetDetail = !pf.targetKnown
+    ? "无 target.read 权限，无法读取 target 列表"
+    : pf.targetReady
+      ? `${pf.targets.length} 个可用：${pf.targets.slice(0, 2).map((target) => esc(target.name)).join("、")}${pf.targets.length > 2 ? " 等" : ""}`
+      : "还没有 K3s target；部署前必须至少有一个，namespace 与域名可沿用推荐值";
+  const registryDetail = !pf.credKnown
+    ? "无 credential.read 权限，无法读取凭证列表"
+    : pf.registryReady
+      ? `${pf.registries.length} 个可用 registry 凭证，构建时可直接复用`
+      : "还没有镜像仓库凭证；构建产物无处推送，部署也就无从谈起";
+  const targetAction = pf.targetReady ? "" : canAddTarget
+    ? `<button class="btn sm primary" type="button" data-action="target-drawer" data-preset="demo-node">添加 K3s</button>`
+    : `<span class="tip" title="${esc(permissionTip("target.create"))}">需要 target.create</span>`;
+  const registryAction = pf.registryReady ? "" : canAddRegistry
+    ? `<button class="btn sm primary" type="button" data-action="credential-drawer" data-type="registry">创建镜像仓库凭证</button>`
+    : `<span class="tip" title="${esc(permissionTip("credential.create_private"))}">需要 credential.create_*</span>`;
+  const deployAllowed = pf.ready && can("deployment.create");
+  const deployReason = !pf.ready
+    ? pf.reasons.join("；")
+    : !can("deployment.create") ? permissionTip("deployment.create") : "";
+  return `<section class="card preflight-card" aria-label="部署前置检查">
+    <div class="card-head">
+      <div><div class="card-title">部署前置检查</div><div class="card-sub">k3s target 与 registry 凭证就绪后才能部署；不用等到生成 plan 才报错</div></div>
+      <div class="right"><span class="badge ${pf.ready ? "ok" : "warn"}">${pf.ready ? "可部署" : "待补齐"}</span></div>
+    </div>
+    <div class="card-body">
+      ${preflightRow(pf.targetReady, "K3s target", targetDetail, targetAction)}
+      ${preflightRow(pf.registryReady, "Registry 凭证", registryDetail, registryAction)}
+      <div class="preflight-foot">
+        <button class="btn primary" type="button" data-action="start-deploy" ${deployAllowed ? "" : `disabled title="${esc(deployReason)}"`}>去部署</button>
+        <span class="preflight-reason" role="note">${deployAllowed ? "前置条件已满足，可进入部署向导。" : esc(deployReason)}</span>
+      </div>
+    </div>
+  </section>`;
+}
+
 async function loadOnboarding() {
   if (!state.space) return;
   try {
@@ -440,14 +575,19 @@ function startPrimary(ob) {
     case "source": return { label: "连接代码源", href: "#/resources/credentials" };
     case "project": return { label: "创建或导入项目", action: "start-project" };
     case "build": return { label: "开始首次构建", action: "start-build" };
-    case "deploy": return { label: "去部署", action: "start-deploy" };
+    case "deploy": {
+      const pf = deployPreflight();
+      if (!pf.ready) return { label: "去部署", action: "start-deploy", disabled: true, reason: pf.reasons.join("；") };
+      return { label: "去部署", action: "start-deploy" };
+    }
     default: return { label: "查看概览", href: "#/overview" };
   }
 }
 
 function startActionButton(primary, cls = "btn primary") {
-  if (primary.href) return `<a class="${cls}" href="${primary.href}">${esc(primary.label)}</a>`;
-  return `<button class="${cls}" type="button" data-action="${primary.action}">${esc(primary.label)}</button>`;
+  if (primary.href && !primary.disabled) return `<a class="${cls}" href="${primary.href}">${esc(primary.label)}</a>`;
+  const disabled = primary.disabled ? `disabled title="${esc(primary.reason || "")}" aria-describedby="start-primary-reason"` : "";
+  return `<button class="${cls}" type="button" data-action="${primary.action}" ${disabled}>${esc(primary.label)}</button>`;
 }
 
 function stepAction(stepKey) {
@@ -462,7 +602,12 @@ function startChecklist(ob) {
   return ob.steps.map((step, index) => {
     const current = !step.done && ob.next_step === step.key;
     const cls = step.done ? "done" : current ? "current" : "";
-    const action = step.done ? `<a class="btn sm" href="${esc(step.href)}">查看</a>` : startActionButton(stepAction(step.key), "btn sm");
+    const pf = step.key === "deploy" ? deployPreflight() : null;
+    const action = step.done
+      ? `<a class="btn sm" href="${esc(step.href)}">查看</a>`
+      : pf && !pf.ready
+        ? `<button class="btn sm" type="button" disabled title="${esc(pf.reasons.join("；"))}">去部署</button>`
+        : startActionButton(stepAction(step.key), "btn sm");
     return `<div class="start-step ${cls}">
       <div class="idx">${step.done ? "✓" : index + 1}</div>
       <div class="start-step-main">
@@ -550,6 +695,7 @@ function renderStart() {
               : `<button class="btn" type="button" data-action="start-skip">跳过引导</button>`) : ""}
             <a class="btn" href="#/overview">先看看概览</a>
           </div>
+          ${primary.disabled ? `<p id="start-primary-reason" class="start-blocked" role="note">去部署暂不可用：${esc(primary.reason)}</p>` : ""}
           <div class="start-count">本次引导已点击 ${clickCount} 次（只统计创建示例 / 开始构建 / 保存 target / 确认部署）</div>
         </div>
         <div class="start-progress">
@@ -562,6 +708,7 @@ function renderStart() {
         </div>
       </div>
     </section>
+    ${preflightCard()}
     <div class="split">
       <div class="card">
         <div class="card-head">
@@ -676,6 +823,21 @@ async function refreshSpaceData() {
   await route();
 }
 
+// 重新请求 /me?space_id，重建权限与导航；角色被调整后不能继续显示旧按钮。
+async function reloadSpaceIdentity() {
+  if (!state.space) return;
+  const me = await api(`/me?space_id=${encodeURIComponent(state.space.id)}`);
+  state.user = me.user;
+  state.spaces = me.spaces || state.spaces;
+  state.role = me.role || null;
+  state.permissions = new Set(me.permissions || []);
+  const entry = state.spaces.find((item) => item.id === state.space.id);
+  state.space = { ...(entry || state.space), role: state.role ? state.role.name : entry && entry.role, permissions: me.permissions || [] };
+  renderSpaceSelect();
+  setSpaceLabels();
+  applyNavPermissions();
+}
+
 async function loadBase() {
   if (!state.space) return;
   const sid = state.space.id;
@@ -748,7 +910,7 @@ function applyNavPermissions() {
 
 function requiredPermission(route) {
   if (route.name === "credentialsNew") return canAny(["credential.create_private", "credential.create_shared"]) ? null : "credential.create_private";
-  if (route.name === "resources") return route.tab === "targets" ? "target.read" : "credential.read";
+  if (route.name === "resources") return canAny(["credential.read", "target.read"]) ? null : (route.tab === "targets" ? "target.read" : "credential.read");
   if (route.name === "settings") {
     if (route.tab === "platform" || route.tab === "system") return "__platform_admin__";
     return {
@@ -834,7 +996,10 @@ function setActiveNav(route) {
   for (const item of $$(".nav-item")) {
     const target = item.dataset.route;
     const exact = route.name === "resources" ? item.getAttribute("href").endsWith(`/${route.tab}`) : route.name === "settings" ? item.getAttribute("href").endsWith(`/${route.tab}`) : true;
-    item.classList.toggle("active", target === group && exact);
+    const active = target === group && exact;
+    item.classList.toggle("active", active);
+    if (active) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
   }
 }
 
@@ -920,6 +1085,7 @@ function renderCurrent() {
     default: html = renderOverview();
   }
   $("#page").innerHTML = html;
+  document.body.dataset.route = route.name;
   afterRender(route);
 }
 
@@ -1174,7 +1340,7 @@ function renderProject(route) {
 }
 
 function projectTab(id, tab, label, active) {
-  return `<a class="tab ${active === tab ? "active" : ""}" href="#/projects/${id}/${tab}">${esc(label)}</a>`;
+  return `<a class="tab ${active === tab ? "active" : ""}" href="#/projects/${id}/${tab}" ${active === tab ? 'aria-current="page"' : ""}>${esc(label)}</a>`;
 }
 
 function projectOverviewTab(project, detail, builds, deps) {
@@ -1307,6 +1473,7 @@ function renderBuilds() {
       <button class="btn" type="button" data-action="refresh">刷新</button>
       <a class="btn primary" href="#/projects">选择项目构建</a>
     `)}
+    ${can("project.read") ? "" : notice("warn", "跨项目构建列表需要 project.read：当前实现是逐个项目读取详情后聚合，没有项目读权限时无法列出其他项目的构建。请从有权限的项目进入「构建」页查看，而不是把这里当成“暂无记录”。")}
     <div class="card">
       <div class="card-head">
         <div><div class="card-title">全部构建</div><div class="card-sub">共 ${builds.length} 条，展示最近 20 条/项目</div></div>
@@ -1324,7 +1491,7 @@ function renderBuilds() {
         </div>
       </div>
       <div class="card-body tight">
-        ${table([th("构建"), th("项目", "col-optional"), th("分支", "col-optional"), th("状态"), th("耗时", "col-optional"), th("时间", "col-optional"), th("", "right")], body, "暂无构建记录。", current.dense)}
+        ${table([th("构建"), th("项目", "col-optional"), th("分支", "col-optional"), th("状态"), th("耗时", "col-optional"), th("时间", "col-optional"), th("", "right")], body, can("project.read") ? "暂无构建记录。" : "缺少 project.read，无法聚合跨项目构建。", current.dense)}
         ${pager("builds", total, current.page, current.size)}
       </div>
     </div>`;
@@ -1358,7 +1525,10 @@ function renderBuild(route) {
       ${project ? `<button class="btn" type="button" data-action="rebuild" data-project="${project.id}" data-ref="${esc(build.ref || "")}">重新构建</button>` : ""}
       ${build.status === "SUCCEEDED" && project ? `<a class="btn primary" href="#/deploy?project=${project.id}&build=${build.id}">基于此构建部署</a>` : ""}
     `)}
-    ${build.error_code ? notice("err", `<b>${esc(build.error_code)}</b>：${esc(build.error_detail || "构建失败")}`) : ""}
+    ${build.error_code ? errorNotice(build.error_code, build.error_detail || "构建失败", `
+      ${project ? `<button class="btn sm primary" type="button" data-action="rebuild" data-project="${project.id}" data-ref="${esc(build.ref || "")}">重新构建</button>` : ""}
+      ${project ? `<a class="btn sm" href="#/projects/${project.id}">返回项目</a>` : `<a class="btn sm" href="#/builds">返回构建列表</a>`}
+      ${helpErrorButton(build.error_code)}`) : ""}
     <div class="stack">
       <div class="card">
         <div class="card-head"><div class="card-title">构建信息</div></div>
@@ -1421,6 +1591,7 @@ function renderDeployments() {
       <button class="btn" type="button" data-action="refresh">刷新</button>
       <button class="btn primary" type="button" data-action="deploy-new" ${disabledAttr(can("deployment.create"), "deployment.create")}>新建部署</button>
     `)}
+    ${can("project.read") ? "" : notice("warn", "跨项目部署列表需要 project.read：当前实现是逐个读取项目部署记录后聚合，没有项目读权限时无法列出其他项目的部署。请从有权限的项目进入「部署」页查看，而不是把这里当成“暂无记录”。")}
     <div class="card">
       <div class="card-head">
         <div><div class="card-title">全部部署</div><div class="card-sub">共 ${deps.length} 条</div></div>
@@ -1438,7 +1609,7 @@ function renderDeployments() {
         </div>
       </div>
       <div class="card-body tight">
-        ${table([th("Revision"), th("状态"), th("镜像 digest", "col-optional"), th("Namespace", "col-optional"), th("错误码", "col-optional"), th("时间", "col-optional"), th("", "right")], body, "暂无部署记录。", current.dense)}
+        ${table([th("Revision"), th("状态"), th("镜像 digest", "col-optional"), th("Namespace", "col-optional"), th("错误码", "col-optional"), th("时间", "col-optional"), th("", "right")], body, can("project.read") ? "暂无部署记录。" : "缺少 project.read，无法聚合跨项目部署。", current.dense)}
         ${pager("deployments", total, current.page, current.size)}
       </div>
     </div>`;
@@ -1473,7 +1644,11 @@ function renderDeployment(route) {
       <a class="btn" href="#/projects/${dep.project_id}/deployments">项目部署</a>
       <button class="btn danger" type="button" data-action="rollback" data-id="${dep.id}" ${rollbackable && can("deployment.rollback") ? "" : `disabled title="${esc(can("deployment.rollback") ? "没有可回滚的上一 revision" : permissionTip("deployment.rollback"))}"`}>回滚到上一 revision</button>
     `)}
-    ${dep.error_code ? notice("err", `<b>${esc(dep.error_code)}</b>：${esc(dep.error_detail || "部署失败")}`) : ""}
+    ${dep.error_code ? errorNotice(dep.error_code, dep.error_detail || "部署失败", `
+      <a class="btn sm" href="#/projects/${dep.project_id}">返回项目</a>
+      <a class="btn sm primary" href="#/deploy?project=${dep.project_id}">重试部署</a>
+      ${rollbackable && can("deployment.rollback") ? `<button class="btn sm" type="button" data-action="rollback" data-id="${dep.id}">回滚到上一 revision</button>` : ""}
+      ${helpErrorButton(dep.error_code)}`) : ""}
     ${!terminal ? notice("info", "部署正在执行，页面每 2 秒自动刷新；离开页面会停止轮询。") : ""}
     ${access ? notice("ok", `访问地址：<a class="mono" href="${esc(access)}" target="_blank" rel="noreferrer">${esc(access)}</a>`) : ""}
     <div class="stack">
@@ -1552,7 +1727,7 @@ function renderWizard() {
     ${stepLabels.map((label, index) => {
       const n = index + 1;
       const cls = wizard.step === n ? "active" : wizard.step > n ? "done" : "";
-      return `${index ? '<span class="step-line"></span>' : ""}<button type="button" class="step ${cls}" data-action="wizard-step" data-step="${n}"><span class="num">${wizard.step > n ? "✓" : n}</span><span class="lbl">${label}</span></button>`;
+      return `${index ? '<span class="step-line"></span>' : ""}<button type="button" class="step ${cls}" data-action="wizard-step" data-step="${n}" ${wizard.step === n ? 'aria-current="step"' : ""}><span class="num">${wizard.step > n ? "✓" : n}</span><span class="lbl">${label}</span></button>`;
     }).join("")}
   </div>`;
 
@@ -1566,10 +1741,11 @@ function renderWizard() {
 
   const footer = `<div class="wizard-footer">
       <span class="hint">步骤 ${wizard.step}/4 · ${esc(stepLabels[wizard.step - 1])}</span>
+      ${wizard.step === 4 && project && !project.target_id ? `<span class="preflight-reason" role="note">项目未绑定 K3s target，无法生成 DeployPlan；请返回第 1 步补齐。</span>` : ""}
       <div class="right">
         ${wizard.step > 1 ? `<button class="btn" type="button" data-action="wizard-prev">上一步</button>` : ""}
         ${wizard.step < 4 ? `<button class="btn primary" type="button" data-action="wizard-next">下一步</button>` : ""}
-        ${wizard.step === 4 && wizard.raw ? `<button class="btn" type="button" data-action="wizard-save">保存并重新校验</button><button class="btn primary" type="button" data-action="wizard-confirm" ${disabledAttr(can("deployment.confirm"), "deployment.confirm")}>确认并生成 DeployPlan</button>` : ""}
+        ${wizard.step === 4 && wizard.raw ? `<button class="btn" type="button" data-action="wizard-save">保存并重新校验</button><button class="btn primary" type="button" data-action="wizard-confirm" ${project && !project.target_id ? `disabled title="项目未绑定 K3s target"` : disabledAttr(can("deployment.confirm"), "deployment.confirm")}>确认并生成 DeployPlan</button>` : ""}
         ${wizard.plan ? `<button id="deploy-plan-btn" class="btn primary" type="button" data-action="wizard-deploy" ${wizard.planState && wizard.planState.usable === false ? "disabled" : disabledAttr(can("deployment.create"), "deployment.create")}>确认并部署</button>` : ""}
       </div>
     </div>`;
@@ -1585,21 +1761,59 @@ function renderWizard() {
     ${footer}`;
 }
 
+function wizardPreflight(project) {
+  const credKnown = can("credential.read");
+  const registries = credKnown ? registryCredentials() : [];
+  const target = project && project.target_id ? state.targets.find((item) => item.id === project.target_id) : null;
+  const targetReady = Boolean(project && project.target_id);
+  const registryReady = Boolean(project && project.registry_credential_id) || registries.length > 0;
+  const targetDetail = targetReady
+    ? `已绑定 ${esc(target ? `${target.name} · ${target.namespace}` : shortDigest(project.target_id, 12))}`
+    : "项目未绑定 target；部署需要集群地址、namespace 与域名";
+  const registryDetail = project && project.registry_credential_id
+    ? "项目已绑定镜像仓库凭证"
+    : registries.length
+      ? `构建时复用 ${registries.length} 个可用 registry 凭证`
+      : credKnown ? "缺少 registry 凭证，构建无法推送镜像" : "无 credential.read 权限，无法确认镜像仓库凭证";
+  const targetAction = targetReady ? "" : can("target.create")
+    ? `<button class="btn sm" type="button" data-action="target-drawer" data-preset="${esc((project && project.name) || "demo-node")}">添加 K3s</button>`
+    : `<span class="tip" title="${esc(permissionTip("target.create"))}">需要 target.create</span>`;
+  const registryAction = registryReady ? "" : canAny(["credential.create_private", "credential.create_shared"])
+    ? `<button class="btn sm" type="button" data-action="credential-drawer" data-type="registry">创建镜像仓库凭证</button>`
+    : `<span class="tip" title="${esc(permissionTip("credential.create_private"))}">需要 credential.create_*</span>`;
+  return `<div class="preflight-inline">
+    ${preflightRow(targetReady, "K3s target", targetDetail, targetAction)}
+    ${preflightRow(registryReady, "Registry 凭证", registryDetail, registryAction)}
+  </div>`;
+}
+
 function wizardStepBasic(wizard, project, builds) {
   const spec = wizard.raw;
   const projectOptions = state.projects.map((item) => `<option value="${item.id}" ${item.id === wizard.projectId ? "selected" : ""}>${esc(item.name)} · ${esc(item.status)}</option>`).join("");
   const buildOptions = builds.length
     ? builds.map((build) => `<option value="${build.id}" ${build.id === wizard.buildId ? "selected" : ""}>${esc((build.commit_sha || build.id).slice(0, 8))} · ${esc(build.ref || "—")} · ${esc(fmtTime(build.created_at))}</option>`).join("")
     : `<option value="">暂无成功构建</option>`;
-  const base = `<div class="form-section"><div class="form-section-title">来源</div>
+  const credKnown = can("credential.read");
+  const registryReady = Boolean(project && project.registry_credential_id) || (credKnown && registryCredentials().length > 0);
+  const registryBlocked = credKnown && !registryReady;
+  const generateReason = !project || !wizard.buildId
+    ? "请先选择项目与成功构建"
+    : !can("project.build")
+      ? permissionTip("project.build")
+      : registryBlocked ? "缺少 registry 凭证，构建无法推送镜像" : "";
+  const base = `<div class="form-section"><div class="form-section-title">部署前置检查</div>
+      ${wizardPreflight(project)}
+    </div>
+    <div class="form-section"><div class="form-section-title">来源</div>
       <div class="form-grid">
         <label class="field">项目<select name="project_id" data-wizard-project>${projectOptions}</select></label>
         <label class="field">成功构建<select name="build_id" data-wizard-build>${buildOptions}</select></label>
       </div>
       <div class="form-actions">
-        <button class="btn primary" type="button" data-action="wizard-generate" ${project && wizard.buildId && can("project.build") ? "" : `disabled title="${esc(can("project.build") ? "请先选择构建" : permissionTip("project.build"))}"`}>生成 AppSpec</button>
+        <button class="btn primary" type="button" data-action="wizard-generate" ${generateReason ? `disabled title="${esc(generateReason)}"` : ""}>生成 AppSpec</button>
         ${wizard.artifact && wizard.artifact.digest ? `<span class="hint mono">digest ${esc(shortDigest(wizard.artifact.digest, 24))}</span>` : `<span class="hint">会重新读取只读快照并抽取证据</span>`}
       </div>
+      ${generateReason ? `<p class="preflight-reason" role="note">生成 AppSpec 暂不可用：${esc(generateReason)}</p>` : ""}
     </div>`;
   if (!spec) {
     return `${base}<div class="empty-inline">尚未生成 AppSpec。选择项目与成功构建后点击「生成 AppSpec」。</div>`;
@@ -1612,7 +1826,7 @@ function wizardStepBasic(wizard, project, builds) {
       <div class="form-section">
         <div class="form-section-title">应用</div>
         <div class="form-grid">
-          <label class="field">应用名<input name="app_name" value="${esc(app.name || "")}" required></label>
+          <label class="field">应用名（只读）<input class="locked" name="app_name" value="${esc(app.name || "")}" readonly title="应用名由后端按项目固定，修改会被拒绝（APP_NAME_IMMUTABLE）"></label>
           <label class="field">镜像 digest（只读）<input class="locked" value="${esc((spec.image && spec.image.digest) || "")}" readonly></label>
           <label class="field">副本数<input name="replicas" type="number" min="1" max="50" value="${esc(spec.replicas || 1)}"></label>
           <label class="field">更新策略<select name="strategy">
@@ -1864,6 +2078,12 @@ function afterRender(route) {
   if (route.name === "credentialsNew") {
     openCredentialWizard(route.provider || "github");
     history.replaceState(null, "", "#/resources/credentials");
+    // 深链背景页与最终地址保持一致：抽屉后面直接渲染资源页，而不是快速开始。
+    const next = parseRoute();
+    state.route = next;
+    setCrumbs(next);
+    setActiveNav(next);
+    $("#page").innerHTML = renderResources(next);
   }
   if (route.name === "build") openBuildStream(route.id);
   if (route.name === "deployment") {
@@ -1965,10 +2185,27 @@ function startPlanTimer() {
 
 // ---------- 资源 ----------
 function renderResources(route) {
-  const tab = route.tab === "targets" ? "targets" : "credentials";
+  const canCred = can("credential.read");
+  const canTarget = can("target.read");
+  let tab = route.tab === "targets" ? "targets" : "credentials";
+  // 当前 Tab 无权限时切到有权限的 Tab，不渲染 403。
+  if (tab === "targets" && !canTarget) {
+    if (canCred) {
+      navigate("#/resources/credentials");
+      return loadingPage();
+    }
+    return forbiddenPage("target.read");
+  }
+  if (tab === "credentials" && !canCred) {
+    if (canTarget) {
+      navigate("#/resources/targets");
+      return loadingPage();
+    }
+    return forbiddenPage("credential.read");
+  }
   const tabs = `<div class="tabs">
-    <a class="tab ${tab === "credentials" ? "active" : ""}" href="#/resources/credentials">凭证与仓库</a>
-    <a class="tab ${tab === "targets" ? "active" : ""}" href="#/resources/targets">K8s 目标</a>
+    ${canCred ? `<a class="tab ${tab === "credentials" ? "active" : ""}" href="#/resources/credentials" ${tab === "credentials" ? 'aria-current="page"' : ""}>凭证与仓库</a>` : ""}
+    ${canTarget ? `<a class="tab ${tab === "targets" ? "active" : ""}" href="#/resources/targets" ${tab === "targets" ? 'aria-current="page"' : ""}>K8s 目标</a>` : ""}
   </div>`;
   const canCreateCred = canAny(["credential.create_private", "credential.create_shared"]);
   const head = pageHead("资源", "凭证加密存储；K8s 目标使用 namespace 级最小权限", `
@@ -2154,7 +2391,7 @@ function renderSettings(route) {
     labels.system = "系统配置";
     labels.platform = "平台升级";
   }
-  const tabs = `<div class="tabs">${Object.entries(labels).map(([key, label]) => `<a class="tab ${tab === key ? "active" : ""}" href="#/settings/${key}">${label}</a>`).join("")}</div>`;
+  const tabs = `<div class="tabs">${Object.entries(labels).map(([key, label]) => `<a class="tab ${tab === key ? "active" : ""}" href="#/settings/${key}" ${tab === key ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</div>`;
   const head = pageHead("设置与审计", "团队、执行器与平台级配置", `<button class="btn" type="button" data-action="refresh">刷新</button>`);
   let body = "";
   if (tab === "system") {
@@ -2203,7 +2440,7 @@ function renderRoles() {
     </div>
     <div class="card">
       <div class="card-head"><div><div class="card-title">系统角色默认矩阵</div><div class="card-sub">owner / admin / member / viewer</div></div></div>
-      <div class="card-body tight"><div class="table-wrap"><table class="table dense"><thead><tr><th>操作</th><th>owner</th><th>admin</th><th>member</th><th>viewer</th></tr></thead><tbody>
+      <div class="card-body tight"><div class="table-wrap"><table class="table dense"><thead><tr><th scope="col">操作</th><th scope="col">owner</th><th scope="col">admin</th><th scope="col">member</th><th scope="col">viewer</th></tr></thead><tbody>
         ${[["查看空间/项目/构建/部署", "✓", "✓", "✓", "✓"], ["查看成员/角色", "✓", "✓", "✓", "✓"], ["创建项目、构建、部署、回滚", "✓", "✓", "✓", "—"], ["创建 private 凭证并测试/撤销", "✓", "✓", "✓", "—"], ["创建/测试/撤销 shared 凭证", "✓", "✓", "—", "—"], ["创建/删除 target、权限自检", "✓", "✓", "自检", "—"], ["邀请/移除成员、改角色", "✓", "—", "—", "—"], ["创建/编辑/删除自定义角色", "✓", "—", "—", "—"], ["空间转让/删除、查看审计", "✓", "审计", "—", "审计"], ["平台系统配置/升级", "平台管理员", "平台管理员", "平台管理员", "平台管理员"]].map((r) => `<tr>${r.map((c, i) => i === 0 ? `<td>${esc(c)}</td>` : `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}
       </tbody></table></div></div>
     </div>
@@ -2379,9 +2616,32 @@ function renderAudit() {
     </div>`;
 }
 
+function transferOwnerCard() {
+  const allowed = can("space.transfer");
+  const candidates = state.members.filter((member) => member.role !== "owner");
+  const options = candidates.map((member) => `<option value="${esc(member.user_id)}">${esc(member.display_name || member.email)} · ${esc(member.email)} · ${esc(member.role)}</option>`).join("");
+  let body;
+  if (!allowed) {
+    body = `<p class="hint">只有 owner 可以转让空间所有权；当前角色：${esc(state.space ? state.space.role : "—")}。</p>`;
+  } else if (!candidates.length) {
+    body = `<p class="hint">空间还没有其他成员可转让；先在「成员」页邀请成员加入。</p>`;
+  } else {
+    body = `<form class="stack-form" data-form="transfer">
+      <label class="field">新 owner<select name="user_id" required>${options}</select></label>
+      <p class="hint">转让完成后：你将降为 admin，失去邀请/改角色、角色管理与空间转让能力；对方成为唯一 owner。该操作不可撤销，只能由新 owner 再转让回来。</p>
+      <label class="check-field"><input type="checkbox" name="ack" required><span>我确认把空间 <b>${esc(state.space ? state.space.name : "")}</b> 的所有权转让给所选成员</span></label>
+      <div class="form-actions"><button class="btn danger" type="submit">转让所有权</button></div>
+    </form>`;
+  }
+  return `<div class="card">
+    <div class="card-head"><div><div class="card-title">转让所有权</div><div class="card-sub">owner 唯一；转让后原 owner 自动降为 admin</div></div><div class="right"><span class="badge ${allowed ? "warn" : "muted"}">${allowed ? "需二次确认" : "仅 owner"}</span></div></div>
+    <div class="card-body">${body}</div>
+  </div>`;
+}
+
 function renderSpaceSettings() {
   const space = state.space;
-  return `<div class="grid g2">
+  return `<div class="stack"><div class="grid g2">
     <div class="card">
       <div class="card-head"><div><div class="card-title">当前空间</div><div class="card-sub">空间级配置</div></div><div class="right"><span class="badge warn">编辑未开放</span></div></div>
       <div class="card-body">
@@ -2408,7 +2668,23 @@ function renderSpaceSettings() {
         <p class="hint">空间管理 API 目前仅支持创建；重命名与删除未开放。</p>
       </div>
     </div>
+  </div>
+  ${transferOwnerCard()}
   </div>`;
+}
+
+async function submitTransfer(form) {
+  const userID = form.user_id.value;
+  if (!userID) throw new Error("请选择新的 owner 成员");
+  if (!form.ack || !form.ack.checked) throw new Error("请先勾选二次确认");
+  const member = state.members.find((item) => item.user_id === userID);
+  const name = member ? (member.display_name || member.email) : userID;
+  if (!window.confirm(`确认把空间「${state.space.name}」的所有权转让给 ${name}？你将降为 admin，此操作不可撤销。`)) return;
+  await api(`/spaces/${state.space.id}/transfer`, { method: "POST", body: { user_id: userID } });
+  toast("空间所有权已转让；你的角色已变为 admin", "ok");
+  await reloadSpaceIdentity();
+  await loadBase();
+  renderCurrent();
 }
 
 // ---------- 系统配置（平台管理员） ----------
@@ -2850,7 +3126,59 @@ async function abortSelfUpgrade(id) {
 }
 
 // ---------- 抽屉与弹窗 ----------
+// 焦点管理：打开时聚焦弹层内首个可交互元素，Tab 限制在弹层内，关闭后恢复原焦点。
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+let focusStack = [];
+
+function dialogRoot() {
+  const modal = $("#modal-root");
+  if (modal && modal.children.length) return modal;
+  const drawer = $("#drawer-root");
+  if (drawer && drawer.children.length) return drawer;
+  return null;
+}
+
+function visibleFocusables(root) {
+  return [...root.querySelectorAll(FOCUSABLE)].filter((node) => node.offsetWidth || node.offsetHeight || node.getClientRects().length);
+}
+
+function rememberFocus() {
+  focusStack.push(document.activeElement instanceof HTMLElement ? document.activeElement : null);
+}
+
+function restoreFocus() {
+  const node = focusStack.pop();
+  if (node && node.isConnected && typeof node.focus === "function") node.focus();
+}
+
+function focusDialog(root) {
+  const panel = root.querySelector('[role="dialog"]') || root;
+  const body = panel.querySelector(".modal-body, .drawer-body") || panel;
+  const nodes = visibleFocusables(body);
+  const first = panel.querySelector("[data-autofocus]") || nodes[0] || panel;
+  if (!panel.hasAttribute("tabindex")) panel.setAttribute("tabindex", "-1");
+  first.focus();
+}
+
+function trapDialogFocus(event) {
+  if (event.key !== "Tab") return;
+  const root = dialogRoot();
+  if (!root) return;
+  const nodes = visibleFocusables(root);
+  if (!nodes.length) return;
+  const first = nodes[0];
+  const last = nodes[nodes.length - 1];
+  if (event.shiftKey && (document.activeElement === first || !root.contains(document.activeElement))) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 function openDrawer(title, sub, body, footer) {
+  rememberFocus();
   $("#drawer-root").innerHTML = `<div class="drawer">
     <div class="drawer-scrim" data-action="close-drawer"></div>
     <div class="drawer-panel" role="dialog" aria-modal="true" aria-label="${esc(title)}">
@@ -2862,11 +3190,18 @@ function openDrawer(title, sub, body, footer) {
       <div class="drawer-foot">${footer}</div>
     </div>
   </div>`;
+  focusDialog($("#drawer-root"));
 }
 
-function closeDrawer() { $("#drawer-root").replaceChildren(); }
+function closeDrawer() {
+  const root = $("#drawer-root");
+  if (!root || !root.children.length) return;
+  root.replaceChildren();
+  restoreFocus();
+}
 
 function openModal(title, body, footer) {
+  rememberFocus();
   $("#modal-root").innerHTML = `<div class="modal">
     <div class="modal-scrim" data-action="close-modal"></div>
     <div class="modal-panel" role="dialog" aria-modal="true" aria-label="${esc(title)}">
@@ -2875,9 +3210,15 @@ function openModal(title, body, footer) {
       <div class="modal-foot">${footer}</div>
     </div>
   </div>`;
+  focusDialog($("#modal-root"));
 }
 
-function closeModal() { $("#modal-root").replaceChildren(); }
+function closeModal() {
+  const root = $("#modal-root");
+  if (!root || !root.children.length) return;
+  root.replaceChildren();
+  restoreFocus();
+}
 
 function toggleBlocks(selector, attribute, value) {
   for (const node of $$(selector)) node.hidden = node.dataset[attribute] !== value;
@@ -3491,6 +3832,29 @@ async function onboardingAction(action, goOverview = false) {
   }
 }
 
+// 「继续第 N 步」要先恢复引导，再跳到下一步的真实入口，而不是停留在原地。
+async function resumeOnboarding() {
+  try {
+    state.onboarding = await api(`/spaces/${state.space.id}/onboarding`, { method: "PATCH", body: { action: "resume" } });
+  } catch (err) {
+    showApiError(err);
+    return;
+  }
+  toast("已恢复引导，继续下一步", "ok");
+  const next = ((state.onboarding && state.onboarding.steps) || []).find((step) => !step.done);
+  if (!next) {
+    renderCurrent();
+    return;
+  }
+  if (next.href) {
+    navigate(next.href);
+    return;
+  }
+  const action = stepAction(next.key);
+  if (action.href) navigate(action.href);
+  else await handleAction(action.action, null);
+}
+
 async function createDemo() {
   if (state.demoBusy) return;
   state.demoBusy = true;
@@ -3646,11 +4010,27 @@ function parseArgs(raw) {
   return out;
 }
 
+const ROLE_DESCRIPTIONS = {
+  owner: "空间所有者：全部权限，负责转让与删除空间",
+  admin: "运营：构建、部署与共享凭证，不能邀请/改成员",
+  member: "成员：创建项目、构建、部署，可管理自己的 private 凭证",
+  viewer: "只读：查看项目、构建、部署与审计，不能写操作",
+};
+
+// owner 不出现在可邀请/可分配角色里；默认选中 member 而不是 admin。
 function roleOptions(selectedID = "") {
-  return state.roles
-    .filter((role) => role.name !== "owner")
-    .map((role) => `<option value="${esc(role.id)}" ${role.id === selectedID ? "selected" : ""}>${esc(role.name)}${role.is_system ? "" : "（自定义）"}</option>`)
+  const roles = state.roles.filter((role) => role.name !== "owner");
+  const fallback = roles.find((role) => role.name === "member") || roles.find((role) => !role.is_system) || roles[0];
+  const picked = roles.some((role) => role.id === selectedID) ? selectedID : fallback ? fallback.id : "";
+  return roles
+    .map((role) => `<option value="${esc(role.id)}" ${role.id === picked ? "selected" : ""}>${esc(role.name)} · ${esc(role.description || ROLE_DESCRIPTIONS[role.name] || "自定义角色")}</option>`)
     .join("");
+}
+
+function roleOptionHints() {
+  const roles = state.roles.filter((role) => role.name !== "owner");
+  if (!roles.length) return "";
+  return `<p class="hint">可邀请角色：${roles.map((role) => `<b>${esc(role.name)}</b> ${esc(ROLE_DESCRIPTIONS[role.name] || role.description || "自定义角色")}`).join("；")}</p>`;
 }
 
 function openMemberModal() {
@@ -3658,6 +4038,7 @@ function openMemberModal() {
     <form id="member-form" data-form="member" class="stack-form">
       <label class="field">邮箱<input name="email" type="email" placeholder="member@example.com" autocomplete="off" required></label>
       <label class="field">角色<select name="role_id" required>${roleOptions("")}</select></label>
+      ${roleOptionHints()}
       <p class="hint">已注册邮箱会直接加入空间；未注册邮箱会创建 72 小时有效、单次使用的邀请。owner 唯一，不能通过邀请或添加变更。</p>
     </form>`, `
     <button class="btn" type="button" data-action="close-modal">取消</button>
@@ -4145,6 +4526,14 @@ async function wizardConfirm(button) {
     toast("请先生成 AppSpec", "warn");
     return;
   }
+  const wizardProject = projectOf(wizard.projectId);
+  if (wizardProject && !wizardProject.target_id) {
+    wizard.step = 1;
+    wizard.error = "部署前置检查未通过：项目未绑定 K3s target，请先补齐再确认。";
+    toast("项目未绑定 K3s target，无法生成 DeployPlan", "err");
+    renderCurrent();
+    return;
+  }
   setBusy(button, true);
   try {
     if (!(await saveWizardSpec(false))) {
@@ -4361,8 +4750,15 @@ async function refreshCurrent() {
   cleanupView();
   try {
     await loadBase();
+    await reloadSpaceIdentity();
   } catch (err) {
     toast(err.message, "err");
+  }
+  const required = requiredPermission(current);
+  if (required && required !== "__platform_admin__" && !can(required)) {
+    toast("权限已变化，已按最新角色重建导航", "warn");
+    await route();
+    return;
   }
   try {
     if (current.name === "overview") {
@@ -4427,7 +4823,7 @@ async function handleAction(action, element) {
     case "copy-diag": await copyDiagnostics(); break;
     case "start-skip": await onboardingAction("skip", true); break;
     case "start-complete": await onboardingAction("complete"); break;
-    case "start-resume": await onboardingAction("resume"); break;
+    case "start-resume": await resumeOnboarding(); break;
     case "start-reload": await loadOnboarding(); renderCurrent(); break;
     case "start-project": openProjectDrawer(); break;
     case "start-build": await startBuild(); break;
@@ -4540,6 +4936,7 @@ async function onSubmit(event) {
     else if (kind === "member") await submitMember(form);
     else if (kind === "role") await submitRole(form);
     else if (kind === "space") await submitSpace(form);
+    else if (kind === "transfer") await submitTransfer(form);
     else if (kind === "self-plan") await submitSelfPlan(form);
     else if (kind === "self-confirm") await submitSelfConfirm(form);
     else if (kind === "system-settings") await submitSystemSettings(form);
@@ -4631,6 +5028,10 @@ async function onChange(event) {
 }
 
 function onKeydown(event) {
+  if (event.key === "Tab") {
+    trapDialogFocus(event);
+    return;
+  }
   if (event.key !== "Escape") return;
   if ($("#modal-root").children.length) {
     closeModal();
@@ -4828,7 +5229,7 @@ async function enterConsole(spaceID) {
     const target = state.spaces.find((item) => item.id === spaceID);
     if (target) await selectSpace(target);
   }
-  if (location.hash.startsWith("#/invite/")) history.replaceState(null, "", "#/overview");
+  if (location.hash.startsWith("#/invite/")) history.replaceState(null, "", landingHash());
   await route();
 }
 

@@ -5,7 +5,7 @@
   --ink: #0b1220;
   --text: #1e293b;
   --muted: #64748b;
-  --faint: #94a3b8;
+  --faint: #5f6b7d;
   --line: #e6eaf3;
   --line-2: #eef1f7;
   --bg: #f5f7fb;
@@ -231,7 +231,7 @@ button.primary[disabled]:hover, button[type="submit"][disabled]:hover { backgrou
 .step.done .num { background: var(--ok); color: #fff; }
 .step-line { width: 18px; height: 1px; background: var(--line); flex: none; }
 .wizard-footer {
-  position: sticky; bottom: 0; z-index: 20; margin: 18px -26px -72px; padding: 12px 26px;
+  position: sticky; bottom: 0; z-index: 45; margin: 18px -26px -72px; padding: 12px 26px;
   background: rgba(255, 255, 255, .96); border-top: 1px solid var(--line); backdrop-filter: blur(8px);
   display: flex; align-items: center; gap: 9px; flex-wrap: wrap;
 }
@@ -461,6 +461,8 @@ details.advanced .advanced-body { padding: 2px 0 12px; }
   textarea { font-size: 13px; }
   .modal-panel { width: 100%; }
   .toasts { left: 12px; right: 12px; max-width: none; }
+  /* 390 顶栏优先保证空间选择、帮助与退出可见，状态徽章收纳。 */
+  #health, #version { display: none !important; }
 }
 
 /* ---------- v3 引导层 ---------- */
@@ -484,6 +486,32 @@ details.advanced .advanced-body { padding: 2px 0 12px; }
 @media (max-width: 699px) {
   .help-fab { right: 12px; bottom: 12px; height: 30px; padding: 0 11px; }
 }
+
+/* 部署向导页隐藏帮助浮钮，避免遮挡「确认并部署」；其余页面仍保留帮助入口。 */
+body[data-route="deploy"] .help-fab { display: none; }
+
+/* ---------- 部署前置检查 / 错误恢复 ---------- */
+.preflight-card { border-color: #dbe3f5; }
+.preflight-row { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; border-bottom: 1px solid var(--line-2); }
+.preflight-row:last-of-type { border-bottom: none; }
+.preflight-dot { width: 20px; height: 20px; border-radius: 50%; flex: none; display: grid; place-items: center; font-size: 11px; font-weight: 700; }
+.preflight-dot.ok { background: var(--ok-soft); color: #087a56; }
+.preflight-dot.warn { background: var(--warn-soft); color: #92400e; }
+.preflight-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+.preflight-main b { font-size: 12.5px; color: var(--ink); }
+.preflight-main span { color: var(--muted); }
+.preflight-action { flex: none; display: flex; align-items: center; gap: 6px; }
+.preflight-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding-top: 12px; margin-top: 4px; border-top: 1px solid var(--line-2); }
+.preflight-reason { font-size: 11.5px; color: #92400e; line-height: 1.6; }
+.preflight-inline { border: 1px solid var(--line); border-radius: 10px; background: #fbfcff; padding: 2px 12px; margin-bottom: 12px; }
+.start-blocked { margin-top: 10px; font-size: 11.5px; color: #fcd34d; line-height: 1.6; }
+.error-notice { display: flex; flex-direction: column; gap: 6px; }
+.error-head { font-size: 12.5px; }
+.error-detail { font-size: 12px; color: #7f1d1d; }
+.error-help { font-size: 11.5px; }
+.error-help summary { cursor: pointer; color: var(--brand); font-weight: 600; }
+.error-help ol { margin: 6px 0 0 18px; }
+.error-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
 
 .start-hero {
   position: relative; overflow: hidden; border-radius: 18px; padding: 26px 28px; color: #e2e8f0;
