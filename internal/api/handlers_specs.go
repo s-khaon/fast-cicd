@@ -17,6 +17,7 @@ import (
 
 	"github.com/fast-cicd/fast-cicd/internal/ai"
 	"github.com/fast-cicd/fast-cicd/internal/appspec"
+	"github.com/fast-cicd/fast-cicd/internal/authz"
 	"github.com/fast-cicd/fast-cicd/internal/model"
 	"github.com/fast-cicd/fast-cicd/internal/store"
 )
@@ -78,7 +79,7 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	files, err := s.readSpecEvidence(r.Context(), project, sc, build)
+	files, err := s.readSpecEvidence(r.Context(), project, sc, build, userFrom(r.Context()))
 	if err != nil {
 		s.writeSourceError(w, r, err)
 		return
@@ -96,7 +97,7 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 	}
 	facts := appspec.ExtractFacts(files, appspec.Options{
 		DockerfilePath:  project.DockerfilePath,
-		AppName:         slugify(project.Name),
+		AppName:         projectAppName(project),
 		BaseDomain:      baseDomain,
 		TargetNamespace: namespace,
 		Quota:           quota,
@@ -112,7 +113,7 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 	evidence := baseline.Evidence
 	evidence.PromptVersion = specPromptVersion
 
-	provider, providerErr := s.selectAIProvider(req.AIProvider)
+	provider, aiTimeout, providerErr := s.selectAIProvider(r.Context(), req.AIProvider)
 	fallback := false
 	adopted := []string{}
 	switch {
@@ -129,7 +130,7 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 		evidence.Model = provider.Model()
 		missing := ai.MissingFields(spec, evidence)
 		if len(missing) > 0 {
-			ctx, cancel := context.WithTimeout(r.Context(), s.cfg.AITimeout)
+			ctx, cancel := context.WithTimeout(r.Context(), aiTimeout)
 			resp, aiErr := provider.Complete(ctx, ai.Request{Facts: facts, Skeleton: spec, Missing: missing})
 			cancel()
 			if aiErr != nil {
@@ -153,6 +154,8 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 	evidence.AIFallback = fallback
 	evidence.FillRate = appspec.FillRate(spec, evidence)
 	spec.SchemaVersion = appspec.SchemaVersion
+	// 应用名由项目决定，AI 与用户都不能改写；部署与回滚按项目归属同一工作负载。
+	spec.App.Name = projectAppName(project)
 
 	allowedDigests, err := s.projectDigests(r.Context(), project.ID, artifact)
 	if err != nil {
@@ -267,8 +270,8 @@ func (s *Server) resolveSpecBuild(ctx context.Context, project model.Project, bu
 }
 
 // readSpecEvidence 从只读快照中提取 Dockerfile / 清单 / .env.example 等证据，不落盘。
-func (s *Server) readSpecEvidence(ctx context.Context, project model.Project, sc model.SourceConnection, build model.Build) (map[string][]byte, error) {
-	provider, err := s.projectSource(ctx, project, sc)
+func (s *Server) readSpecEvidence(ctx context.Context, project model.Project, sc model.SourceConnection, build model.Build, user *model.User) (map[string][]byte, error) {
+	provider, err := s.projectSource(ctx, project, sc, user)
 	if err != nil {
 		return nil, err
 	}
@@ -336,26 +339,46 @@ func (s *Server) existingHosts(ctx context.Context, project model.Project, targe
 	return s.store.ListPlanHosts(ctx, project.SpaceID, target.ID, target.Namespace, project.ID)
 }
 
-func (s *Server) selectAIProvider(choice string) (ai.Provider, error) {
+// selectAIProvider 每次请求从系统设置读取 AI 配置，保存后立即生效。
+func (s *Server) selectAIProvider(ctx context.Context, choice string) (ai.Provider, time.Duration, error) {
+	timeout := s.aiTimeout
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
 	switch strings.ToLower(strings.TrimSpace(choice)) {
-	case "", "auto":
-		return s.aiProvider, nil
-	case "mock", "rules":
-		return &ai.MockProvider{}, nil
-	case "http", "cloud", "openai":
-		if _, ok := s.aiProvider.(*ai.HTTPProvider); !ok {
-			return nil, ai.NewError(ai.CodeNotConfigured, "AI 网关未配置，当前仅支持内置规则 Provider")
+	case "", "auto", "http", "cloud", "openai":
+		if s.aiProvider != nil {
+			return s.aiProvider, timeout, nil
 		}
-		return s.aiProvider, nil
+		cfg, err := s.settings.AIConfig(ctx)
+		if err != nil {
+			return nil, timeout, ai.NewError(ai.CodeNotConfigured, "读取 AI 设置失败")
+		}
+		if cfg.Timeout > 0 {
+			timeout = cfg.Timeout
+		}
+		cfg.HTTPClient = s.controlPlaneHTTPClient(timeout)
+		provider := s.aiFactory(cfg)
+		switch strings.ToLower(strings.TrimSpace(choice)) {
+		case "auto", "":
+			return provider, timeout, nil
+		default:
+			if _, ok := provider.(*ai.MockProvider); ok {
+				return nil, timeout, ai.NewError(ai.CodeNotConfigured, "AI 网关未配置，当前仅支持内置规则 Provider")
+			}
+			return provider, timeout, nil
+		}
+	case "mock", "rules":
+		return &ai.MockProvider{}, timeout, nil
 	case "none", "disabled":
-		return nil, nil
+		return nil, timeout, nil
 	default:
-		return nil, ai.NewError(ai.CodeNotConfigured, "未知的 ai_provider，可选 auto/mock/http/none")
+		return nil, timeout, ai.NewError(ai.CodeNotConfigured, "未知的 ai_provider，可选 auto/mock/http/none")
 	}
 }
 
 func (s *Server) handleGetSpec(w http.ResponseWriter, r *http.Request) {
-	spec, project, _, ok := s.authorizeSpec(w, r, model.RoleViewer)
+	spec, project, _, ok := s.authorizeSpec(w, r, authz.DeploymentRead, "spec.read")
 	if !ok {
 		return
 	}
@@ -366,7 +389,7 @@ func (s *Server) handleGetSpec(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePatchSpec(w http.ResponseWriter, r *http.Request) {
-	spec, project, user, ok := s.authorizeSpec(w, r, model.RoleMember)
+	spec, project, user, ok := s.authorizeSpec(w, r, authz.DeploymentCreate, "spec.update")
 	if !ok {
 		return
 	}
@@ -390,6 +413,11 @@ func (s *Server) handlePatchSpec(w http.ResponseWriter, r *http.Request) {
 	var newSpec appspec.AppSpec
 	if err := strictUnmarshal(req.AppSpec, &newSpec); err != nil {
 		writeError(w, r, http.StatusBadRequest, CodeValidation, "app_spec 不是合法 AppSpec: "+err.Error())
+		return
+	}
+	if newSpec.App.Name != projectAppName(project) {
+		writeError(w, r, http.StatusUnprocessableEntity, "APP_NAME_IMMUTABLE",
+			"应用名由项目决定（"+projectAppName(project)+"），不能通过 spec 修改")
 		return
 	}
 	var oldSpec appspec.AppSpec
@@ -483,7 +511,7 @@ func (s *Server) handlePatchSpec(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
-	spec, project, user, ok := s.authorizeSpec(w, r, model.RoleMember)
+	spec, project, user, ok := s.authorizeSpec(w, r, authz.DeploymentConfirm, "spec.confirm")
 	if !ok {
 		return
 	}
@@ -518,6 +546,11 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 	var current appspec.AppSpec
 	if err := json.Unmarshal(spec.AppSpecJSON, &current); err != nil {
 		writeError(w, r, http.StatusConflict, CodeValidation, "spec 无法解析，请重新生成")
+		return
+	}
+	if current.App.Name != projectAppName(project) {
+		writeError(w, r, http.StatusUnprocessableEntity, "APP_NAME_IMMUTABLE",
+			"spec 的应用名（"+current.App.Name+"）与项目应用名（"+projectAppName(project)+"）不一致，请重新生成 spec")
 		return
 	}
 	if v := strings.TrimSpace(req.IngressHost); v != "" && !strings.EqualFold(v, current.Ingress.Host) {
@@ -567,7 +600,7 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 		IngressClass:           target.IngressClass,
 		SpecHash:               spec.AppSpecHash,
 		ImagePullSecret:        imagePullSecret,
-		ProgressDeadlineSecond: int(s.deployTimeout.Seconds()),
+		ProgressDeadlineSecond: int(s.deployTimeoutFor(r.Context()).Seconds()),
 	})
 	if err != nil {
 		s.log.Error("render manifest failed", "spec_id", spec.ID, "error", err)
@@ -583,7 +616,7 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 	}
 	diff := appspec.Diff([]byte(previous), manifest)
 	now := s.now()
-	expiresAt := now.Add(s.planTTL)
+	expiresAt := now.Add(s.planTTLFor(r.Context()))
 	planHash := appspec.ComputePlanHash(appspec.PlanInput{
 		SpecHash:    spec.AppSpecHash,
 		TargetID:    target.ID.String(),
@@ -645,7 +678,7 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request) {
-	plan, spec, project, ok := s.authorizePlan(w, r, model.RoleViewer)
+	plan, spec, project, ok := s.authorizePlan(w, r, authz.DeploymentRead, "plan.read")
 	if !ok {
 		return
 	}
@@ -660,7 +693,7 @@ func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePlanManifest(w http.ResponseWriter, r *http.Request) {
-	plan, _, _, ok := s.authorizePlan(w, r, model.RoleViewer)
+	plan, _, _, ok := s.authorizePlan(w, r, authz.DeploymentRead, "plan.read")
 	if !ok {
 		return
 	}
@@ -670,7 +703,7 @@ func (s *Server) handlePlanManifest(w http.ResponseWriter, r *http.Request) {
 }
 
 // authorizeSpec 解析 spec 所属项目并执行空间角色校验。
-func (s *Server) authorizeSpec(w http.ResponseWriter, r *http.Request, minRole string) (model.DeploymentSpec, model.Project, *model.User, bool) {
+func (s *Server) authorizeSpec(w http.ResponseWriter, r *http.Request, perm, action string) (model.DeploymentSpec, model.Project, *model.User, bool) {
 	specID, err := uuid.Parse(chi.URLParam(r, "spec_id"))
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
@@ -687,7 +720,7 @@ func (s *Server) authorizeSpec(w http.ResponseWriter, r *http.Request, minRole s
 		return model.DeploymentSpec{}, model.Project{}, nil, false
 	}
 	user := userFrom(r.Context())
-	m, err := s.store.GetMembership(r.Context(), spec.SpaceID, user.ID)
+	allowed, err := s.hasSpacePermission(r.Context(), spec.SpaceID, user.ID, perm)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
@@ -696,14 +729,14 @@ func (s *Server) authorizeSpec(w http.ResponseWriter, r *http.Request, minRole s
 		s.writeStoreError(w, r, err)
 		return model.DeploymentSpec{}, model.Project{}, nil, false
 	}
-	if roleRank(m.Role) < roleRank(minRole) {
-		writeError(w, r, http.StatusForbidden, CodeForbidden, "当前角色无权执行该操作")
+	if !allowed {
+		writePermissionForbidden(w, r, action, []string{perm}, "当前角色无权执行该操作")
 		return model.DeploymentSpec{}, model.Project{}, nil, false
 	}
 	return spec, project, user, true
 }
 
-func (s *Server) authorizePlan(w http.ResponseWriter, r *http.Request, minRole string) (model.DeployPlan, model.DeploymentSpec, model.Project, bool) {
+func (s *Server) authorizePlan(w http.ResponseWriter, r *http.Request, perm, action string) (model.DeployPlan, model.DeploymentSpec, model.Project, bool) {
 	hash := strings.TrimSpace(chi.URLParam(r, "plan_hash"))
 	if hash == "" || len(hash) != 64 {
 		writeError(w, r, http.StatusNotFound, CodeNotFound, "plan 不存在")
@@ -725,7 +758,7 @@ func (s *Server) authorizePlan(w http.ResponseWriter, r *http.Request, minRole s
 		return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
 	}
 	user := userFrom(r.Context())
-	m, err := s.store.GetMembership(r.Context(), spec.SpaceID, user.ID)
+	allowed, err := s.hasSpacePermission(r.Context(), spec.SpaceID, user.ID, perm)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
@@ -734,8 +767,8 @@ func (s *Server) authorizePlan(w http.ResponseWriter, r *http.Request, minRole s
 		s.writeStoreError(w, r, err)
 		return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
 	}
-	if roleRank(m.Role) < roleRank(minRole) {
-		writeError(w, r, http.StatusForbidden, CodeForbidden, "当前角色无权执行该操作")
+	if !allowed {
+		writePermissionForbidden(w, r, action, []string{perm}, "当前角色无权执行该操作")
 		return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
 	}
 	return plan, spec, project, true

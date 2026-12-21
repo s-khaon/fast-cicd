@@ -7,13 +7,68 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/fast-cicd/fast-cicd/internal/netguard"
 )
+
+func testSSHCredential(t *testing.T) []byte {
+	t.Helper()
+	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(privateKey, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := ssh.NewPublicKey(privateKey.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]string{
+		"username":    "git",
+		"private_key": string(pem.EncodeToMemory(block)),
+		"host_key":    string(ssh.MarshalAuthorizedKey(pub)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// testGuard 把合成的公网 host 固定到本地 httptest 服务，用于验证真实拨号链路。
+func testGuard(t *testing.T, target string, rules string) *netguard.Validator {
+	t.Helper()
+	parsed, err := netguard.ParseRules(rules)
+	if err != nil {
+		t.Fatalf("ParseRules: %v", err)
+	}
+	addr := netip.MustParseAddr("198.51.100.10")
+	return netguard.New(parsed,
+		netguard.WithResolver(func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{addr}, nil
+		}),
+		netguard.WithDial(func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var dialer net.Dialer
+			return dialer.DialContext(ctx, network, target)
+		}),
+		netguard.WithTLSConfig(&tls.Config{InsecureSkipVerify: true}))
+}
 
 func tarGz(t *testing.T, files map[string]string) []byte {
 	t.Helper()
@@ -39,7 +94,7 @@ func tarGz(t *testing.T, files map[string]string) []byte {
 
 func TestGitHubProvider(t *testing.T) {
 	archive := tarGz(t, map[string]string{"acme-main/Dockerfile": "FROM scratch\n"})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test-token" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -64,7 +119,8 @@ func TestGitHubProvider(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p, err := New(Config{Kind: "github", Endpoint: srv.URL, RepoRef: "acme/app", Credential: []byte(`{"token":"test-token"}`)})
+	p, err := New(Config{Kind: "github", Endpoint: "https://api.github.com", RepoRef: "acme/app",
+		Credential: []byte(`{"token":"test-token"}`), Validator: testGuard(t, srv.Listener.Addr().String(), "")})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -100,11 +156,12 @@ func TestGitHubProvider(t *testing.T) {
 }
 
 func TestGitHubProviderAuthError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad credentials", http.StatusUnauthorized)
 	}))
 	defer srv.Close()
-	p, err := New(Config{Kind: "github", Endpoint: srv.URL, RepoRef: "acme/app", Credential: []byte(`{"token":"bad"}`)})
+	p, err := New(Config{Kind: "github", Endpoint: "https://api.github.com", RepoRef: "acme/app",
+		Credential: []byte(`{"token":"bad"}`), Validator: testGuard(t, srv.Listener.Addr().String(), "")})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -159,7 +216,8 @@ func TestGitLabProvider(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p, err := New(Config{Kind: "gitlab", Endpoint: srv.URL, RepoRef: "group/app", Credential: []byte(`{"token":"pat"}`)})
+	p, err := New(Config{Kind: "gitlab", Endpoint: "http://gitlab.test", RepoRef: "group/app",
+		Credential: []byte(`{"token":"pat"}`), Validator: testGuard(t, srv.Listener.Addr().String(), "gitlab.test:80")})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -199,6 +257,110 @@ func TestGitLabRequiresEndpointAndToken(t *testing.T) {
 	}); err == nil {
 		t.Fatal("cleartext GitLab endpoint should be rejected")
 	}
+}
+
+func requireSourceCode(t *testing.T, err error, code string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected %s, got nil", code)
+	}
+	if got := AsError(err); got.Code != code {
+		t.Fatalf("code = %s, want %s (%v)", got.Code, code, err)
+	}
+}
+
+func TestGitLabOutboundPolicy(t *testing.T) {
+	cred := []byte(`{"token":"pat"}`)
+	// 元数据地址永远拒绝，即使调用方显式提供 endpoint。
+	_, err := New(Config{Kind: "gitlab", Endpoint: "http://169.254.169.254", RepoRef: "g/a", Credential: cred})
+	requireSourceCode(t, err, CodeOutboundDenied)
+
+	// http 默认拒绝，必须命中白名单。
+	private := netguard.New(nil, netguard.WithResolver(func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.AddrFrom4([4]byte{10, 1, 2, 3})}, nil
+	}))
+	_, err = New(Config{Kind: "gitlab", Endpoint: "http://gitlab.internal.example.com", RepoRef: "g/a",
+		Credential: cred, Validator: private})
+	requireSourceCode(t, err, CodeOutboundDenied)
+
+	// 私网 + HTTP 显式加入白名单后允许（仍不会放行环回/元数据）。
+	allowed, rulesErr := netguard.ParseRules("gitlab.internal.example.com:80")
+	if rulesErr != nil {
+		t.Fatal(rulesErr)
+	}
+	validator := netguard.New(allowed, netguard.WithResolver(func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.AddrFrom4([4]byte{10, 1, 2, 3})}, nil
+	}))
+	if _, err := New(Config{Kind: "gitlab", Endpoint: "http://gitlab.internal.example.com", RepoRef: "g/a",
+		Credential: cred, Validator: validator}); err != nil {
+		t.Fatalf("whitelisted private http GitLab should pass construction: %v", err)
+	}
+
+	// 白名单也不能放行环回。
+	loopRules, _ := netguard.ParseRules("loop.example.com:443")
+	loop := netguard.New(loopRules, netguard.WithResolver(func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}))
+	_, err = New(Config{Kind: "gitlab", Endpoint: "https://loop.example.com", RepoRef: "g/a",
+		Credential: cred, Validator: loop})
+	requireSourceCode(t, err, CodeOutboundDenied)
+}
+
+func TestGitLabRedirectIsNotFollowed(t *testing.T) {
+	followed := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/followed" {
+			followed = true
+			_, _ = io.WriteString(w, "[]")
+			return
+		}
+		http.Redirect(w, r, "/followed", http.StatusFound)
+	}))
+	defer srv.Close()
+	p, err := New(Config{Kind: "gitlab", Endpoint: "http://gitlab.test", RepoRef: "g/a",
+		Credential: []byte(`{"token":"pat"}`),
+		Validator:  testGuard(t, srv.Listener.Addr().String(), "gitlab.test:80")})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := p.ListRefs(context.Background()); err == nil {
+		t.Fatal("redirect response must not be treated as success")
+	}
+	if followed {
+		t.Fatal("source client must not follow redirects")
+	}
+}
+
+func TestGitLabDialRevalidatesDNSRebinding(t *testing.T) {
+	calls := 0
+	dialed := false
+	validator := netguard.New(nil,
+		netguard.WithResolver(func(context.Context, string) ([]netip.Addr, error) {
+			calls++
+			if calls == 1 {
+				return []netip.Addr{netip.MustParseAddr("198.51.100.10")}, nil
+			}
+			return []netip.Addr{netip.AddrFrom4([4]byte{10, 0, 0, 7})}, nil
+		}),
+		netguard.WithDial(func(context.Context, string, string) (net.Conn, error) {
+			dialed = true
+			return nil, context.DeadlineExceeded
+		}))
+	p, err := New(Config{Kind: "gitlab", Endpoint: "https://gitlab.test", RepoRef: "g/a",
+		Credential: []byte(`{"token":"pat"}`), Validator: validator})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = p.ListRefs(context.Background())
+	requireSourceCode(t, err, CodeOutboundDenied)
+	if dialed {
+		t.Fatal("dial must not run after DNS rebinding is detected")
+	}
+}
+
+func TestSSHOutboundPolicy(t *testing.T) {
+	_, err := New(Config{Kind: "ssh_path", Endpoint: "127.0.0.1:22", Path: "/srv/repo", Credential: testSSHCredential(t)})
+	requireSourceCode(t, err, CodeOutboundDenied)
 }
 
 func TestNewUnknownKind(t *testing.T) {

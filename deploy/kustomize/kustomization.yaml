@@ -13,10 +13,10 @@ resources:
   - runner.yaml
 
 images:
-  - name: ghcr.io/fast-cicd/fast-cicd
-    newTag: v0.1.7
-  - name: ghcr.io/fast-cicd/fast-cicd-runner
-    newTag: v0.1.7
+  - name: ghcr.io/s-khaon/fast-cicd
+    newTag: v0.1.9
+  - name: ghcr.io/s-khaon/fast-cicd-runner
+    newTag: v0.1.9
 
 labels:
   - pairs:

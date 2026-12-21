@@ -76,6 +76,12 @@ func (c *KubeCluster) Preflight(ctx context.Context, in PreflightInput) (Preflig
 		}
 		return result, NewError(ErrPreflight, "访问 Kubernetes API 失败")
 	}
+	// 存储预检：只读取 PVC，必须在 apply 之前确认存在且 Bound。
+	for _, claim := range in.PVCs {
+		if _, err := c.GetPVC(ctx, in.Namespace, claim.ClaimName); err != nil {
+			return result, err
+		}
+	}
 	quota, err := c.checkQuota(ctx, in)
 	if err != nil {
 		return result, err
@@ -90,6 +96,38 @@ func (c *KubeCluster) Preflight(ctx context.Context, in PreflightInput) (Preflig
 		}
 	}
 	return result, nil
+}
+
+// GetPVC 只读取目标 namespace 的 PVC 状态，不创建、不修改。
+// 平台只引用已有 PVC：不存在、未 Bound 或无权读取都会在 apply 之前失败。
+func (c *KubeCluster) GetPVC(ctx context.Context, namespace, claimName string) (PVCStatus, error) {
+	claim, err := c.cs.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, claimName, metav1.GetOptions{})
+	if err != nil {
+		switch {
+		case apierrors.IsNotFound(err):
+			return PVCStatus{}, NewError(ErrPVCNotFound,
+				"PVC "+claimName+" 在 namespace "+namespace+" 中不存在，请先 kubectl apply PVC 再引用")
+		case apierrors.IsForbidden(err):
+			return PVCStatus{}, NewError(ErrRBACDenied, "无权读取 PVC "+claimName,
+				"请在 target SA 的 Role 增加 persistentvolumeclaims 的 get（只读）")
+		default:
+			return PVCStatus{}, NewError(ErrPreflight, "读取 PVC "+claimName+" 失败")
+		}
+	}
+	status := PVCStatus{
+		ClaimName: claim.Name,
+		Namespace: claim.Namespace,
+		Phase:     string(claim.Status.Phase),
+		Bound:     claim.Status.Phase == corev1.ClaimBound,
+	}
+	if !status.Bound {
+		phase := status.Phase
+		if phase == "" {
+			phase = "Unknown"
+		}
+		return status, NewError(ErrPVCNotBound, "PVC "+claimName+" 当前状态为 "+phase+"，必须为 Bound 才能部署")
+	}
+	return status, nil
 }
 
 // EnsureImagePullSecret 在目标 namespace 创建/更新 Harbor robot 账号的拉取密钥。

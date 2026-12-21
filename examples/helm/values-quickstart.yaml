@@ -1,16 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # 最小可用安装：内置 PostgreSQL + 内置 Runner + Traefik Ingress。
-# 使用前替换 image.repository 为你的镜像仓库；host 必须是保留域名或你的真实域名。
+# 默认镜像来自公开 GHCR（ghcr.io/s-khaon），安装与拉取无需凭证；
+# 使用自建仓库（如腾讯云 CCR）时替换 image.repository / runner.image.repository。
 
 image:
-  repository: registry.example.com/fast-cicd/fast-cicd
-  tag: "v0.1.7"
+  repository: ghcr.io/s-khaon/fast-cicd
+  tag: "v0.1.9"
 
 runner:
   mode: internal
   image:
-    repository: registry.example.com/fast-cicd/fast-cicd-runner
-    tag: "v0.1.7"
+    repository: ghcr.io/s-khaon/fast-cicd-runner
+    tag: "v0.1.9"
 
 config:
   addr: ":8080"

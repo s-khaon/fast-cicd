@@ -1,0 +1,184 @@
+# SPDX-License-Identifier: Apache-2.0
+{{- $backup := .Values.backup | default dict }}
+{{- $pre := $backup.preUpgrade | default dict }}
+{{- $preEnabled := default false $pre.enabled }}
+{{- $storage := $backup.storage | default dict }}
+{{- $existingClaim := default "" $storage.existingClaim }}
+{{- if or $backup.enabled $preEnabled }}
+{{- if not $existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "fast-cicd.backupPVCName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fast-cicd.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+spec:
+  accessModes:
+    - {{ $storage.accessMode | default "ReadWriteOnce" }}
+  {{- if $storage.storageClassName }}
+  storageClassName: {{ $storage.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $storage.size | default "5Gi" }}
+{{- end }}
+{{- if $backup.enabled }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "fast-cicd.backupCronJobName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fast-cicd.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+spec:
+  schedule: {{ $backup.schedule | default "0 2 * * *" | quote }}
+  suspend: {{ default false $backup.suspend }}
+  concurrencyPolicy: {{ $backup.concurrencyPolicy | default "Forbid" }}
+  startingDeadlineSeconds: {{ default 600 $backup.startingDeadlineSeconds }}
+  successfulJobsHistoryLimit: {{ default 3 $backup.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ default 3 $backup.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: {{ default 1 $backup.backoffLimit }}
+      activeDeadlineSeconds: {{ default 3600 $backup.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            {{- include "fast-cicd.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: backup
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            fsGroup: 999
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup
+              image: {{ $backup.image | default "postgres:16-alpine" }}
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "-ec"]
+              args:
+                - |
+{{ include "fast-cicd.backupScript" . | nindent 18 }}
+              env:
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "fast-cicd.secretName" . }}
+                      key: database-url
+                - name: BACKUP_RETENTION_DAYS
+                  value: {{ default 7 $backup.retentionDays | quote }}
+                - name: BACKUP_DIR
+                  value: /backup
+                - name: HOME
+                  value: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              resources:
+                {{- toYaml $backup.resources | nindent 16 }}
+              volumeMounts:
+                - name: backup
+                  mountPath: /backup
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: backup
+              persistentVolumeClaim:
+                claimName: {{ default (include "fast-cicd.backupPVCName" .) $existingClaim }}
+            - name: tmp
+              emptyDir: {}
+{{- end }}
+{{- if $preEnabled }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "fast-cicd.preUpgradeJobName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fast-cicd.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+  annotations:
+    # pre-upgrade hook 在 Helm 更新工作负载之前执行；Job 失败会中止本次 upgrade。
+    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ default 0 $pre.backoffLimit }}
+  activeDeadlineSeconds: {{ default 900 $pre.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "fast-cicd.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: backup
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pre-upgrade-backup
+          image: {{ $backup.image | default "postgres:16-alpine" }}
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+{{ include "fast-cicd.backupScript" . | nindent 14 }}
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "fast-cicd.secretName" . }}
+                  key: database-url
+            - name: BACKUP_RETENTION_DAYS
+              value: {{ default 7 $backup.retentionDays | quote }}
+            - name: BACKUP_DIR
+              value: /backup
+            - name: HOME
+              value: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml $backup.resources | nindent 12 }}
+          volumeMounts:
+            - name: backup
+              mountPath: /backup
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: backup
+          persistentVolumeClaim:
+            claimName: {{ default (include "fast-cicd.backupPVCName" .) $existingClaim }}
+        - name: tmp
+          emptyDir: {}
+{{- end }}
+{{- end }}

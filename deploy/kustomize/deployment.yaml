@@ -36,7 +36,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: migrate
-          image: ghcr.io/fast-cicd/fast-cicd:v0.1.7
+          image: ghcr.io/s-khaon/fast-cicd:v0.1.9
           command: ["/fast-cicd", "migrate"]
           env: &appEnv
             - name: FAST_CICD_DATABASE_URL
@@ -83,7 +83,7 @@ spec:
               memory: 256Mi
       containers:
         - name: control-plane
-          image: ghcr.io/fast-cicd/fast-cicd:v0.1.7
+          image: ghcr.io/s-khaon/fast-cicd:v0.1.9
           command: ["/fast-cicd"]
           args: ["serve"]
           ports:

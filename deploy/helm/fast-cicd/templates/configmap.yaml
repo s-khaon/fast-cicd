@@ -7,6 +7,18 @@ metadata:
   labels:
     {{- include "fast-cicd.labels" . | nindent 4 }}
 data:
+{{- $smtp := .Values.config.smtp | default dict }}
+{{- $proxy := .Values.proxy | default dict }}
+{{- $noProxy := $proxy.noProxy }}
+{{- if not $noProxy }}
+{{- $noProxy = printf "localhost,127.0.0.1,.svc,.cluster.local,kubernetes.default.svc,%s,%s-postgres" (include "fast-cicd.fullname" .) (include "fast-cicd.fullname" .) }}
+{{- end }}
+  HTTP_PROXY: {{ $proxy.httpProxy | default "" | quote }}
+  HTTPS_PROXY: {{ $proxy.httpsProxy | default "" | quote }}
+  NO_PROXY: {{ $noProxy | quote }}
+  http_proxy: {{ $proxy.httpProxy | default "" | quote }}
+  https_proxy: {{ $proxy.httpsProxy | default "" | quote }}
+  no_proxy: {{ $noProxy | quote }}
   FAST_CICD_ADDR: {{ .Values.config.addr | quote }}
   FAST_CICD_LOG_LEVEL: {{ .Values.config.logLevel | quote }}
   FAST_CICD_COOKIE_SECURE: {{ .Values.config.cookieSecure | quote }}
@@ -22,6 +34,20 @@ data:
   FAST_CICD_DEPLOY_TIMEOUT: {{ .Values.config.deployTimeout | quote }}
   FAST_CICD_DEPLOY_POLL: {{ .Values.config.deployPoll | quote }}
   FAST_CICD_DEPLOY_DRY_RUN: {{ .Values.config.deployDryRun | quote }}
+  FAST_CICD_PUBLIC_URL: {{ .Values.config.publicURL | default "" | quote }}
+  # 以下 SMTP/AI 字段是首次安装种子；页面系统配置保存后数据库优先。
+  FAST_CICD_SMTP_ENABLED: {{ if hasKey $smtp "enabled" }}{{ $smtp.enabled | quote }}{{ else }}"true"{{ end }}
+  FAST_CICD_SMTP_HOST: {{ $smtp.host | default "" | quote }}
+  FAST_CICD_SMTP_PORT: {{ $smtp.port | default 587 | quote }}
+  FAST_CICD_SMTP_USERNAME: {{ $smtp.username | default "" | quote }}
+  FAST_CICD_SMTP_FROM: {{ $smtp.from | default "" | quote }}
+  FAST_CICD_SMTP_TLS: {{ if hasKey $smtp "tls" }}{{ $smtp.tls | quote }}{{ else }}"true"{{ end }}
+  # 安全项：首次安装种子；页面「系统配置 → 安全」保存后数据库优先。
+  FAST_CICD_ALLOWED_OUTBOUND_HOSTS: {{ .Values.config.allowedOutboundHosts | default "" | quote }}
+  FAST_CICD_TRUSTED_PROXIES: {{ .Values.config.trustedProxies | default "" | quote }}
+  FAST_CICD_LOGIN_MAX_FAILURES: {{ .Values.config.loginMaxFailures | default 5 | quote }}
+  FAST_CICD_LOGIN_WINDOW: {{ .Values.config.loginWindow | default "1m" | quote }}
+  FAST_CICD_LOGIN_LOCKOUT: {{ .Values.config.loginLockout | default "15m" | quote }}
 {{- $lite := include "fast-cicd.selfLite" . | fromYaml }}
 {{- if $lite.enabled }}
   FAST_CICD_SELF_LITE_ENABLED: "true"

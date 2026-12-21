@@ -1,4 +1,4 @@
-# 在 K3s 上安装 fast-cicd（v0.1.7）
+# 在 K3s 上安装 fast-cicd（v0.1.9）
 
 ## 前置条件
 
@@ -18,18 +18,21 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 
 ### 镜像准备
 
-当前仓库未发布公共镜像。请先构建并推送控制面与 Runner（构建镜像可使用 Docker/BuildKit，安装本身不需要 Docker）：
+控制面与 Runner 默认使用公开 GHCR 镜像（`ghcr.io/s-khaon/fast-cicd`、`ghcr.io/s-khaon/fast-cicd-runner`），
+无法访问 GHCR 或需要自建仓库（如腾讯云 CCR）时，先构建并推送自有镜像，再用
+`--set image.repository` / `--set runner.image.repository` 覆盖（构建镜像可使用 Docker/BuildKit，安装本身不需要 Docker）：
 
 ```bash
-docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.7 .
-docker push registry.example.com/fast-cicd/fast-cicd:v0.1.7
-docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:v0.1.7 .
-docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.7
+docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.9 .
+docker push registry.example.com/fast-cicd/fast-cicd:v0.1.9
+docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:v0.1.9 .
+docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.9
 ```
 
 内网环境可提前在节点 `crictl pull`，或在 K3s 配置 registry mirror。
 
 ```bash
+# 访问公开 GHCR 时可省略 image.repository / runner.image.repository
 helm install fast-cicd ./deploy/helm/fast-cicd \
   --namespace fast-cicd --create-namespace \
   --set ingress.host=fast-cicd.example.com \
@@ -54,21 +57,37 @@ helm install fast-cicd ./deploy/helm/fast-cicd \
 | `ingress.className` | `traefik` | K3s 默认 IngressClass |
 | `ingress.host` | `fast-cicd.example.com` | 必须替换 |
 | `ingress.tls.enabled` | `false` | 启用后需提供 `ingress.tls.secretName` |
-| `config.cookieSecure` | `true` | 启用 TLS 时保持 true；纯 HTTP 调试改为 false |
+| `image.repository` | `ghcr.io/s-khaon/fast-cicd` | 控制面镜像仓库；内网/CCR 用 `--set image.repository=...` 覆盖 |
+| `image.tag` | `v0.1.9`（取 `v<appVersion>`） | 留空即默认 `v0.1.9`，与 release 推送的 `vX.Y.Z` 一致；自定义版本时显式覆盖 |
+| `runner.image.repository` | `ghcr.io/s-khaon/fast-cicd-runner` | Runner 镜像仓库；内网/CCR 用 `--set runner.image.repository=...` 覆盖 |
+| `runner.image.tag` | `v0.1.9`（取 `v<appVersion>`） | 与控制面一致，留空即默认 `v0.1.9`；自定义版本时显式覆盖 |
+| `config.cookieSecure` | `true` | 生产保持 true 并配置 TLS；本地 HTTP 调试必须显式 `--set config.cookieSecure=false`（仅调试） |
 | `config.bootstrapEmail` | `admin@example.com` | 初始管理员邮箱 |
 | `secrets.bootstrapPassword` | 自动生成 | 也可显式提供（≥12 字符） |
 | `postgres.enabled` | `true` | 使用内置 PostgreSQL |
-| `postgres.storage` | `8Gi` | PVC 大小 |
+| `postgres.storage` | `8Gi` | 内置 PG 的 PVC 大小 |
 | `externalDatabase.url` | 空 | 设置后忽略内置 PostgreSQL |
+| `backup.enabled` | `false` | 创建独立备份 PVC 与 `pg_dump` CronJob；生产建议开启 |
+| `backup.schedule` / `retentionDays` | `0 2 * * *` / `7` | 备份计划（UTC）与 dump/checksum 保留天数 |
+| `backup.storage.size` | `5Gi` | 独立备份 PVC 大小；external 场景也可用 `backup.storage.existingClaim` |
+| `backup.preUpgrade.enabled` | `false` | Helm 升级前备份 hook；失败会阻断 upgrade，生产建议开启 |
 | `runner.mode` | `internal` | `internal` 部署 Runner；`external` 使用集群外 Runner；`disabled` 不部署 |
-| `runner.image.repository` | `ghcr.io/fast-cicd/fast-cicd-runner` | 内网替换为镜像仓库地址 |
-| `runner.env.httpProxy` / `httpsProxy` | 空 | 拉取基础镜像与依赖使用的代理 |
+| `runner.image.repository` | `ghcr.io/s-khaon/fast-cicd-runner` | 内网/CCR 时覆盖为镜像仓库地址 |
+| `replicaCount` | `1` | 生产建议 `2`；2 副本自动启用 PDB（minAvailable 1）与软打散，详见 [operations.md](operations.md) |
+| `proxy.httpProxy` / `httpsProxy` | 空 | **控制面**访问 GitHub/GitLab/AI/SMTP 的出网代理，与 `runner.env` 分离 |
+| `proxy.noProxy` | 自动 | 留空时覆盖 `localhost,127.0.0.1,.svc,.cluster.local,kubernetes.default.svc,<release>,<release>-postgres` |
+| `metrics.enabled` / `metrics.port` | `true` / `9090` | `/metrics` Service 端口 |
+| `metrics.serviceMonitor.enabled` | `false` | 集群已装 Prometheus Operator CRD 时启用 |
+| `runner.env.httpProxy` / `httpsProxy` | 空 | 拉取基础镜像与依赖使用的代理（只影响 Runner） |
 | `runner.env.noProxy` | `localhost,127.0.0.1,.svc,.cluster.local` | 推送 Harbor 时 Runner 会自动追加 registry 主机 |
 | `runner.mirrors` | `{}` | 例：`--set 'runner.mirrors.docker\.io[0]=https://mirror.example.com'` |
 | `runner.insecureRegistry` | `false` | Harbor 自签证书调试用，生产应安装 CA |
 | `config.buildTimeout` | `20m` | 单构建默认超时 |
 | `config.maxSnapshotBytes` | `209715200` | 只读快照上限 |
 | `config.runnerLease` | `10m` | Runner 心跳租约 |
+| `config.allowedOutboundHosts` | 空 | 出站白名单，`host:port` 或 `CIDR:port`；自建 GitLab/SSH 必须加入，详见 [security.md](security.md) |
+| `config.trustedProxies` | 空 | 只有命中该网段的 RemoteAddr 才解析 XFF；按实际 Traefik Pod/节点网段填写，**不要用 `0.0.0.0/0`** |
+| `config.loginMaxFailures` / `loginWindow` / `loginLockout` | `5` / `1m` / `15m` | 登录 IP + 邮箱双维度失败计数与锁定；页面保存后优先 |
 
 使用外部 PostgreSQL：
 
@@ -95,11 +114,18 @@ kubectl -n fast-cicd get secret fast-cicd-app \
   -o jsonpath='{.data.bootstrap-password}' | base64 -d; echo
 ```
 
-浏览器打开 Ingress 地址，使用初始管理员登录；或：
+浏览器打开 Ingress 地址，使用初始管理员登录；**安装后必须验证登录成功**（`smoke.sh` 会检查
+`/healthz`、`/readyz`、登录、`/me` 与 `/spaces`，失败即非零退出）：
 
 ```bash
+# 生产：Ingress 已配置 TLS（config.cookieSecure=true）
+EMAIL=admin@example.com PASSWORD='<初始密码>' \
+  BASE_URL=https://fast-cicd.example.com bash scripts/smoke.sh
+
+# 本地 HTTP 调试：先 --set config.cookieSecure=false 再端口转发（仅调试，禁止用于生产）
 kubectl -n fast-cicd port-forward svc/fast-cicd 8080:80
-EMAIL=admin@example.com PASSWORD='<初始密码>' bash scripts/smoke.sh
+EMAIL=admin@example.com PASSWORD='<初始密码>' \
+  BASE_URL=http://127.0.0.1:8080 bash scripts/smoke.sh
 ```
 
 ### 升级
@@ -114,8 +140,11 @@ helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd --reuse-values
 `--set selfManagement.lite.enabled=false` 或改用完整显式参数。
 
 升级会复用已有 Secret，不会轮换主密钥、Runner 令牌与初始密码；initContainer 自动执行全部迁移。
+**升级前必须备份并校验**：可开启 chart 的 `backup.enabled` 与 `backup.preUpgrade.enabled`，
+完整步骤、owner/`0011` 检查与失败恢复见 [升级与回滚 runbook](upgrade-rollback.md)。
+Helm 回滚不会回滚数据库。
 
-平台镜像自升级（P1-lite）是可选能力：`--set selfManagement.lite.enabled=true`，`repository` 可留空（从当前 `control-plane` 镜像推导）或显式设为同源仓库（跨仓库会被拒绝）。私有仓库需配置 `imagePullSecrets`，chart 会挂到 upgrader SA。它只换 `migrate` 与 `control-plane` 的 image，不改结构；**0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.7；0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。注意 **Helm 升级会覆盖镜像**，升级后需重新应用期望 digest。详见 [quickstart](quickstart.md#平台镜像自升级p1-lite)。
+平台镜像自升级（P1-lite）是可选能力：`--set selfManagement.lite.enabled=true`，`repository` 可留空（从当前 `control-plane` 镜像推导）或显式设为同源仓库（跨仓库会被拒绝）。私有仓库需配置 `imagePullSecrets`，chart 会挂到 upgrader SA。它只换 `migrate` 与 `control-plane` 的 image，不改结构；**0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.9；0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。注意 **Helm 升级会覆盖镜像**，升级后需重新应用期望 digest。详见 [quickstart](quickstart.md#平台镜像自升级p1-lite)。
 
 ### 卸载
 
@@ -156,7 +185,7 @@ docker run --rm --security-opt seccomp=unconfined \
   -e FAST_CICD_CONTROL_PLANE_URL -e FAST_CICD_RUNNER_TOKEN -e FAST_CICD_RUNNER_ID \
   -e HTTPS_PROXY -e NO_PROXY \
   -v /var/lib/fast-cicd-runner:/tmp/fast-cicd-runner \
-  registry.example.com/fast-cicd/fast-cicd-runner:v0.1.7
+  registry.example.com/fast-cicd/fast-cicd-runner:v0.1.9
 ```
 
 Runner 只需要能访问控制面与 Harbor；源码由控制面流式推送，不需要访问 GitHub/GitLab（SSH 路径除外）。

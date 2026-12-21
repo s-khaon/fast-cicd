@@ -176,6 +176,9 @@ func Validate(in ValidationInput) ValidationResult {
 	for _, problem := range scanForbidden(raw) {
 		add(problem.Field, problem.Code, problem.Message, SeverityError)
 	}
+	for _, problem := range scanVolumePolicy(raw) {
+		add(problem.Field, problem.Code, problem.Message, SeverityError)
+	}
 
 	// 8. 环境变量：明文与 secretRef 互斥，且不得出现空 secretRef。
 	for i, env := range in.Spec.Env {
@@ -326,6 +329,66 @@ func scanForbidden(raw json.RawMessage) []Issue {
 		}
 	}
 	walk("", root)
+	return issues
+}
+
+// scanVolumePolicy 扫描原始 JSON：volumes 只允许 PVC 来源，挂载不能直接写 claim_name。
+// 这些字段不在结构体中，用原始 JSON 拦截可给出明确错误码，而不是笼统的反序列化失败。
+func scanVolumePolicy(raw json.RawMessage) []Issue {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return nil
+	}
+	issues := []Issue{}
+	if body, ok := root["volumes"]; ok {
+		var volumes []map[string]json.RawMessage
+		if err := json.Unmarshal(body, &volumes); err == nil {
+			for i, volume := range volumes {
+				for key := range volume {
+					if key == "name" || key == "persistent_volume_claim" {
+						continue
+					}
+					issues = append(issues, Issue{
+						Field:    fmt.Sprintf("volumes[%d].%s", i, key),
+						Code:     CodeVolumeInvalid,
+						Message:  "volumes 只支持 persistentVolumeClaim 来源（不做 hostPath/NFS/emptyDir/secret/configMap）",
+						Severity: SeverityError,
+					})
+				}
+				if pvc, ok := volume["persistent_volume_claim"]; ok {
+					var source map[string]json.RawMessage
+					if err := json.Unmarshal(pvc, &source); err == nil {
+						for key := range source {
+							if key == "claim_name" || key == "read_only" {
+								continue
+							}
+							issues = append(issues, Issue{
+								Field:    fmt.Sprintf("volumes[%d].persistent_volume_claim.%s", i, key),
+								Code:     CodeVolumeInvalid,
+								Message:  "persistent_volume_claim 只支持 claim_name 与 read_only",
+								Severity: SeverityError,
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+	if body, ok := root["volume_mounts"]; ok {
+		var mounts []map[string]json.RawMessage
+		if err := json.Unmarshal(body, &mounts); err == nil {
+			for i, mount := range mounts {
+				if _, ok := mount["claim_name"]; ok {
+					issues = append(issues, Issue{
+						Field:    fmt.Sprintf("volume_mounts[%d].claim_name", i),
+						Code:     CodeVolumeMountInvalid,
+						Message:  "挂载只能通过 name 引用本 AppSpec 的存储卷，不能直接写 claimName",
+						Severity: SeverityError,
+					})
+				}
+			}
+		}
+	}
 	return issues
 }
 

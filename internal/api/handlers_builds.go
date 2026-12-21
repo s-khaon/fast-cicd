@@ -3,8 +3,6 @@
 package api
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	"github.com/fast-cicd/fast-cicd/internal/authz"
 	"github.com/fast-cicd/fast-cicd/internal/model"
 	"github.com/fast-cicd/fast-cicd/internal/store"
 )
@@ -33,7 +32,7 @@ type createBuildRequest struct {
 var buildArgKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
 var secretIDPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`)
 
-func (s *Server) authorizeBuild(w http.ResponseWriter, r *http.Request, minRole string) (model.Build, *model.User, bool) {
+func (s *Server) authorizeBuild(w http.ResponseWriter, r *http.Request, perm, action string) (model.Build, *model.User, bool) {
 	user := userFrom(r.Context())
 	bid, err := uuid.Parse(chi.URLParam(r, "bid"))
 	if err != nil {
@@ -49,7 +48,7 @@ func (s *Server) authorizeBuild(w http.ResponseWriter, r *http.Request, minRole 
 		s.writeStoreError(w, r, err)
 		return model.Build{}, nil, false
 	}
-	m, err := s.store.GetMembership(r.Context(), build.SpaceID, user.ID)
+	allowed, err := s.hasSpacePermission(r.Context(), build.SpaceID, user.ID, perm)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
@@ -58,8 +57,8 @@ func (s *Server) authorizeBuild(w http.ResponseWriter, r *http.Request, minRole 
 		s.writeStoreError(w, r, err)
 		return model.Build{}, nil, false
 	}
-	if roleRank(m.Role) < roleRank(minRole) {
-		writeError(w, r, http.StatusForbidden, CodeForbidden, "当前角色无权执行该操作")
+	if !allowed {
+		writePermissionForbidden(w, r, action, []string{perm}, "当前角色无权执行该操作")
 		return model.Build{}, nil, false
 	}
 	return build, user, true
@@ -97,6 +96,22 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 	if registryID == "" && project.RegistryCredentialID != nil {
 		registryID = project.RegistryCredentialID.String()
 	}
+	if registryID == "" && project.SourceKind == model.SourceDemo {
+		// 示例项目允许 0 配置：自动复用当前用户可用的最新 registry 凭证。
+		if items, err := s.store.ListCredentials(r.Context(), sid); err == nil {
+			user := userFrom(r.Context())
+			for _, item := range items {
+				if item.Type != model.CredentialRegistry || item.RevokedAt != nil {
+					continue
+				}
+				if item.Visibility == "private" && user != nil && item.OwnerUserID != user.ID {
+					continue
+				}
+				registryID = item.ID.String()
+				break
+			}
+		}
+	}
 	if registryID == "" {
 		writeError(w, r, http.StatusBadRequest, CodeValidation, "必须提供 registry_credential_id 或为项目配置镜像仓库凭证")
 		return
@@ -115,7 +130,8 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, CodeValidation, "镜像仓库凭证类型必须是 registry")
 		return
 	}
-	if _, err := parseRegistryCredential(regPlain); err != nil {
+	reg, err := parseRegistryCredential(regPlain)
+	if err != nil {
 		writeError(w, r, http.StatusBadRequest, CodeValidation, err.Error())
 		return
 	}
@@ -169,7 +185,7 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	provider, err := s.projectSource(r.Context(), project, sc)
+	provider, err := s.projectSource(r.Context(), project, sc, userFrom(r.Context()))
 	if err != nil {
 		s.writeKubeError(w, r, err)
 		return
@@ -188,7 +204,7 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 
 	timeoutSeconds := req.TimeoutSeconds
 	if timeoutSeconds == 0 {
-		timeoutSeconds = int(s.buildTimeout.Seconds())
+		timeoutSeconds = int(s.buildTimeoutFor(r.Context()).Seconds())
 	}
 	if timeoutSeconds < 60 || timeoutSeconds > 7200 {
 		writeError(w, r, http.StatusBadRequest, CodeValidation, "timeout_seconds 必须在 60 到 7200 之间")
@@ -203,17 +219,36 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 		Ref:                  ref,
 		CommitSHA:            commit,
 		DockerfilePath:       project.DockerfilePath,
-		SourceCredentialID:   *project.SourceCredentialID,
+		SourceCredentialID:   uuid.Nil,
 		RegistryCredentialID: regCredID,
 		ImageRepository:      imageRepo,
 		BuildArgs:            req.BuildArgs,
 		Secrets:              req.Secrets,
 		TimeoutSeconds:       timeoutSeconds,
 	}
+	if project.SourceCredentialID != nil {
+		config.SourceCredentialID = *project.SourceCredentialID
+	}
 	configJSON, _ := json.Marshal(config)
 	argsJSON, _ := json.Marshal(req.BuildArgs)
-	keySum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%s", sid, pid, commit, project.DockerfilePath)))
-	idempotencyKey := hex.EncodeToString(keySum[:])
+	// 幂等键必须覆盖所有影响镜像内容的输入：构建参数、目标仓库/registry 与仓库凭证。
+	// 同 commit 但参数不同时必须新建构建，否则会复用旧 digest 并部署错误镜像。
+	secretIDs := make([]string, 0, len(req.Secrets))
+	for _, ref := range req.Secrets {
+		secretIDs = append(secretIDs, ref.ID)
+	}
+	idempotencyKey := model.BuildIdempotencyKey(model.BuildKeyInput{
+		SpaceID:              sid.String(),
+		ProjectID:            pid.String(),
+		CommitSHA:            commit,
+		Ref:                  ref,
+		DockerfilePath:       project.DockerfilePath,
+		ImageRegistry:        reg.Registry,
+		ImageRepository:      imageRepo,
+		RegistryCredentialID: regCredID.String(),
+		BuildArgsHash:        model.BuildArgsHash(req.BuildArgs),
+		SecretIDs:            secretIDs,
+	})
 
 	build := model.Build{
 		ID:             uuid.New(),
@@ -241,7 +276,7 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetBuild(w http.ResponseWriter, r *http.Request) {
-	build, _, ok := s.authorizeBuild(w, r, model.RoleViewer)
+	build, _, ok := s.authorizeBuild(w, r, authz.BuildRead, "build.read")
 	if !ok {
 		return
 	}
@@ -265,7 +300,7 @@ func (s *Server) handleGetBuild(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCancelBuild(w http.ResponseWriter, r *http.Request) {
-	build, _, ok := s.authorizeBuild(w, r, model.RoleMember)
+	build, _, ok := s.authorizeBuild(w, r, authz.BuildCancel, "build.cancel")
 	if !ok {
 		return
 	}
@@ -289,7 +324,7 @@ func (s *Server) handleCancelBuild(w http.ResponseWriter, r *http.Request) {
 
 // handleBuildLogs 通过 SSE 回放并持续推送构建日志。
 func (s *Server) handleBuildLogs(w http.ResponseWriter, r *http.Request) {
-	build, _, ok := s.authorizeBuild(w, r, model.RoleViewer)
+	build, _, ok := s.authorizeBuild(w, r, authz.BuildRead, "build.logs")
 	if !ok {
 		return
 	}

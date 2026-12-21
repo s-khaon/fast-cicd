@@ -25,9 +25,11 @@
    kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "fast-cicd.fullname" . }} -c control-plane --tail=50
 
 4. 接入 K3s（只接受 namespace 级 ServiceAccount）
-   请为目标 namespace 创建专用 SA，并只授予 deployments/services/ingresses/configmaps/secrets 的读写权限；
+   请为目标 namespace 创建专用 SA，并只授予 deployments/services/ingresses/configmaps/secrets 的读写权限，
+   以及 persistentvolumeclaims 的 get（只读，用于部署前校验 AppSpec 引用的已有 PVC）；
+   平台不会创建或删除 PVC，有状态应用请先用 kubectl apply 建好 PVC。
    平台会通过 SelfSubjectAccessReview 自检，cluster-admin 或具备节点/namespace 写权限的凭证会被拒绝。
-   详见仓库 docs/security.md。
+   详见仓库 docs/security.md 与 docs/storage.md。
 
 5. 安全提示
    - M0 未提供改密 API；请在安装时通过 secrets.bootstrapPassword 指定强密码，并妥善保管。
@@ -38,7 +40,7 @@
 6. 平台镜像自升级（P1-lite，仅换镜像）
    - 只替换 Deployment 中 migrate 与 control-plane 两个 image，不改副本/资源/Env/探针/Ingress。
    - 结构变更（新增 env/volume/SA/PG 大版本）仍必须用 Helm。
-   - 0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 helm upgrade 到 0.1.4，再在页面升级到 0.1.7；0.1.2 及更早没有 self-upgrade 子命令，同样必须先用 Helm。
+   - 0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 helm upgrade 到 0.1.4，再在页面升级到 0.1.9；0.1.2 及更早没有 self-upgrade 子命令，同样必须先用 Helm。
    - 之后在控制台“设置与审计 → 平台升级”按 digest 自升级。
    - 注意：helm upgrade 会把 image 重置为 chart values；Helm 升级后需重新在页面应用期望 digest。
    - 授权平台管理员（bootstrap 管理员默认已授权）：

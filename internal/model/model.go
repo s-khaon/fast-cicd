@@ -13,9 +13,26 @@ import (
 // 空间成员角色。
 const (
 	RoleOwner  = "owner"
+	RoleAdmin  = "admin"
 	RoleMember = "member"
 	RoleViewer = "viewer"
 )
+
+// 系统角色名称（全局种子，space_id 为空）。
+var SystemRoleNames = []string{RoleOwner, RoleAdmin, RoleMember, RoleViewer}
+
+// Role 对应 role 表；系统角色 SpaceID 为空且不可编辑。
+type Role struct {
+	ID          uuid.UUID  `json:"id"`
+	SpaceID     *uuid.UUID `json:"space_id,omitempty"`
+	Name        string     `json:"name"`
+	Description string     `json:"description"`
+	Permissions []string   `json:"permissions"`
+	IsSystem    bool       `json:"is_system"`
+	CreatedBy   *uuid.UUID `json:"created_by,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+}
 
 // 空间类型。
 const (
@@ -67,16 +84,20 @@ type Space struct {
 // SpaceWithRole 用于「当前用户可见空间」列表。
 type SpaceWithRole struct {
 	Space
-	Role string `json:"role"`
+	Role        string    `json:"role"`
+	RoleID      uuid.UUID `json:"role_id"`
+	Permissions []string  `json:"permissions"`
 }
 
 // Membership 对应 membership 表。
 type Membership struct {
-	ID        uuid.UUID `json:"id"`
-	SpaceID   uuid.UUID `json:"space_id"`
-	UserID    uuid.UUID `json:"user_id"`
-	Role      string    `json:"role"`
-	CreatedAt time.Time `json:"created_at"`
+	ID          uuid.UUID `json:"id"`
+	SpaceID     uuid.UUID `json:"space_id"`
+	UserID      uuid.UUID `json:"user_id"`
+	Role        string    `json:"role"`
+	RoleID      uuid.UUID `json:"role_id"`
+	Permissions []string  `json:"permissions"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // Member 是带用户信息的成员视图。
@@ -85,7 +106,35 @@ type Member struct {
 	Email       string    `json:"email"`
 	DisplayName string    `json:"display_name"`
 	Role        string    `json:"role"`
+	RoleID      uuid.UUID `json:"role_id"`
+	Permissions []string  `json:"permissions"`
 	CreatedAt   time.Time `json:"created_at"`
+}
+
+// 邀请状态（由数据库字段推导，不单独落库）。
+const (
+	InvitationPending  = "pending"
+	InvitationAccepted = "accepted"
+	InvitationExpired  = "expired"
+	InvitationRevoked  = "revoked"
+)
+
+// Invitation 对应 invitation 表。TokenHash 永不序列化到 API。
+type Invitation struct {
+	ID            uuid.UUID  `json:"id"`
+	SpaceID       uuid.UUID  `json:"space_id"`
+	Email         string     `json:"email"`
+	Role          string     `json:"role"`
+	RoleID        uuid.UUID  `json:"role_id"`
+	TokenHash     string     `json:"-"`
+	InvitedBy     uuid.UUID  `json:"invited_by"`
+	InvitedByName string     `json:"invited_by_name,omitempty"`
+	ExpiresAt     time.Time  `json:"expires_at"`
+	AcceptedAt    *time.Time `json:"accepted_at,omitempty"`
+	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	LastSentAt    time.Time  `json:"last_sent_at"`
+	Status        string     `json:"status"`
 }
 
 // Credential 对应 credential 表；PayloadEnc 永不序列化到 API。
@@ -95,6 +144,7 @@ type Credential struct {
 	OwnerUserID uuid.UUID  `json:"owner_user_id"`
 	Visibility  string     `json:"visibility"`
 	Type        string     `json:"type"`
+	BaseURL     string     `json:"base_url,omitempty"`
 	AllowedUses []string   `json:"allowed_uses"`
 	PayloadEnc  string     `json:"-"`
 	Fingerprint string     `json:"fingerprint"`
@@ -132,6 +182,25 @@ type StateTransition struct {
 	CreatedAt    time.Time  `json:"created_at"`
 }
 
+// SystemSetting 对应 system_setting 表；secret 的 Value 是 AES-GCM 密文，永不序列化。
+type SystemSetting struct {
+	Key       string     `json:"key"`
+	Value     string     `json:"-"`
+	IsSecret  bool       `json:"is_secret"`
+	UpdatedBy *uuid.UUID `json:"updated_by,omitempty"`
+	UpdatedAt time.Time  `json:"updated_at"`
+	Version   int        `json:"version"`
+}
+
+// OnboardingState 只保存用户显式跳过/完成；四步进度由真实资源推导。
+type OnboardingState struct {
+	SpaceID     uuid.UUID  `json:"space_id"`
+	UserID      uuid.UUID  `json:"user_id"`
+	SkippedAt   *time.Time `json:"skipped_at,omitempty"`
+	CompletedAt *time.Time `json:"completed_at,omitempty"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+}
+
 // AuditEvent 对应 audit_event 表（append-only）。
 type AuditEvent struct {
 	ID           uuid.UUID  `json:"id"`
@@ -150,6 +219,7 @@ type Project struct {
 	ID                   uuid.UUID  `json:"id"`
 	SpaceID              uuid.UUID  `json:"space_id"`
 	Name                 string     `json:"name"`
+	AppName              string     `json:"app_name"`
 	SourceKind           string     `json:"source_kind"`
 	RepoRef              string     `json:"repo_ref"`
 	DockerfilePath       string     `json:"dockerfile_path"`
@@ -187,6 +257,7 @@ const (
 	SourceGitHub = "github"
 	SourceGitLab = "gitlab"
 	SourceSSH    = "ssh_path"
+	SourceDemo   = "demo"
 
 	ProjectDraft    = "DRAFT"
 	ProjectReady    = "READY"

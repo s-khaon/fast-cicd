@@ -21,11 +21,17 @@ import (
 
 	"github.com/fast-cicd/fast-cicd/internal/ai"
 	"github.com/fast-cicd/fast-cicd/internal/auth"
+	"github.com/fast-cicd/fast-cicd/internal/authz"
 	"github.com/fast-cicd/fast-cicd/internal/config"
 	"github.com/fast-cicd/fast-cicd/internal/crypto"
 	"github.com/fast-cicd/fast-cicd/internal/deploy"
 	"github.com/fast-cicd/fast-cicd/internal/kube"
+	"github.com/fast-cicd/fast-cicd/internal/mail"
+	"github.com/fast-cicd/fast-cicd/internal/metrics"
 	"github.com/fast-cicd/fast-cicd/internal/model"
+	"github.com/fast-cicd/fast-cicd/internal/netguard"
+	"github.com/fast-cicd/fast-cicd/internal/netproxy"
+	"github.com/fast-cicd/fast-cicd/internal/settings"
 	"github.com/fast-cicd/fast-cicd/internal/source"
 	"github.com/fast-cicd/fast-cicd/internal/store"
 )
@@ -36,6 +42,7 @@ var consoleAssets embed.FS
 const (
 	sessionCookie = "fc_session"
 	maxBodyBytes  = 1 << 20
+	inviteTTL     = 72 * time.Hour
 )
 
 type ctxKey int
@@ -43,6 +50,7 @@ type ctxKey int
 const (
 	ctxUser ctxKey = iota
 	ctxMembership
+	ctxRole
 )
 
 // BuildInfo 由 main 注入 ldflags 信息。
@@ -53,22 +61,43 @@ type BuildInfo struct {
 
 // Server 聚合 HTTP 依赖。
 type Server struct {
-	cfg      config.Config
-	store    store.Store
-	sessions *auth.SessionManager
-	enc      *crypto.Encryptor
-	log      *slog.Logger
-	build    BuildInfo
-	now      func() time.Time
-	probe    func(context.Context, kube.AuthPayload, string) (*kube.Result, error)
+	cfg       config.Config
+	store     store.Store
+	sessions  *auth.SessionManager
+	enc       *crypto.Encryptor
+	log       *slog.Logger
+	build     BuildInfo
+	now       func() time.Time
+	probe     func(context.Context, kube.AuthPayload, string) (*kube.Result, error)
+	publicURL string
+	limiter   *ipRateLimiter
+	// loginLimiter 是登录失败计数与锁定（IP + 邮箱双维度，进程内）。
+	loginLimiter *loginLimiter
+
+	// 系统设置：SMTP/publicURL/AI/运行限制均为运行时读取，保存后立即生效。
+	settings   *settings.Service
+	mailSender func(mail.Config) mail.Sender
+	aiFactory  func(ai.Config) ai.Provider
+	aiTimeout  time.Duration
 
 	sourceFactory func(source.Config) (source.Provider, error)
 	maxSnapshot   int64
 	buildTimeout  time.Duration
 	runnerLease   time.Duration
 
+	// proxy 是控制面出网代理，与 Runner 构建代理分离。
+	proxy netproxy.Config
+	// metrics 是进程内 HTTP 指标；业务计数从数据库聚合，多副本可加总。
+	metrics *metrics.Registry
+	// instanceID 标识当前控制面副本，用于部署租约与选主身份。
+	instanceID string
+
+	// aiProvider 仅用于测试注入；生产从 settings 构造。
 	aiProvider ai.Provider
 	planTTL    time.Duration
+
+	// credentialTester 仅用于测试注入；生产为 nil，走真实网络探测。
+	credentialTester func(context.Context, credentialTestRequest) credentialTestResult
 
 	deployFactory func(kube.AuthPayload) (deploy.Cluster, error)
 	deployTimeout time.Duration
@@ -120,26 +149,30 @@ func New(cfg config.Config, st store.Store, log *slog.Logger, build BuildInfo) (
 		cfg.DeployPoll = 2 * time.Second
 	}
 	srv := &Server{
-		cfg:      cfg,
-		store:    st,
-		sessions: sessions,
-		enc:      enc,
-		log:      log,
-		build:    build,
-		now:      time.Now,
-		probe:    kube.Probe,
+		cfg:          cfg,
+		store:        st,
+		sessions:     sessions,
+		enc:          enc,
+		log:          log,
+		build:        build,
+		now:          time.Now,
+		probe:        kube.Probe,
+		publicURL:    cfg.PublicURL,
+		limiter:      newIPRateLimiter(),
+		loginLimiter: newLoginLimiter(),
+		settings:     settings.New(st, enc, log),
+		mailSender:   mail.New,
+		aiFactory:    ai.New,
+		aiTimeout:    cfg.AITimeout,
 
 		sourceFactory: source.New,
 		maxSnapshot:   cfg.MaxSnapshotSize,
 		buildTimeout:  cfg.BuildTimeout,
 		runnerLease:   cfg.RunnerLease,
+		proxy:         netproxy.Config{HTTPProxy: cfg.HTTPProxy, HTTPSProxy: cfg.HTTPSProxy, NoProxy: cfg.NoProxy},
+		metrics:       metrics.New(),
+		instanceID:    instanceIdentity(),
 
-		aiProvider: ai.New(ai.Config{
-			Endpoint: cfg.AIEndpoint,
-			Model:    cfg.AIModel,
-			APIKey:   cfg.AIAPIKey,
-			Timeout:  cfg.AITimeout,
-		}),
 		planTTL: cfg.PlanTTL,
 
 		deployFactory: func(p kube.AuthPayload) (deploy.Cluster, error) { return deploy.NewKubeCluster(p) },
@@ -176,14 +209,86 @@ func (s *Server) enableSelfClient() {
 	s.selfKube = cs
 }
 
+// runtimeDuration 读取系统设置中的运行限制；失败时回退到启动配置。
+func (s *Server) runtimeDuration(ctx context.Context, key string, fallback time.Duration) time.Duration {
+	if s.settings == nil {
+		return fallback
+	}
+	d, err := s.settings.Duration(ctx, key)
+	if err != nil || d <= 0 {
+		if err != nil && s.log != nil {
+			s.log.Warn("read runtime setting failed, using startup fallback", "key", key, "error", err)
+		}
+		return fallback
+	}
+	return d
+}
+
+func (s *Server) planTTLFor(ctx context.Context) time.Duration {
+	return s.runtimeDuration(ctx, settings.KeyPlanTTL, s.planTTL)
+}
+
+func (s *Server) buildTimeoutFor(ctx context.Context) time.Duration {
+	return s.runtimeDuration(ctx, settings.KeyBuildTimeout, s.buildTimeout)
+}
+
+func (s *Server) deployTimeoutFor(ctx context.Context) time.Duration {
+	return s.runtimeDuration(ctx, settings.KeyDeployTimeout, s.deployTimeout)
+}
+
+// outboundValidator 按当前系统设置构造统一出站校验器。
+// 白名单为空或配置非法时保持“只允许公网 HTTPS 默认端口”的默认策略（fail closed）。
+func (s *Server) outboundValidator(ctx context.Context) *netguard.Validator {
+	raw := ""
+	if s.settings != nil {
+		value, err := s.settings.String(ctx, settings.KeyAllowedOutboundHosts)
+		if err != nil {
+			if s.log != nil {
+				s.log.Warn("read outbound whitelist failed, using default deny policy", "error", err)
+			}
+		} else {
+			raw = value
+		}
+	}
+	rules, err := netguard.ParseRules(raw)
+	if err != nil {
+		if s.log != nil {
+			s.log.Error("invalid outbound whitelist setting, only public HTTPS is allowed", "error", err)
+		}
+		rules = nil
+	}
+	return netguard.New(rules, netguard.WithProxy(s.proxy))
+}
+
+// newSourceProvider 统一给源码适配器注入出站白名单与代理配置；
+// 项目创建、校验、分支读取与构建快照都走这里，避免 Runner 绕过控制面校验。
+func (s *Server) newSourceProvider(ctx context.Context, cfg source.Config) (source.Provider, error) {
+	cfg.Validator = s.outboundValidator(ctx)
+	return s.sourceFactory(cfg)
+}
+
+// controlPlaneHTTPClient 供 AI/SMTP 等控制面外部依赖使用；
+// 未配置代理时显式禁用环境代理，避免容器宿主代理意外接管。
+func (s *Server) controlPlaneHTTPClient(timeout time.Duration) *http.Client {
+	transport := &http.Transport{
+		Proxy:                 s.proxy.ProxyFunc(),
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: timeout,
+		ForceAttemptHTTP2:     true,
+	}
+	return &http.Client{Transport: transport, Timeout: timeout}
+}
+
 // Handler 返回完整路由。
 func (s *Server) Handler() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	r.Use(s.recoverer)
+	r.Use(s.observeHTTPMetrics)
 	r.Use(s.accessLog)
 	r.Use(s.securityHeaders)
 
+	r.Get("/metrics", s.handleMetrics)
 	r.Get("/healthz", s.handleHealthz)
 	r.Get("/readyz", s.handleReadyz)
 	r.Get("/", s.handleConsoleAsset("web/index.html", "text/html; charset=utf-8"))
@@ -205,6 +310,9 @@ func (s *Server) Handler() http.Handler {
 		r.Use(s.requireJSON)
 		r.Get("/version", s.handleVersion)
 		r.Post("/auth/login", s.handleLogin)
+		r.With(s.rateLimit("register", 10, time.Minute)).Post("/auth/register", s.handleRegister)
+		r.With(s.rateLimit("invite-view", 60, time.Minute)).Get("/invitations/{token}", s.handleGetInvitation)
+		r.With(s.rateLimit("invite-accept", 20, time.Minute), s.requireAuth).Post("/invitations/{token}/accept", s.handleAcceptInvitation)
 
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireAuth)
@@ -215,28 +323,54 @@ func (s *Server) Handler() http.Handler {
 			r.Post("/spaces", s.handleCreateSpace)
 
 			r.Route("/spaces/{sid}", func(r chi.Router) {
-				r.With(s.requireRole(model.RoleViewer)).Get("/members", s.handleListMembers)
-				r.With(s.requireRole(model.RoleOwner)).Post("/members", s.handleAddMember)
+				r.With(s.requirePermission(authz.SpaceRead, "permissions.read")).Get("/permissions", s.handleGetPermissions)
+				r.With(s.requirePermission(authz.SpaceTransfer, "space.transfer")).Post("/transfer", s.handleTransferSpace)
+				r.With(s.requirePermission(authz.RoleRead, "role.list")).Get("/roles", s.handleListRoles)
+				r.With(s.requirePermission(authz.RoleManage, "role.create")).Post("/roles", s.handleCreateRole)
+				r.With(s.requirePermission(authz.RoleManage, "role.update")).Patch("/roles/{rid}", s.handleUpdateRole)
+				r.With(s.requirePermission(authz.RoleManage, "role.delete")).Delete("/roles/{rid}", s.handleDeleteRole)
 
-				r.With(s.requireRole(model.RoleMember)).Get("/credentials", s.handleListCredentials)
-				r.With(s.requireRole(model.RoleOwner)).Post("/credentials", s.handleCreateCredential)
-				r.With(s.requireRole(model.RoleOwner)).Delete("/credentials/{cid}", s.handleRevokeCredential)
+				r.With(s.requirePermission(authz.MemberRead, "member.list")).Get("/members", s.handleListMembers)
+				r.With(s.requirePermission(authz.MemberInvite, "member.invite"), s.rateLimit("member-add", 30, time.Minute)).Post("/members", s.handleAddMember)
+				r.With(s.requirePermission(authz.MemberUpdate, "member.update")).Patch("/members/{uid}", s.handleUpdateMemberRole)
+				r.With(s.requirePermission(authz.MemberRemove, "member.remove")).Delete("/members/{uid}", s.handleRemoveMember)
+				r.With(s.requirePermission(authz.MemberRead, "invitation.list")).Get("/invitations", s.handleListInvitations)
+				r.With(s.requirePermission(authz.MemberInvite, "invitation.revoke")).Delete("/invitations/{iid}", s.handleRevokeInvitation)
+				r.With(s.requirePermission(authz.MemberInvite, "invitation.resend"), s.rateLimit("invite-resend", 30, time.Minute)).Post("/invitations/{iid}/resend", s.handleResendInvitation)
 
-				r.With(s.requireRole(model.RoleMember)).Get("/targets", s.handleListTargets)
-				r.With(s.requireRole(model.RoleOwner)).Post("/targets", s.handleCreateTarget)
-				r.With(s.requireRole(model.RoleOwner)).Delete("/targets/{tid}", s.handleDeleteTarget)
-				r.With(s.requireRole(model.RoleMember)).Post("/targets/{tid}/probe", s.handleProbeTarget)
-				r.With(s.requireRole(model.RoleMember)).Get("/targets/{tid}/namespaces", s.handleTargetNamespaces)
+				r.With(s.requirePermission(authz.CredentialRead, "credential.list")).Get("/credentials", s.handleListCredentials)
+				r.With(s.requireAnyPermission([]string{authz.CredentialCreatePrivate, authz.CredentialCreateShared}, "credential.create")).Post("/credentials", s.handleCreateCredential)
+				r.With(s.requireAnyPermission([]string{authz.CredentialDeleteOwn, authz.CredentialDeleteShared}, "credential.revoke")).Delete("/credentials/{cid}", s.handleRevokeCredential)
+				r.With(s.requireAnyPermission([]string{authz.CredentialUpdateOwn, authz.CredentialUpdateShared}, "credential.update")).Patch("/credentials/{cid}", s.handleUpdateCredential)
+				r.With(s.requireAnyPermission([]string{authz.CredentialTestOwn, authz.CredentialTestShared}, "credential.test"),
+					s.rateLimitActor("credential-test", 10, time.Minute)).Post("/credentials/test", s.handleTestCredential)
+				r.With(s.requireAnyPermission([]string{authz.CredentialCreatePrivate, authz.CredentialCreateShared}, "credential.ssh_key.generate")).Post("/credentials/ssh-key", s.handleGenerateSSHKey)
 
-				r.With(s.requireRole(model.RoleViewer)).Get("/projects", s.handleListProjects)
-				r.With(s.requireRole(model.RoleMember)).Post("/projects", s.handleCreateProject)
-				r.With(s.requireRole(model.RoleViewer)).Get("/projects/{pid}", s.handleGetProject)
-				r.With(s.requireRole(model.RoleMember)).Post("/projects/{pid}/validate", s.handleValidateProject)
-				r.With(s.requireRole(model.RoleMember)).Get("/projects/{pid}/refs", s.handleProjectRefs)
-				r.With(s.requireRole(model.RoleMember)).Post("/projects/{pid}/builds", s.handleCreateBuild)
-				r.With(s.requireRole(model.RoleMember)).Post("/projects/{pid}/specs/generate", s.handleGenerateSpec)
+				r.With(s.requirePermission(authz.SpaceRead, "onboarding.read")).Get("/onboarding", s.handleGetOnboarding)
+				r.With(s.requirePermission(authz.SpaceOnboarding, "onboarding.update")).Patch("/onboarding", s.handlePatchOnboarding)
 
-				r.With(s.requireRole(model.RoleOwner)).Get("/audit-events", s.handleListAuditEvents)
+				r.With(s.requirePermission(authz.ProjectCreate, "demo.create")).Post("/demo-projects", s.handleCreateDemoProject)
+				r.With(s.requirePermission(authz.ProjectCreate, "demo.reset")).Post("/demo-projects/{pid}/reset", s.handleResetDemoProject)
+				r.With(s.requirePermission(authz.ProjectCreate, "demo.delete")).Delete("/demo-projects/{pid}", s.handleDeleteDemoProject)
+
+				r.With(s.requirePermission(authz.TargetRead, "target.list")).Get("/targets", s.handleListTargets)
+				r.With(s.requirePermission(authz.TargetCreate, "target.create")).Post("/targets", s.handleCreateTarget)
+				r.With(s.requirePermission(authz.TargetDelete, "target.delete")).Delete("/targets/{tid}", s.handleDeleteTarget)
+				r.With(s.requirePermission(authz.TargetTest, "target.test")).Post("/targets/{tid}/probe", s.handleProbeTarget)
+				r.With(s.requirePermission(authz.TargetRead, "target.namespaces")).Get("/targets/{tid}/namespaces", s.handleTargetNamespaces)
+
+				r.With(s.requirePermission(authz.ProjectRead, "project.list")).Get("/projects", s.handleListProjects)
+				r.With(s.requirePermission(authz.ProjectCreate, "project.create")).Post("/projects", s.handleCreateProject)
+				r.With(s.requirePermission(authz.ProjectCreate, "project.detect")).Post("/projects/detect", s.handleDetectProject)
+				r.With(s.requirePermission(authz.ProjectRead, "project.recommend")).Get("/projects/recommend", s.handleRecommendProject)
+				r.With(s.requirePermission(authz.ProjectRead, "project.read")).Get("/projects/{pid}", s.handleGetProject)
+				r.With(s.requirePermission(authz.ProjectUpdate, "project.validate")).Post("/projects/{pid}/validate", s.handleValidateProject)
+				r.With(s.requirePermission(authz.ProjectRead, "project.refs")).Get("/projects/{pid}/refs", s.handleProjectRefs)
+				r.With(s.requirePermission(authz.BuildTrigger, "build.create")).Post("/projects/{pid}/builds", s.handleCreateBuild)
+				r.With(s.requirePermission(authz.ProjectBuild, "spec.generate")).Post("/projects/{pid}/specs/generate", s.handleGenerateSpec)
+
+				r.With(s.requirePermission(authz.AuditRead, "audit.list")).Get("/audit-events", s.handleListAuditEvents)
+				r.With(s.requirePermission(authz.AuditRead, "audit.export")).Get("/audit/export", s.handleExportAuditEvents)
 			})
 
 			r.Get("/builds/{bid}", s.handleGetBuild)
@@ -249,6 +383,12 @@ func (s *Server) Handler() http.Handler {
 			r.With(s.requirePlatformAdmin).Get("/self/upgrades/{id}", s.handleSelfGet)
 			r.With(s.requirePlatformAdmin).Post("/self/upgrades/{id}/confirm", s.handleSelfConfirm)
 			r.With(s.requirePlatformAdmin).Post("/self/upgrades/{id}/abort", s.handleSelfAbort)
+
+			// 系统设置：仅平台管理员；secret 只写不读。
+			r.With(s.requirePlatformAdmin).Get("/system/settings", s.handleGetSystemSettings)
+			r.With(s.requirePlatformAdmin).Put("/system/settings", s.handleUpdateSystemSettings)
+			r.With(s.requirePlatformAdmin, s.rateLimit("system-test-email", 5, time.Minute)).
+				Post("/system/settings/test-email", s.handleTestSystemEmail)
 
 			r.Get("/specs/{spec_id}", s.handleGetSpec)
 			r.Patch("/specs/{spec_id}", s.handlePatchSpec)
@@ -311,6 +451,28 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 	})
 }
 
+// observeHTTPMetrics 只记录 chi 路由模板，避免把实体 ID、邀请 token 等写入标签。
+func (s *Server) observeHTTPMetrics(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		next.ServeHTTP(ww, r)
+		if s.metrics == nil {
+			return
+		}
+		route := "unmatched"
+		if rctx := chi.RouteContext(r.Context()); rctx != nil {
+			if pattern := strings.TrimSpace(rctx.RoutePattern()); pattern != "" {
+				route = pattern
+			}
+		}
+		if route == "/metrics" {
+			return
+		}
+		s.metrics.ObserveHTTP(route, r.Method, ww.Status(), time.Since(start))
+	})
+}
+
 func (s *Server) accessLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -321,10 +483,15 @@ func (s *Server) accessLog(next http.Handler) http.Handler {
 		if u := userFrom(r.Context()); u != nil {
 			actor = u.ID.String()
 		}
+		// 邀请 token 属于一次性凭证，访问日志只保留路由模板。
+		path := r.URL.Path
+		if strings.HasPrefix(path, "/api/v1/invitations/") {
+			path = "/api/v1/invitations/{token}"
+		}
 		s.log.Info("http request",
 			"request_id", middleware.GetReqID(r.Context()),
 			"method", r.Method,
-			"path", r.URL.Path,
+			"path", path,
 			"status", ww.Status(),
 			"bytes", ww.BytesWritten(),
 			"duration_ms", time.Since(start).Milliseconds(),
@@ -411,7 +578,12 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) requireRole(min string) func(http.Handler) http.Handler {
+func (s *Server) requirePermission(perm, action string) func(http.Handler) http.Handler {
+	return s.requireAnyPermission([]string{perm}, action)
+}
+
+// requireAnyPermission 要求至少具备一个权限；owner 由 authz.Has bypass。
+func (s *Server) requireAnyPermission(perms []string, action string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			user := userFrom(r.Context())
@@ -434,11 +606,25 @@ func (s *Server) requireRole(min string) func(http.Handler) http.Handler {
 				s.writeStoreError(w, r, err)
 				return
 			}
-			if roleRank(m.Role) < roleRank(min) {
-				writeError(w, r, http.StatusForbidden, CodeForbidden, "当前角色无权执行该操作")
+			role, err := s.store.GetRole(r.Context(), sid, m.RoleID)
+			if err != nil {
+				s.writeStoreError(w, r, err)
 				return
 			}
-			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxMembership, &m)))
+			allowed := false
+			for _, p := range perms {
+				if authz.Has(role, p) {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				writePermissionForbidden(w, r, action, perms, "当前角色无权执行该操作")
+				return
+			}
+			ctx := context.WithValue(r.Context(), ctxMembership, &m)
+			ctx = context.WithValue(ctx, ctxRole, &role)
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }
@@ -469,17 +655,22 @@ func membershipFrom(ctx context.Context) *model.Membership {
 	return m
 }
 
-func roleRank(role string) int {
-	switch role {
-	case model.RoleOwner:
-		return 3
-	case model.RoleMember:
-		return 2
-	case model.RoleViewer:
-		return 1
-	default:
-		return 0
+func roleFrom(ctx context.Context) *model.Role {
+	r, _ := ctx.Value(ctxRole).(*model.Role)
+	return r
+}
+
+// hasSpacePermission 用于全局资源（build/spec/plan/deployment）按所属空间做权限判定。
+func (s *Server) hasSpacePermission(ctx context.Context, spaceID, userID uuid.UUID, perm string) (bool, error) {
+	m, err := s.store.GetMembership(ctx, spaceID, userID)
+	if err != nil {
+		return false, err
 	}
+	role, err := s.store.GetRole(ctx, spaceID, m.RoleID)
+	if err != nil {
+		return false, err
+	}
+	return authz.Has(role, perm), nil
 }
 
 func bearerToken(r *http.Request) string {

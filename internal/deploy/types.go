@@ -30,6 +30,8 @@ const (
 	ErrReadinessTimeout    = "READINESS_TIMEOUT"
 	ErrRolloutTimeout      = "ROLLOUT_TIMEOUT"
 	ErrNoPreviousRevision  = "NO_PREVIOUS_REVISION"
+	ErrPVCNotFound         = "PVC_NOT_FOUND"
+	ErrPVCNotBound         = "PVC_NOT_BOUND"
 )
 
 // Error 是可分类的部署执行错误。
@@ -82,6 +84,23 @@ type PreflightInput struct {
 	Requests  appspec.ResourceList
 	Limits    appspec.ResourceList
 	Registry  *RegistryAuth
+	// PVCs 是 AppSpec 引用的已有 PVC；预检只读取，不创建也不修改。
+	PVCs []PVCClaim
+}
+
+// PVCClaim 是预检需要确认已 Bound 的 PVC 引用。
+type PVCClaim struct {
+	ClaimName string
+	ReadOnly  bool
+}
+
+// PVCStatus 是目标集群中 PVC 的只读状态。
+type PVCStatus struct {
+	ClaimName string `json:"claim_name"`
+	Namespace string `json:"namespace"`
+	Phase     string `json:"phase"`
+	Bound     bool   `json:"bound"`
+	ReadOnly  bool   `json:"read_only,omitempty"`
 }
 
 // PreflightResult 是预检结果。
@@ -123,6 +142,7 @@ type RolloutResult struct {
 // Cluster 是部署执行所需的集群能力，KubeCluster 为真实实现，FakeCluster 用于测试。
 type Cluster interface {
 	Preflight(ctx context.Context, in PreflightInput) (PreflightResult, error)
+	GetPVC(ctx context.Context, namespace, claimName string) (PVCStatus, error)
 	EnsureImagePullSecret(ctx context.Context, namespace, name string, auth RegistryAuth) error
 	Apply(ctx context.Context, namespace string, manifest []byte) error
 	WaitRollout(ctx context.Context, namespace, appName string, timeout, poll time.Duration) (RolloutResult, error)

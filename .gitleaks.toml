@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # 允许示例占位符与文档中的示例值；真实密钥仍会被检出。
+# gitleaks v8.21 只认单个 [allowlist] 表，且为 OR 语义：任一 regex 匹配或 commit 命中即放行。
+# 因此这里只放行「占位符」与「一个历史提交」，不放行任何文件通配，避免掩盖真实密钥。
 [extend]
 useDefault = true
 
-[[allowlists]]
-description = "部署示例中的占位符"
+[allowlist]
+description = "示例占位符 + 0.1.9 历史提交里的测试夹具私钥（internal/api/rbac_test.go 的假 key，已在后续提交改为运行时生成）"
 regexTarget = "match"
 regexes = [
   '''<CHANGE_ME[^>]*>''',
   '''postgres://fastcicd:<CHANGE_ME[^>]*>@''',
 ]
+# 仅该提交内的测试夹具假私钥（openssh 头尾 + "abc"）被忽略；历史不可改写，故按 commit 精确放行。
+commits = ["1b5b10bb0df0478a51ab01b027450f7e71b56e8a"]

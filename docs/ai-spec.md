@@ -91,6 +91,8 @@ Schema 常量在 `internal/appspec/schema.go`，可用字段：
 | host 合法且不与同 namespace 已有 host 冲突 | `HOST_INVALID` / `HOST_CONFLICT` |
 | 资源不超过 target quota snapshot | `QUOTA_EXCEEDED` |
 | 禁止 privileged/hostPath/hostNetwork/hostPID/hostIPC/hostPort/docker.sock/runAsUser:0 | `FORBIDDEN_FIELD` |
+| volumes 只允许 PVC 来源；卷名/claimName 必须 DNS-1123 且卷名唯一 | `VOLUME_INVALID` |
+| 挂载必须引用本 AppSpec 的卷且唯一；mountPath 绝对、唯一、不覆盖 /、/proc、/sys、/dev；subPath 非绝对且无 `..` | `VOLUME_MOUNT_INVALID` |
 | 必填为空 / 低置信度 | `REQUIRED_EMPTY` / `LOW_CONFIDENCE` / `NO_EVIDENCE` |
 
 校验结果直接写入 `deployment_spec.status`：
@@ -102,7 +104,7 @@ Schema 常量在 `internal/appspec/schema.go`，可用字段：
 
 - 渲染顺序固定：Deployment → Service → Ingress。
 - labels 固定为 `app.kubernetes.io/name|instance|managed-by`；注解固定为 `fast-cicd.io/app-spec-hash` 与 `fast-cicd.io/managed-by`。
-- 禁止出现任何用户不可控字段（无 volumes、无 securityContext 透传）。
+- 禁止出现任何用户不可控字段（无 securityContext 透传）；`volumes` 只允许引用已有 PVC（`persistentVolumeClaim`），挂载路径与 subPath 由平台校验，见 [storage.md](storage.md)。
 - 容器安全基线固定：`runAsNonRoot: true`、`allowPrivilegeEscalation: false`、Pod `seccompProfile: RuntimeDefault`。
 - diff 为 unified diff，对比对象是同项目、同 target、同 namespace 的上一份未失效 plan。
 

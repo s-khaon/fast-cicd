@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/fast-cicd/fast-cicd/internal/authz"
 	"github.com/fast-cicd/fast-cicd/internal/kube"
 	"github.com/fast-cicd/fast-cicd/internal/model"
 	"github.com/fast-cicd/fast-cicd/internal/source"
@@ -37,6 +38,9 @@ func sourceUse(kind string) string {
 	if kind == model.SourceSSH {
 		return "ssh_read"
 	}
+	if kind == model.SourceDemo {
+		return ""
+	}
 	return "git_read"
 }
 
@@ -56,7 +60,7 @@ func (s *Server) writeSourceError(w http.ResponseWriter, r *http.Request, err er
 	e := source.AsError(err)
 	status := http.StatusUnprocessableEntity
 	switch e.Code {
-	case source.CodeInvalidConfig:
+	case source.CodeInvalidConfig, source.CodeOutboundDenied:
 		status = http.StatusBadRequest
 	case source.CodePathNotFound:
 		status = http.StatusNotFound
@@ -78,6 +82,15 @@ func (s *Server) credentialPayload(ctx context.Context, spaceID, credentialID uu
 	}
 	if user != nil && cred.Visibility == "private" && cred.OwnerUserID != user.ID {
 		return model.Credential{}, nil, kubeError("CREDENTIAL_FORBIDDEN", "无权使用该私有凭证")
+	}
+	if user != nil {
+		allowed, permErr := s.hasSpacePermission(ctx, spaceID, user.ID, authz.CredentialUse)
+		if permErr != nil {
+			return model.Credential{}, nil, permErr
+		}
+		if !allowed {
+			return model.Credential{}, nil, kubeError("CREDENTIAL_FORBIDDEN", "当前角色缺少 credential.use 权限")
+		}
 	}
 	allowed := false
 	for _, u := range cred.AllowedUses {
@@ -101,15 +114,23 @@ func kubeError(code, message string) error {
 	return kube.NewError(code, message)
 }
 
-func (s *Server) projectSource(ctx context.Context, project model.Project, sc model.SourceConnection) (source.Provider, error) {
+func (s *Server) projectSource(ctx context.Context, project model.Project, sc model.SourceConnection, user *model.User) (source.Provider, error) {
+	if project.SourceKind == model.SourceDemo {
+		return s.newSourceProvider(ctx, source.Config{
+			Kind:     model.SourceDemo,
+			Endpoint: "embedded://demo-node",
+			RepoRef:  "demo-node",
+			Path:     "",
+		})
+	}
 	if project.SourceCredentialID == nil {
 		return nil, kubeError("INVALID_CREDENTIAL", "项目未绑定源码凭证")
 	}
-	_, plaintext, err := s.credentialPayload(ctx, project.SpaceID, *project.SourceCredentialID, sourceUse(project.SourceKind), nil)
+	_, plaintext, err := s.credentialPayload(ctx, project.SpaceID, *project.SourceCredentialID, sourceUse(project.SourceKind), user)
 	if err != nil {
 		return nil, err
 	}
-	return s.sourceFactory(source.Config{
+	return s.newSourceProvider(ctx, source.Config{
 		Kind:       project.SourceKind,
 		Endpoint:   sc.Endpoint,
 		RepoRef:    project.RepoRef,
@@ -254,7 +275,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	provider, err := s.sourceFactory(source.Config{
+	provider, err := s.newSourceProvider(r.Context(), source.Config{
 		Kind:       req.SourceKind,
 		Endpoint:   strings.TrimSpace(req.Endpoint),
 		RepoRef:    strings.TrimSpace(req.RepoRef),
@@ -303,6 +324,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		ID:                   uuid.New(),
 		SpaceID:              sid,
 		Name:                 req.Name,
+		AppName:              slugify(req.Name),
 		SourceKind:           req.SourceKind,
 		RepoRef:              strings.TrimSpace(req.RepoRef),
 		DockerfilePath:       dockerfilePath,
@@ -353,7 +375,7 @@ func (s *Server) handleValidateProject(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	provider, err := s.projectSource(r.Context(), project, sc)
+	provider, err := s.projectSource(r.Context(), project, sc, userFrom(r.Context()))
 	if err != nil {
 		s.writeKubeError(w, r, err)
 		return
@@ -408,7 +430,7 @@ func (s *Server) handleProjectRefs(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	provider, err := s.projectSource(r.Context(), project, sc)
+	provider, err := s.projectSource(r.Context(), project, sc, userFrom(r.Context()))
 	if err != nil {
 		s.writeKubeError(w, r, err)
 		return
@@ -442,4 +464,13 @@ func slugify(name string) string {
 		out = "app"
 	}
 	return out
+}
+
+// projectAppName 返回项目的 Kubernetes 应用名。
+// 应用名由项目决定（创建时写入 project.app_name），spec.App.Name 不允许改写。
+func projectAppName(project model.Project) string {
+	if strings.TrimSpace(project.AppName) != "" {
+		return project.AppName
+	}
+	return slugify(project.Name)
 }

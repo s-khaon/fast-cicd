@@ -1,4 +1,4 @@
-# 安全模型（v0.1.7）
+# 安全模型（v0.1.9）
 
 ## 信任边界
 
@@ -42,6 +42,47 @@ M1 为每个凭证记录允许的用途，使用前逐项校验；类型与默�
 - 私有凭证（`visibility=private`）仅创建者可用；其他成员引用返回 404，用途不符返回 403（`CREDENTIAL_USE_NOT_ALLOWED`）。
 - 构建请求中的 secret 只按 `id` 引用 `build_secret` 凭证，控制面解密后经内部 API 下发给 Runner，Runner 写成 0600 临时文件并在任务结束删除。
 
+## 出站访问（SSRF 防护）
+
+控制面需要访问用户填写的代码源地址，因此所有外部目标都经过 `internal/netguard` 的统一校验：
+
+- **默认只允许 HTTPS**，端口默认只允许 HTTPS 443/8443、HTTP 80/8080、SSH 22/2222。
+- **始终拒绝**环回、链路本地、组播、未指定地址、保留网段与云元数据地址（含 `169.254.169.254`、`100.100.100.200`、`168.63.129.16` 等），白名单也不能放行。
+- **私网/共享地址、HTTP、非默认端口必须命中显式白名单** `security.allowed_outbound_hosts`，格式为 `host:port` 或 `CIDR:port`，逗号分隔。
+- 域名先解析再逐项校验；真正建连时**重新解析并校验**，并使用已校验的 IP 直连，防止 DNS rebinding。TLS SNI/证书仍按原主机名校验。
+- **不跟随重定向**（`3xx` 直接按失败处理），调用方无法通过自定义请求头影响出站请求。
+- 未配置控制面代理时**不读取环境代理**；显式配置 `proxy.*` 后目标仍需先通过上述白名单，只有管理员配置的代理端点本身按信任处理。代理凭证只用于连接，不写入日志与错误信息。
+- 使用出网代理时，目标的最终 DNS 解析与连接由代理完成，netguard 的“重新解析 + IP 直连”防 rebinding 只在直连模式完全生效；启用代理时必须在代理侧同时限制可达目的地址，或对私网 GitLab 使用直连（将其加入 `NO_PROXY`）。
+- **项目创建、凭证校验、分支读取与构建快照**都走同一个 `newSourceProvider`，SSH 也用同一白名单与重新解析拨号；Runner 只从控制面拉取源码快照，不直接访问 GitLab/SSH 地址，无法绕过校验。
+- 凭证连接测试超时 12 秒、拨号 5 秒；失败只返回分类错误码与可操作提示，不返回解析到的 IP 或内部网络细节。
+- `/credentials/test` 按用户 + IP 双维度限流（10 次/分钟）。
+- **已保存凭证测试时只能使用凭证内保存的 `base_url`/`host`**，请求体中的同名字段一律忽略，避免共享 token 被发到攻击者服务器；创建凭证时同样执行出站校验。
+
+### 把自建 GitLab / SSH 加入白名单
+
+以自建 GitLab `https://gitlab.internal.example.com` 与 SSH `gitlab.internal.example.com:22` 为例：
+
+1. 用平台管理员登录，打开「设置与审计 → 系统配置 → 安全」。
+2. 在「出站白名单」填写（逗号分隔，可混用域名与 CIDR）：
+
+   ```text
+   gitlab.internal.example.com:443,gitlab.internal.example.com:22
+   ```
+
+   如 GitLab 使用非默认端口，写实际端口，例如 `gitlab.internal.example.com:8443`；如只按网段放行，可写 `198.51.100.0/24:443`（示例为文档网段，请替换为实际网段）。
+3. 保存后立即生效；再回到凭证向导测试连接。
+4. 若实例只能使用 HTTP，上述白名单同样可以放行（例如 `gitlab.internal.example.com:80`），但建议只在隔离网络中这样做。
+5. 也可以不打开页面，用 Helm 种子一次性注入：
+
+   ```bash
+   helm upgrade fast-cicd deploy/helm/fast-cicd -n fast-cicd --reuse-values \
+     --set config.allowedOutboundHosts=gitlab.internal.example.com:443
+   ```
+
+   环境变量名为 `FAST_CICD_ALLOWED_OUTBOUND_HOSTS`；页面保存后数据库值优先。删除数据库中的 `system_setting` 行才会回退到环境变量。
+
+> 白名单只能放宽“私网/HTTP/端口”，不能放行环回、链路本地与云元数据地址。不要把内网 DNS 记录指向 `127.0.0.1` 或元数据地址来绕过校验。
+
 ## Runner 隔离
 
 - 每个构建任务启动独立 `buildkitd` 子进程（rootless，`--oci-worker-no-process-sandbox`），任务结束后清理工作目录。
@@ -54,8 +95,16 @@ M1 为每个凭证记录允许的用途，使用前逐项校验；类型与默�
 
 ## 代理与 NO_PROXY
 
-- 拉取依赖与基础镜像继承 Runner 的 `HTTP_PROXY`/`HTTPS_PROXY`。
-- 推送 Harbor 时，Runner 会把当前 registry 主机追加进 `NO_PROXY`/`no_proxy`，避免推送被代理拦截。
+控制面出网代理与 Runner 构建代理是**两套独立配置**，不要混用：
+
+| 用途 | 配置位置 | 影响范围 |
+| --- | --- | --- |
+| 控制面访问 GitHub/GitLab/AI/SMTP | Helm `proxy.httpProxy` / `proxy.httpsProxy` / `proxy.noProxy`，注入控制面容器 | 控制面 API 进程 |
+| 构建层拉依赖/基础镜像、推送 Harbor | Helm `runner.env.httpProxy` / `httpsProxy` / `noProxy` | 只影响 Runner |
+
+- 控制面 `noProxy` 留空时自动覆盖 `localhost,127.0.0.1,.svc,.cluster.local,kubernetes.default.svc,<release>,<release>-postgres`；如镜像仓库、外部 PG 也在集群内，请显式追加，避免内部流量绕进代理。
+- Runner 推送 Harbor 时会把当前 registry 主机追加进 `NO_PROXY`/`no_proxy`，避免推送被代理拦截。
+- 代理 URL 会进入 Helm 渲染的 ConfigMap；如含凭证，请限制 ConfigMap 读权限或用同名 Secret 环境变量覆盖，不要写进 values 文件、Dockerfile 或日志；平台不会回显代理 URL 中的用户名密码。
 - 若 Harbor 使用自签证书，优先在 Runner 信任链中安装 CA；`FAST_CICD_REGISTRY_INSECURE=true` 仅用于调试，会降级 digest 回读为 HTTP。
 
 ## 构建产物与 imagePullSecret
@@ -81,21 +130,54 @@ M1 为每个凭证记录允许的用途，使用前逐项校验；类型与默�
 - 写操作强制 `Content-Type: application/json`，配合 SameSite 降低 CSRF 面。
 - 退出登录只清除客户端 Cookie；轮换 `FAST_CICD_SESSION_SECRET` 可使全部会话立即失效。
 
+### 登录限流与锁定
+
+- `/api/v1/auth/login` 按 **IP 与邮箱双维度**独立做失败计数：同一维度在窗口内失败达到阈值后锁定，返回 `429 RATE_LIMITED` + `Retry-After`（秒）。
+- 默认 5 次失败 / 1 分钟窗口 / 锁定 15 分钟；可在「系统配置 → 安全」修改 `security.login_max_failures`、`security.login_window`、`security.login_lockout`，也可用 `FAST_CICD_LOGIN_*` 环境变量或 Helm `config.login*` 作为种子。
+- 未知邮箱与密码错误返回相同的 `401 INVALID_CREDENTIALS` 文案；账号被禁用时也先校验密码，避免用 403 枚举邮箱是否存在。
+- 失败写审计 `auth.login`（`FAILURE`），触发锁定时额外写 `auth.login.locked`（`LOCKED`）；锁定期内的 429 拒绝只写 warn 日志，避免攻击者把审计表当作写入放大器。
+- **多副本边界**：计数在进程内，每个副本独立计算；N 个副本意味着实际阈值约为 N 倍。生产建议在 Ingress/网关叠加登录限流，或后续接入共享存储/Redis。重启进程会清空计数。
+
+### 可信 X-Forwarded-For
+
+- 默认**不信任**任何 `X-Forwarded-For`，限流使用 TCP 对端 `RemoteAddr`。
+- 只有 `RemoteAddr` 命中 `security.trusted_proxies`（IP 或 CIDR，逗号分隔）时，才从右往左解析 XFF，跳过可信代理后取第一个非可信地址；链路中出现非法项时回退为远端地址。
+- 配置错误会让所有请求看起来来自同一个代理地址，导致限流过严；**不要配置 `0.0.0.0/0` 或 `::/0`**，只填写实际的 Ingress/负载均衡 Pod 或节点网段。
+- Traefik 安装示例（把网段替换为你的集群实际 Pod CIDR）：
+
+```bash
+# 先确认集群 Pod CIDR，例如查看节点 PodCIDR 或安装参数
+kubectl get nodes -o jsonpath='{.items[*].spec.podCIDR}'
+
+# Helm 种子（页面「系统配置 → 安全」保存后以数据库为准）
+helm upgrade fast-cicd deploy/helm/fast-cicd -n fast-cicd --reuse-values \
+  --set config.trustedProxies=198.51.100.0/24
+
+# 或在页面填写同一值（示例使用 RFC 5737 文档网段，请替换）
+```
+
 ## 角色矩阵
 
-| 操作 | viewer | member | owner |
-|---|---|---|---|
-| 读取空间、成员列表 | ✓ | ✓ | ✓ |
-| 读取凭证元数据、target | - | ✓ | ✓ |
-| 触发权限自检、查看可见 namespace | - | ✓ | ✓ |
-| 创建/撤销凭证、创建 target | - | - | ✓ |
-| 添加成员、查看审计 | - | - | ✓ |
-| 创建空间 | 任何登录用户（创建者为 owner） | | |
+完整权限目录、默认系统角色（owner/admin/member/viewer）、自定义角色与 403 契约见 [rbac.md](rbac.md)。
 
-非本空间成员访问 `/spaces/{sid}/...` 一律返回 **404**，避免泄露空间是否存在；本空间角色不足返回 403。
+| 操作 | viewer | member | admin | owner |
+|---|---|---|---|---|
+| 读取空间、成员、项目、构建、部署、target、凭证元数据 | ✓ | ✓ | ✓ | ✓ |
+| 查看审计 | ✓ | - | ✓ | ✓ |
+| 创建/测试/撤销自己的 private 凭证 | - | ✓ | ✓ | ✓ |
+| 创建/测试/撤销 shared 凭证 | - | - | ✓ | ✓ |
+| 创建项目、构建、部署、回滚、权限自检 | - | ✓ | ✓ | ✓ |
+| 创建/删除 target | - | - | ✓ | ✓ |
+| 添加/移除成员、修改成员角色、管理角色、空间设置 | - | - | - | ✓ |
+| 空间转让/删除 | - | - | - | ✓ |
+| 平台系统配置/升级 | 平台管理员（独立于空间角色） | | | |
+
+邀请使用 `role_id`，不允许授予 owner；owner 唯一且不可被邀请/移除/改角色。邀请 token 只存哈希、72 小时有效、单次使用，接受时必须邮箱匹配。详见 [members.md](members.md)。
+
+非本空间成员访问 `/spaces/{sid}/...` 一律返回 **404**，避免泄露空间是否存在；本空间权限不足返回 403 + `required_permissions` + `action`。
 `credential.visibility=private` 的凭证仅创建者可见、可引用；其他成员在列表中看不到，引用时按 404 处理。
 
-> 数据模型说明：方案第 5 章 credential.type 列出 `git/gitlab/ssh/kubeconfig/registry`。M0 为实现「优先 SA token」增加了 `sa_token` 子类型（与 `kubeconfig` 同属集群凭证）；`state_transition` 为方案 2.1 要求的补充表，因此 M0 共 15 张表。
+> 数据模型说明：方案第 5 章 credential.type 列出 `git/gitlab/ssh/kubeconfig/registry`。M0 为实现「优先 SA token」增加了 `sa_token` 子类型（与 `kubeconfig` 同属集群凭证）；`state_transition` 为方案 2.1 要求的补充表，因此 M0 共 15 张表；后续版本新增 `invitation` 表用于成员邀请。
 
 ## K3s 权限自检
 
@@ -126,8 +208,9 @@ M1 为每个凭证记录允许的用途，使用前逐项校验；类型与默�
 | ingresses | `networking.k8s.io` | get, list, watch, create, update, patch, delete |
 | configmaps | `core` | get, list, watch, create, update, patch, delete |
 | secrets | `core` | get, list, watch, create, update, patch, delete |
+| persistentvolumeclaims | `core` | get（只读，部署前校验引用的 PVC） |
 
-平台通过 `SelfSubjectAccessReview` 逐项检查（共 35 项），并额外以空 namespace 检查禁止项。
+平台通过 `SelfSubjectAccessReview` 逐项检查（共 36 项），并额外以空 namespace 检查禁止项。
 
 ### 创建最小权限 SA（示例）
 
@@ -153,6 +236,9 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["ingresses"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -222,14 +308,14 @@ namespace 列表通常被拒绝，此时接口返回 `limited=true` 且只显示
 - plan 在确认时生成，包含 `plan_hash`、`app_spec_hash`、`image_digest`、target、namespace、manifest 与 diff。
 - `plan_hash` 绑定签发时间，重新确认得到新 plan；字段改动、新 revision 或重新确认都会把旧 plan 标记为失效。
 - plan 默认 30 分钟过期；每次部署前重新校验 plan 未过期、未使用、未失效且操作者仍有权限，并在同一个事务中原子占用。
-- 渲染清单固定注入 `runAsNonRoot`、`allowPrivilegeEscalation: false` 与 `seccompProfile: RuntimeDefault`；不接受用户透传 securityContext/volumes。
+- 渲染清单固定注入 `runAsNonRoot`、`allowPrivilegeEscalation: false` 与 `seccompProfile: RuntimeDefault`；不接受用户透传 securityContext。`volumes` 只接受对已有 PVC 的引用（`persistentVolumeClaim`），拒绝 hostPath/NFS/emptyDir/secret/configMap 等来源。
 
 ## 部署执行（M3）
 
 - 部署只使用 target 上登记的 `kube_deploy` 凭证（namespace 级 kubeconfig 或 SA token），不读取控制面容器的全局 kubeconfig，也不使用 ClusterRole。
 - 凭证在数据库中以 AES-GCM 密文保存，执行时才解密到内存；不写日志、不返回 API、不进入 AI prompt。
 - server-side apply 只提交渲染器生成的 Deployment/Service/Ingress，不接受用户直接提交 YAML；`FieldManager` 固定为 `fast-cicd`。
-- 预检在 apply 前完成：namespace 可见性、所需 verb、ResourceQuota、Ingress host 冲突、仓库可达性与 imagePullSecret；失败即中止，避免半部署。
+- 预检在 apply 前完成：namespace 可见性、所需 verb、ResourceQuota、Ingress host 冲突、仓库可达性与 imagePullSecret；AppSpec 引用的 PVC 只做只读 `get` 并校验 `Bound`；失败即中止，避免半部署。
 - imagePullSecret 由平台写入目标 namespace（`fast-cicd-registry`），内容只来自项目的 `registry_push` 凭证；该 Secret 可被同 namespace 内其他 Pod 引用，建议 namespace 按应用隔离。
 - 回滚重新渲染历史 AppSpec + 历史 digest 并 apply，不重新构建、不接受任意镜像覆盖；回滚同样走完整预检。
 - Pod 日志仅采集部署相关 label 的 Pod，截断到 64KiB，写入 `deployment_event`；日志可能包含业务输出，按敏感数据管理。
@@ -239,11 +325,11 @@ namespace 列表通常被拒绝，此时接口返回 `limited=true` 且只显示
 
 ## M1 已知安全边界
 
-- 无登录限流/锁定、无密码修改 API、无 MFA/SSO（按方案延后）。
+- 登录已加 IP + 邮箱双维度失败计数与锁定（见上文），但**计数为进程内**，多副本各自独立；无密码修改 API、无 MFA/SSO（按方案延后）。
 - 会话无法服务端吊销（除非轮换全局密钥）。
 - 审计写入失败不阻断主流程。
 - 内置 PostgreSQL 仅适合试用，生产建议外部托管并启用 TLS 与备份。
 - Runner 目前未内置 NetworkPolicy、任务级 CPU/内存隔离与租约到期自动回收；生产需在集群侧补齐 NetworkPolicy 与资源配额。
-- 源码 endpoint 是用户输入：GitHub 仅允许官方 `https://api.github.com`，GitLab 必须是 HTTPS（本机调试回环地址除外），避免控制面被用作 SSRF 代理；生产仍建议出站白名单。
+- 源码 endpoint 是用户输入：GitHub 仅允许官方 `https://api.github.com`；GitLab/SSH 走统一出站校验（默认 HTTPS + 公网，私网/HTTP 必须命中 `security.allowed_outbound_hosts`），并拒绝环回、链路本地与云元数据地址。真实外部 GitLab/SSH 连通性未在自动化测试中验证。
 - Runner 以 rootless 方式构建，但构建的 Dockerfile 仍可执行任意 RUN 指令；只应接入可信仓库，并为 Runner 配置独立 namespace 与资源上限。
 - 构建日志会保存到 `build_log`，secret 值已掩码，但业务代码主动打印的敏感信息仍可能落库；建议在 CI 侧避免输出敏感内容。

@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # 发布流水线：仅在推送 v* 标签时触发（普通分支 push 不再触发编译与镜像推送）。
-# 产物：多架构二进制（goreleaser）、checksums、SBOM、多架构镜像（控制面 + Runner，推送至腾讯云 CCR）、
-# Helm chart（OCI + Release 附件）。
+# 产物：多架构二进制（goreleaser）、checksums、SBOM、多架构镜像（控制面 + Runner，
+# 同时推送公开 GHCR 与腾讯云 CCR）、Helm chart（OCI + Release 附件）。
 # 控制面与 Runner 使用同一版本 tag（vX.Y.Z），Runner 使用独立仓库后缀 -runner，与 chart 默认一致。
-# 镜像仓库凭证使用仓库 secrets：IMAGE_REPO_USERNAME / IMAGE_REPO_PASSWORD。
-# 首次发布前请完成 docs/release-checklist.md 中的仓库设置。
+# 所有发布 job 都 needs verify：tag 发布必须经过与 CI 相同的门禁（gofmt/vet/build/test、
+# gitleaks、helm lint/template、node --check、release-check）。
+# CCR 凭证使用仓库 secrets：IMAGE_REPO_USERNAME / IMAGE_REPO_PASSWORD（未写死 token）；
+# GHCR 使用内置 GITHUB_TOKEN（需 packages: write）。
+# 首次发布后请把 GHCR 的 fast-cicd / fast-cicd-runner / charts 三个 package 设为 public，
+# 否则默认安装（chart 默认值指向 GHCR）匿名拉取会 401；验证方法见 docs/release-checklist.md。
 name: release
 
 on:
@@ -22,10 +26,83 @@ env:
   IMAGE_REPO: ccr.ccs.tencentyun.com/skhaon/fast-cicd
   # Runner 独立仓库，沿用 chart `runner.image.repository` 的 -runner 后缀约定。
   RUNNER_IMAGE_REPO: ccr.ccs.tencentyun.com/skhaon/fast-cicd-runner
+  # 公开 GHCR：chart 默认 image.repository / runner.image.repository 指向这里。
+  GHCR_IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/fast-cicd
+  GHCR_RUNNER_IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/fast-cicd-runner
 
 jobs:
+  # 发布门禁：与 ci.yml 同一组检查，任何一项失败都不允许进入 tag 发布。
+  verify:
+    name: verify gate
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: fastcicd
+          POSTGRES_PASSWORD: fastcicd
+          POSTGRES_DB: fastcicd
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fastcicd"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://fastcicd:fastcicd@127.0.0.1:5432/fastcicd?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.31.4
+      - name: gofmt
+        run: |
+          out="$(gofmt -l .)"
+          if [ -n "$out" ]; then echo "需要 gofmt: $out"; exit 1; fi
+      - name: vet
+        run: go vet ./...
+      - name: build
+        run: CGO_ENABLED=0 go build ./...
+      - name: test
+        run: go test ./...
+      - name: node --check
+        run: node --check internal/api/web/app.js
+      - name: gitleaks
+        run: |
+          curl -sSfL -o gitleaks.tar.gz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
+          gitleaks detect --source . --config .gitleaks.toml --redact --no-banner --verbose
+      - name: helm lint / template
+        run: |
+          helm lint deploy/helm/fast-cicd
+          helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd >/dev/null
+          # 默认 GHCR 路径与用户自有 CCR 覆盖都必须可渲染。
+          helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd \
+            --set image.repository=ccr.ccs.tencentyun.com/skhaon/fast-cicd \
+            --set runner.image.repository=ccr.ccs.tencentyun.com/skhaon/fast-cicd-runner >/dev/null
+      - name: kustomize
+        run: kubectl kustomize deploy/kustomize >/dev/null
+      - name: release-check
+        run: bash scripts/release-check.sh
+
   binaries:
     name: binaries / checksums / sbom
+    needs: [verify]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -47,7 +124,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   images:
-    name: multi-arch images / ccr
+    name: multi-arch images / ghcr + ccr
+    needs: [verify]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -59,6 +137,12 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ secrets.IMAGE_REPO_USERNAME }}
           password: ${{ secrets.IMAGE_REPO_PASSWORD }}
+      - name: login ghcr
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: resolve tags
         id: meta
         run: |
@@ -66,11 +150,15 @@ jobs:
           {
             echo "tags<<EOF"
             echo "${IMAGE_REPO}:${GITHUB_REF_NAME}"
+            echo "${GHCR_IMAGE_REPO}:${GITHUB_REF_NAME}"
             [[ "${version}" == *-* ]] || echo "${IMAGE_REPO}:latest"
+            [[ "${version}" == *-* ]] || echo "${GHCR_IMAGE_REPO}:latest"
             echo "EOF"
             echo "runner_tags<<EOF"
             echo "${RUNNER_IMAGE_REPO}:${GITHUB_REF_NAME}"
+            echo "${GHCR_RUNNER_IMAGE_REPO}:${GITHUB_REF_NAME}"
             [[ "${version}" == *-* ]] || echo "${RUNNER_IMAGE_REPO}:latest"
+            [[ "${version}" == *-* ]] || echo "${GHCR_RUNNER_IMAGE_REPO}:latest"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
@@ -111,17 +199,19 @@ jobs:
       - name: verify pushed manifests
         run: |
           docker buildx imagetools inspect "${IMAGE_REPO}:${GITHUB_REF_NAME}"
+          docker buildx imagetools inspect "${GHCR_IMAGE_REPO}:${GITHUB_REF_NAME}"
           docker buildx imagetools inspect "${RUNNER_IMAGE_REPO}:${GITHUB_REF_NAME}"
+          docker buildx imagetools inspect "${GHCR_RUNNER_IMAGE_REPO}:${GITHUB_REF_NAME}"
       - name: verify runner binary version
         run: |
           expected="fast-cicd-runner ${GITHUB_REF_NAME#v} (${GITHUB_SHA})"
-          actual="$(docker run --rm "${RUNNER_IMAGE_REPO}:${GITHUB_REF_NAME}" version)"
+          actual="$(docker run --rm "${GHCR_RUNNER_IMAGE_REPO}:${GITHUB_REF_NAME}" version)"
           echo "runner version: ${actual}"
           test "${actual}" = "${expected}"
 
   chart:
     name: helm chart
-    needs: [binaries]
+    needs: [verify, binaries]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -149,9 +239,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "${GITHUB_REF_NAME}" dist/*.tgz --clobber
 
-  verify:
-    name: verify artifacts
-    needs: [binaries, images, chart]
+  artifacts:
+    name: verify release assets
+    needs: [verify, binaries, images, chart]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

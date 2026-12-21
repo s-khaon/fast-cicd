@@ -34,9 +34,13 @@ func newGitLab(cfg Config) (Provider, error) {
 	if err != nil || u.Host == "" {
 		return nil, NewError(CodeInvalidConfig, "GitLab endpoint 不是合法 URL")
 	}
-	// 凭证经控制面转发，除本机调试外必须使用 HTTPS。
-	if u.Scheme != "https" && !isLoopbackHost(u.Hostname()) {
-		return nil, NewError(CodeInvalidConfig, "GitLab endpoint 必须使用 HTTPS（本机调试除外）")
+	guard := cfg.guard()
+	checkCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// 自建 GitLab 的私网/HTTP 必须在 security.allowed_outbound_hosts 显式加白名单；
+	// 环回、链路本地与云元数据地址即使加白名单也会被拒绝。
+	if _, err := guard.CheckURL(checkCtx, endpoint); err != nil {
+		return nil, guardError(err)
 	}
 	var p gitlabPayload
 	if len(cfg.Credential) > 0 {
@@ -59,7 +63,7 @@ func newGitLab(cfg Config) (Provider, error) {
 		apiBase: endpoint + "/api/v4",
 		repo:    url.PathEscape(repo),
 		token:   p.Token,
-		client:  &http.Client{Timeout: 90 * time.Second},
+		client:  guard.NewHTTPClient(90 * time.Second),
 	}, nil
 }
 
@@ -74,7 +78,7 @@ func (g *gitlabProvider) do(ctx context.Context, path string) (*http.Response, e
 	req.Header.Set("Accept", "application/json")
 	resp, err := g.client.Do(req)
 	if err != nil {
-		return nil, NewError(CodeUnreachable, "GitLab API 不可达: "+err.Error())
+		return nil, transportError(err, CodeUnreachable, "GitLab API 不可达: "+err.Error())
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return resp, nil
@@ -92,6 +96,21 @@ func gitlabStatusError(status int, action string) error {
 	default:
 		return NewError(CodeUnreachable, fmt.Sprintf("%s失败：HTTP %d", action, status))
 	}
+}
+
+func (g *gitlabProvider) DefaultBranch(ctx context.Context) (string, error) {
+	resp, err := g.do(ctx, "/projects/"+g.repo)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var info struct {
+		DefaultBranch string `json:"default_branch"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return "", NewError(CodeUnreachable, "解析 GitLab 项目信息失败")
+	}
+	return info.DefaultBranch, nil
 }
 
 func (g *gitlabProvider) ListRefs(ctx context.Context) ([]string, error) {
@@ -142,6 +161,17 @@ func (g *gitlabProvider) DetectDockerfile(ctx context.Context, ref, dockerfilePa
 	return true, nil
 }
 
+func (g *gitlabProvider) ReadFile(ctx context.Context, ref, filePath string) ([]byte, error) {
+	path := "/projects/" + g.repo + "/repository/files/" + url.PathEscape(strings.TrimPrefix(filePath, "/")) +
+		"/raw?ref=" + url.QueryEscape(ref)
+	resp, err := g.do(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+}
+
 func (g *gitlabProvider) OpenSnapshot(ctx context.Context, commit string) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		g.apiBase+"/projects/"+g.repo+"/repository/archive.tar.gz?sha="+url.QueryEscape(commit), nil)
@@ -151,7 +181,7 @@ func (g *gitlabProvider) OpenSnapshot(ctx context.Context, commit string) (io.Re
 	req.Header.Set("PRIVATE-TOKEN", g.token)
 	resp, err := g.client.Do(req)
 	if err != nil {
-		return nil, NewError(CodeUnreachable, "下载 GitLab 快照失败: "+err.Error())
+		return nil, transportError(err, CodeUnreachable, "下载 GitLab 快照失败: "+err.Error())
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		resp.Body.Close()

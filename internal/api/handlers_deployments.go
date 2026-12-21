@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/fast-cicd/fast-cicd/internal/appspec"
+	"github.com/fast-cicd/fast-cicd/internal/authz"
 	"github.com/fast-cicd/fast-cicd/internal/deploy"
 	"github.com/fast-cicd/fast-cicd/internal/kube"
 	"github.com/fast-cicd/fast-cicd/internal/model"
@@ -39,7 +40,7 @@ type deployHealth struct {
 }
 
 func (s *Server) handleDeployPlan(w http.ResponseWriter, r *http.Request) {
-	plan, spec, project, ok := s.authorizePlan(w, r, model.RoleMember)
+	plan, spec, project, ok := s.authorizePlan(w, r, authz.DeploymentCreate, "deployment.create")
 	if !ok {
 		return
 	}
@@ -91,18 +92,10 @@ func (s *Server) handleDeployPlan(w http.ResponseWriter, r *http.Request) {
 		}
 		rollbackOf = &id
 	}
-	used, err := s.store.UseDeployPlan(r.Context(), plan.ID)
-	if err != nil {
-		s.writeStoreError(w, r, err)
-		return
-	}
-	if !used {
-		writeError(w, r, http.StatusConflict, appspec.CodePlanUsed, "plan 已被使用，请重新确认生成新 plan")
-		return
-	}
+	// plan 的占用与 revision 计算在 store 的 (target, namespace) 锁内原子完成。
 	deployment, err := s.createDeploymentRecord(r.Context(), project, spec, plan, target, rollbackOf, userFrom(r.Context()).ID)
 	if err != nil {
-		s.writeStoreError(w, r, err)
+		s.writeDeployError(w, r, err)
 		return
 	}
 	actor := userFrom(r.Context()).ID
@@ -119,16 +112,15 @@ func (s *Server) handleDeployPlan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"deployment": deployment, "plan": plan})
 }
 
+// errAppNameMismatch 表示 spec 中的应用名与项目应用名不一致（历史数据或绕过 PATCH 的写入）。
+var errAppNameMismatch = errors.New("spec 应用名与项目应用名不一致")
+
 func (s *Server) createDeploymentRecord(ctx context.Context, project model.Project, spec model.DeploymentSpec, plan model.DeployPlan, target model.Target, rollbackOf *uuid.UUID, actor uuid.UUID) (model.Deployment, error) {
-	appName := appNameFromSpec(spec.AppSpecJSON)
-	if appName == "" {
-		appName = "app"
+	appName := projectAppName(project)
+	if specApp := appNameFromSpec(spec.AppSpecJSON); specApp != "" && specApp != appName {
+		return model.Deployment{}, fmt.Errorf("%w: spec=%s project=%s", errAppNameMismatch, specApp, appName)
 	}
-	revision, err := s.store.NextRevision(ctx, target.ID, plan.Namespace, appName)
-	if err != nil {
-		return model.Deployment{}, err
-	}
-	deployment, err := s.store.CreateDeployment(ctx, model.Deployment{
+	deployment, err := s.store.CreateDeploymentFromPlan(ctx, model.Deployment{
 		SpaceID:      plan.SpaceID,
 		ProjectID:    project.ID,
 		SpecID:       spec.ID,
@@ -137,7 +129,6 @@ func (s *Server) createDeploymentRecord(ctx context.Context, project model.Proje
 		TargetID:     target.ID,
 		Namespace:    plan.Namespace,
 		AppName:      appName,
-		Revision:     revision,
 		ImageDigest:  plan.ImageDigest,
 		Status:       model.DeployQueued,
 		AppSpecJSON:  spec.AppSpecJSON,
@@ -167,7 +158,7 @@ func (s *Server) executeDeployment(ctx context.Context, deployment model.Deploym
 				model.DeployFailed, deploy.ErrApplyFailed, "部署执行异常终止", nil, false, true)
 		}
 	}()
-	timeout := s.deployTimeout
+	timeout := s.deployTimeoutFor(ctx)
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
 	}
@@ -180,6 +171,15 @@ func (s *Server) executeDeployment(ctx context.Context, deployment model.Deploym
 		return
 	}
 	s.deploymentTransition(runCtx, current, "", model.DeployDeploying, actor)
+	if leaseStore, ok := s.store.(deploymentLeaseStore); ok {
+		if err := leaseStore.StartDeploymentLease(runCtx, current.ID, s.instanceID, deploymentLeaseDuration); err != nil {
+			s.log.Warn("start deployment lease failed", "deployment_id", current.ID, "error", err)
+		} else {
+			leaseDone := make(chan struct{})
+			defer close(leaseDone)
+			go s.renewDeploymentLease(runCtx, leaseStore, current.ID, cancel, leaseDone)
+		}
+	}
 	s.addDeployEvent(runCtx, current.ID, "PREFLIGHT", "开始部署预检")
 
 	if s.deployDryRun {
@@ -202,6 +202,12 @@ func (s *Server) executeDeployment(ctx context.Context, deployment model.Deploym
 	}
 	if appSpec.Ingress.Enabled && appSpec.Ingress.Host != "" {
 		preflightIn.Hosts = []string{appSpec.Ingress.Host}
+	}
+	for _, volume := range appSpec.Volumes {
+		preflightIn.PVCs = append(preflightIn.PVCs, deploy.PVCClaim{
+			ClaimName: volume.PersistentVolumeClaim.ClaimName,
+			ReadOnly:  volume.PersistentVolumeClaim.ReadOnly,
+		})
 	}
 	registryAuth, regErr := s.registryAuthForProject(runCtx, project)
 	if regErr != nil {
@@ -310,10 +316,6 @@ func (s *Server) autoRollback(ctx context.Context, failed model.Deployment, acto
 		s.addDeployEvent(ctx, failed.ID, "ROLLBACK", "生成回滚 DeployPlan 失败，转人工处理")
 		return
 	}
-	if used, err := s.store.UseDeployPlan(ctx, plan.ID); err != nil || !used {
-		s.addDeployEvent(ctx, failed.ID, "ROLLBACK", "回滚 plan 不可用，转人工处理")
-		return
-	}
 	rollbackDeployment, err := s.createDeploymentRecord(ctx, project, previousSpec, plan, target, &failed.ID, derefUUID(actor))
 	if err != nil {
 		s.addDeployEvent(ctx, failed.ID, "ROLLBACK", "创建回滚部署记录失败，转人工处理")
@@ -339,7 +341,7 @@ func (s *Server) autoRollback(ctx context.Context, failed model.Deployment, acto
 }
 
 func (s *Server) handleRollbackDeployment(w http.ResponseWriter, r *http.Request) {
-	deployment, project, user, ok := s.authorizeDeployment(w, r, model.RoleMember)
+	deployment, project, user, ok := s.authorizeDeployment(w, r, authz.DeploymentRollback, "deployment.rollback")
 	if !ok {
 		return
 	}
@@ -383,14 +385,9 @@ func (s *Server) handleRollbackDeployment(w http.ResponseWriter, r *http.Request
 		})
 		return
 	}
-	used, err := s.store.UseDeployPlan(r.Context(), plan.ID)
-	if err != nil || !used {
-		writeError(w, r, http.StatusConflict, appspec.CodePlanUsed, "回滚 plan 不可用，请重试")
-		return
-	}
 	rollbackDeployment, err := s.createDeploymentRecord(r.Context(), project, previousSpec, plan, target, &deployment.ID, user.ID)
 	if err != nil {
-		s.writeStoreError(w, r, err)
+		s.writeDeployError(w, r, err)
 		return
 	}
 	s.audit(r, &deployment.SpaceID, "deployment.rollback", "deployment", rollbackDeployment.ID.String(), "SUCCESS")
@@ -407,7 +404,7 @@ func (s *Server) handleRollbackDeployment(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleGetDeployment(w http.ResponseWriter, r *http.Request) {
-	deployment, project, _, ok := s.authorizeDeployment(w, r, model.RoleViewer)
+	deployment, project, _, ok := s.authorizeDeployment(w, r, authz.DeploymentRead, "deployment.read")
 	if !ok {
 		return
 	}
@@ -427,7 +424,7 @@ func (s *Server) handleGetDeployment(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeploymentManifest(w http.ResponseWriter, r *http.Request) {
-	deployment, _, _, ok := s.authorizeDeployment(w, r, model.RoleViewer)
+	deployment, _, _, ok := s.authorizeDeployment(w, r, authz.DeploymentRead, "deployment.read")
 	if !ok {
 		return
 	}
@@ -437,7 +434,7 @@ func (s *Server) handleDeploymentManifest(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleDeploymentLogs(w http.ResponseWriter, r *http.Request) {
-	deployment, _, _, ok := s.authorizeDeployment(w, r, model.RoleViewer)
+	deployment, _, _, ok := s.authorizeDeployment(w, r, authz.DeploymentRead, "deployment.read")
 	if !ok {
 		return
 	}
@@ -504,7 +501,7 @@ func (s *Server) handleListDeployments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := userFrom(r.Context())
-	membership, err := s.store.GetMembership(r.Context(), sid, user.ID)
+	allowed, err := s.hasSpacePermission(r.Context(), sid, user.ID, authz.DeploymentRead)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
@@ -513,8 +510,8 @@ func (s *Server) handleListDeployments(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	if roleRank(membership.Role) < roleRank(model.RoleViewer) {
-		writeError(w, r, http.StatusForbidden, CodeForbidden, "当前角色无权执行该操作")
+	if !allowed {
+		writePermissionForbidden(w, r, "deployment.list", []string{authz.DeploymentRead}, "当前角色无权执行该操作")
 		return
 	}
 	if _, err := s.store.GetProject(r.Context(), sid, pid); err != nil {
@@ -530,7 +527,7 @@ func (s *Server) handleListDeployments(w http.ResponseWriter, r *http.Request) {
 }
 
 // authorizeDeployment 校验部署所属空间角色。
-func (s *Server) authorizeDeployment(w http.ResponseWriter, r *http.Request, minRole string) (model.Deployment, model.Project, *model.User, bool) {
+func (s *Server) authorizeDeployment(w http.ResponseWriter, r *http.Request, perm, action string) (model.Deployment, model.Project, *model.User, bool) {
 	id, err := uuid.Parse(chi.URLParam(r, "did"))
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
@@ -547,7 +544,7 @@ func (s *Server) authorizeDeployment(w http.ResponseWriter, r *http.Request, min
 		return model.Deployment{}, model.Project{}, nil, false
 	}
 	user := userFrom(r.Context())
-	m, err := s.store.GetMembership(r.Context(), deployment.SpaceID, user.ID)
+	allowed, err := s.hasSpacePermission(r.Context(), deployment.SpaceID, user.ID, perm)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
@@ -556,8 +553,8 @@ func (s *Server) authorizeDeployment(w http.ResponseWriter, r *http.Request, min
 		s.writeStoreError(w, r, err)
 		return model.Deployment{}, model.Project{}, nil, false
 	}
-	if roleRank(m.Role) < roleRank(minRole) {
-		writeError(w, r, http.StatusForbidden, CodeForbidden, "当前角色无权执行该操作")
+	if !allowed {
+		writePermissionForbidden(w, r, action, []string{perm}, "当前角色无权执行该操作")
 		return model.Deployment{}, model.Project{}, nil, false
 	}
 	return deployment, project, user, true
@@ -569,6 +566,8 @@ func (s *Server) createRollbackPlan(ctx context.Context, project model.Project, 
 		return model.DeployPlan{}, err
 	}
 	spec.Image.Digest = previous.ImageDigest
+	// 回滚仍然归属当前项目：应用名以项目为准，避免历史 spec 改名后写到别人的工作负载。
+	spec.App.Name = projectAppName(project)
 	imagePullSecret := ""
 	if project.RegistryCredentialID != nil {
 		imagePullSecret = imagePullSecretName
@@ -578,7 +577,7 @@ func (s *Server) createRollbackPlan(ctx context.Context, project model.Project, 
 		IngressClass:           target.IngressClass,
 		SpecHash:               previousSpec.AppSpecHash,
 		ImagePullSecret:        imagePullSecret,
-		ProgressDeadlineSecond: int(s.deployTimeout.Seconds()),
+		ProgressDeadlineSecond: int(s.deployTimeoutFor(ctx).Seconds()),
 	})
 	if err != nil {
 		return model.DeployPlan{}, err
@@ -608,7 +607,7 @@ func (s *Server) createRollbackPlan(ctx context.Context, project model.Project, 
 		ManifestYAML: string(manifest),
 		ManifestHash: appspec.ManifestHash(manifest),
 		DiffYAML:     appspec.Diff([]byte(previous.ManifestYAML), manifest),
-		ExpiresAt:    now.Add(s.planTTL),
+		ExpiresAt:    now.Add(s.planTTLFor(ctx)),
 		ConfirmedBy:  confirmedBy,
 	})
 }
@@ -684,6 +683,22 @@ func deploymentTerminal(status string) bool {
 		return true
 	}
 	return false
+}
+
+// writeDeployError 把部署并发与归属冲突映射为稳定的 409/422 错误码，绝不退化成 500。
+func (s *Server) writeDeployError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, store.ErrPlanAlreadyUsed):
+		writeError(w, r, http.StatusConflict, appspec.CodePlanUsed, "plan 已被使用，请重新确认生成新 plan")
+	case errors.Is(err, store.ErrDeployInProgress):
+		writeError(w, r, http.StatusConflict, "DEPLOY_IN_PROGRESS", "该应用已有进行中的部署，请等待其结束后重试")
+	case errors.Is(err, store.ErrDeployLocked):
+		writeError(w, r, http.StatusConflict, "DEPLOY_BUSY", "另一个部署正在提交同一 target/namespace，请稍后重试")
+	case errors.Is(err, errAppNameMismatch):
+		writeError(w, r, http.StatusConflict, "APP_NAME_MISMATCH", "spec 应用名与项目应用名不一致，请重新生成 spec")
+	default:
+		s.writeStoreError(w, r, err)
+	}
 }
 
 func appNameFromSpec(raw json.RawMessage) string {

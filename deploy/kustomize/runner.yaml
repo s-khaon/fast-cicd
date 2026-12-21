@@ -35,8 +35,11 @@ spec:
           type: Unconfined
       containers:
         - name: runner
-          image: ghcr.io/fast-cicd/fast-cicd-runner:v0.1.7
+          image: ghcr.io/s-khaon/fast-cicd-runner:v0.1.9
           command: ["/fast-cicd-runner"]
+          ports:
+            - name: health
+              containerPort: 8081
           env:
             - name: FAST_CICD_CONTROL_PLANE_URL
               value: "http://fast-cicd.fast-cicd.svc"
@@ -51,6 +54,8 @@ spec:
                   fieldPath: metadata.name
             - name: FAST_CICD_RUNNER_WORKDIR
               value: "/tmp/fast-cicd-runner"
+            - name: FAST_CICD_RUNNER_HEALTH_ADDR
+              value: ":8081"
             - name: FAST_CICD_MAX_SNAPSHOT_BYTES
               value: "209715200"
             - name: FAST_CICD_REGISTRY_INSECURE
@@ -68,6 +73,18 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
           resources:
             requests:
               cpu: 200m

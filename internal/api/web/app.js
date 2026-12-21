@@ -65,8 +65,189 @@ function badge(status) {
 }
 
 function sourceLabel(kind) {
-  return { github: "GitHub", gitlab: "自建 GitLab", ssh_path: "SSH 路径" }[kind] || kind || "—";
+  return { github: "GitHub", gitlab: "自建 GitLab", ssh_path: "SSH 路径", demo: "内置示例" }[kind] || kind || "—";
 }
+
+// ---------- 帮助层 ----------
+const HELP_CONCEPTS = [
+  ["空间", "团队协作的边界：成员、凭证、target、项目都属于某个空间。", "不用填，登录后已选好；左上角切换。"],
+  ["项目", "一个仓库 + Dockerfile + 分支 + 部署目标的组合。", "项目名与 namespace 会自动带出。"],
+  ["构建", "用 Dockerfile 产出镜像，结果用 digest 标识。", "一般只选分支。"],
+  ["target", "集群 + 只读凭证 + namespace + 域名的组合。", "名称、API 地址、token；namespace 用推荐值。"],
+  ["凭证", "平台访问代码或镜像仓库用的只读密钥。", "粘贴 token 或公钥，测试通过即可。"],
+  ["AppSpec", "部署信息：副本、端口、域名、探针、环境变量。", "只确认低置信度字段。"],
+  ["DeployPlan", "确认后生成的不可变部署计划，固定 digest 与清单摘要，30 分钟有效。", "不用填。"],
+  ["digest", "镜像内容的唯一指纹；部署固定 digest，回滚无需重建。", "不用填，构建产出。"],
+];
+
+const HELP_FAQ = [
+  ["必须用 OAuth 吗？", "不需要。MVP 使用 fine-grained PAT 或 GitLab Access Token，权限更小、可随时撤销；OAuth 是后续可选项。"],
+  ["能只授权一个仓库吗？", "可以。GitHub 选择 Only select repositories 并只勾目标仓库；GitLab 使用 Project Access Token。"],
+  ["private 和 shared 有什么区别？", "private 仅创建者可见、可用、可测试、可撤销；shared 由具备 shared 权限的角色管理，其他成员只能引用，列表只显示元数据，不返回明文。"],
+  ["没有 target 能先构建吗？", "可以。构建只依赖代码源与镜像仓库凭证；部署前再添加 K3s target。"],
+  ["可以跳过引导吗？", "可以。跳过只隐藏 hero，侧栏「快速开始」始终保留进度，可随时恢复。"],
+  ["示例项目会占资源吗？", "示例只在构建与部署时使用你配置的 Runner、镜像仓库与 namespace；可以随时重置或删除。"],
+  ["token 会泄露吗？", "不会回显。凭证加密保存，列表只显示指纹；日志与错误信息会脱敏。"],
+  ["重复点构建会重复建镜像吗？", "相同项目、commit 与 Dockerfile 会命中幂等键，复用已有构建结果。"],
+];
+
+const PERMISSION_GROUPS = [
+  { key: "space", label: "空间", items: [["space.read", "查看"], ["space.update", "修改设置"], ["space.delete", "删除（仅 owner）"], ["space.transfer", "转让（仅 owner）"], ["space.onboarding", "完成个人引导"]] },
+  { key: "member", label: "成员", items: [["member.read", "查看"], ["member.invite", "邀请"], ["member.update", "改角色"], ["member.remove", "移除"]] },
+  { key: "role", label: "角色", items: [["role.read", "查看"], ["role.manage", "管理（仅 owner）"]] },
+  { key: "credential", label: "凭证", items: [["credential.read", "查看元数据"], ["credential.create_private", "创建 private"], ["credential.create_shared", "创建 shared"], ["credential.test_own", "测试 private"], ["credential.test_shared", "测试 shared"], ["credential.update_own", "改 private"], ["credential.update_shared", "改 shared"], ["credential.delete_own", "删 private"], ["credential.delete_shared", "删 shared"], ["credential.use", "使用"]] },
+  { key: "target", label: "Target", items: [["target.read", "查看"], ["target.create", "创建"], ["target.update", "修改"], ["target.delete", "删除"], ["target.test", "测试"]] },
+  { key: "project", label: "项目", items: [["project.read", "查看"], ["project.create", "创建"], ["project.update", "修改"], ["project.delete", "删除"], ["project.build", "构建"]] },
+  { key: "build", label: "构建", items: [["build.read", "查看"], ["build.trigger", "触发"], ["build.cancel", "取消"]] },
+  { key: "deployment", label: "部署", items: [["deployment.read", "查看"], ["deployment.create", "创建"], ["deployment.confirm", "确认"], ["deployment.rollback", "回滚"]] },
+  { key: "runner", label: "Runner", items: [["runner.read", "查看"], ["runner.manage", "管理"]] },
+  { key: "audit", label: "审计", items: [["audit.read", "查看"]] },
+];
+const PERMISSION_LABELS = Object.fromEntries(PERMISSION_GROUPS.flatMap((g) => g.items));
+
+function permissionGroupHTML(selected, disabled = false) {
+  const picked = new Set(selected || []);
+  const reserved = new Set(["role.manage", "space.transfer", "space.delete"]);
+  return PERMISSION_GROUPS.map((group) => `<div class="perm-group"><b>${esc(group.label)}</b><div class="perm-items">${group.items.map(([key, label]) => `<label class="perm-item" title="${reserved.has(key) ? "仅 owner 系统角色拥有，不能写入自定义角色" : ""}"><input type="checkbox" name="permissions" value="${esc(key)}" ${picked.has(key) ? "checked" : ""} ${(disabled || reserved.has(key)) ? "disabled" : ""}><span>${esc(label)}</span><code>${esc(key)}</code></label>`).join("")}</div></div>`).join("");
+}
+const ERROR_HELP = {
+  TOKEN_INVALID: { title: "token 无效或已过期", what: "代码源返回 401：token 复制不完整、已过期或已被撤销。", steps: ["检查是否复制完整（含 github_pat_ / glpat- 前缀）", "回到代码源重新生成只读 token", "重新粘贴并测试连接"] },
+  TOKEN_SCOPE_INSUFFICIENT: { title: "权限不足，无法读取仓库内容", what: "token 有效，但缺少读取仓库内容所需的 scope。", steps: ["GitHub 把 Contents 改为 Read-only；GitLab 勾选 read_repository", "需要读分支/项目信息时再加 read_api", "重新生成 token 后重新测试"] },
+  SOURCE_UNREACHABLE: { title: "无法连接到代码源", what: "平台到代码源的网络不可达或超时。", steps: ["放行 443（HTTPS）或 22（SSH）出口", "确认地址可解析、没有多余路径或结尾 /", "内网实例改用 SSH 或联系管理员配置代理"] },
+  OUTBOUND_SCHEME_DENIED: { title: "出站地址必须使用 HTTPS", what: "平台默认只允许公网 HTTPS；HTTP 需要显式白名单。", steps: ["把地址改成 https://", "如实例只能用 HTTP，请管理员在「系统配置 → 安全 → 出站白名单」加入 host:port", "保存后重新测试连接"] },
+  OUTBOUND_ADDRESS_DENIED: { title: "目标地址被出站策略拒绝", what: "目标是环回、私网、链路本地或云元数据地址，且不在白名单。", steps: ["确认填写的是自建 GitLab/SSH 的真实主机", "请管理员把 host:port 加入「系统配置 → 安全 → 出站白名单」", "不要指向本机或云元数据地址"] },
+  OUTBOUND_PORT_DENIED: { title: "目标端口不在允许范围", what: "默认只允许 HTTPS 443/8443、HTTP 80/8080、SSH 22/2222。", steps: ["改用标准端口", "或请管理员把 host:端口 加入出站白名单", "保存后重新测试连接"] },
+  OUTBOUND_DNS_FAILED: { title: "域名无法解析", what: "控制面无法解析该主机名。", steps: ["检查域名拼写", "确认集群 DNS 可解析内网域名", "改用可解析的地址后重试"] },
+  OUTBOUND_REDIRECT_DENIED: { title: "目标返回重定向", what: "平台不跟随重定向，避免跳转到内网地址。", steps: ["直接填写最终地址（GitLab 实例根地址）", "确认反向代理没有强制跳转", "保存后重新测试连接"] },
+  RATE_LIMITED: { title: "操作过于频繁", what: "触发限流或登录锁定。", steps: ["按 Retry-After 秒数等待后重试", "确认没有脚本循环重试", "多次登录失败请检查密码或联系平台管理员"] },
+  TLS_CERT_INVALID: { title: "TLS 证书不受信任", what: "代码源使用自签名或内部 CA 证书，平台无法验证。", steps: ["让管理员把内部 CA 加入平台信任链", "或为实例换用受信任证书", "不建议长期跳过校验"] },
+  REPO_NOT_FOUND: { title: "仓库或路径不存在", what: "token 可能没勾选这个仓库，或 owner/repo 写错。", steps: ["检查仓库路径是否为 owner/repo 或 group/project", "GitHub 确认 Repository access 已勾选该仓库", "GitLab 确认 Project Token 属于该项目"] },
+  SSH_KEY_INVALID: { title: "SSH 私钥无法解析", what: "私钥不是未加密的 OpenSSH/PEM 格式，或复制不完整。", steps: ["重新粘贴完整私钥（含 BEGIN/END 行）", "去掉私钥口令，或生成新的只读密钥", "确认没有把公钥填到私钥字段"] },
+  HOST_KEY_REQUIRED: { title: "缺少 known_hosts", what: "平台拒绝跳过主机指纹校验。", steps: ["在可信网络执行 ssh-keyscan <host>", "把输出粘贴到 known_hosts 字段", "重新测试连接"] },
+  HOST_KEY_MISMATCH: { title: "主机指纹不匹配", what: "目标主机返回的指纹与 known_hosts 不一致，可能被中间人篡改。", steps: ["向管理员核对主机指纹", "更新 known_hosts 后重试", "不要关闭校验来绕过"] },
+  SOURCE_AUTH_FAILED: { title: "代码源认证失败", what: "SSH 用户名或密钥未被仓库接受。", steps: ["确认公钥已添加为只读 Deploy Key", "确认用户名（通常为 git）", "确认 Deploy Key 没有勾选 write access"] },
+  NO_PERMISSION: { title: "没有权限执行该操作", what: "当前空间角色不允许此操作，或 token 缺少读取该仓库的权限。", steps: ["确认你在空间中的角色（viewer 只读）", "确认 token 已勾选目标仓库", "让 owner 授予 member 权限"] },
+  FORBIDDEN_PERMISSION: { title: "权限不足", what: "服务端返回 required_permissions，当前角色不具备该权限。", steps: ["查看提示中的 required_permissions", "联系空间 owner 在「设置与审计 → 角色」调整或分配角色", "private 凭证仅创建者可用；shared 凭证需 shared 权限"] },
+  PATH_NOT_FOUND: { title: "仓库路径或文件不存在", what: "分支、目录或 Dockerfile 路径在仓库中不存在。", steps: ["检查仓库路径与分支名", "确认 Dockerfile 在所选分支存在", "修正后重新探测"] },
+  SOURCE_CONFIG_INVALID: { title: "代码源配置不完整", what: "地址、仓库路径或凭证类型不匹配。", steps: ["检查是否填写实例根地址", "检查仓库路径格式", "重新选择凭证并测试连接"] },
+  SOURCE_NOT_GIT: { title: "目标不是 Git 仓库", what: "SSH 路径不是裸仓库或工作区。", steps: ["填写包含 .git 的仓库路径", "确认服务器目录存在", "确认使用只读账号"] },
+  DOCKERFILE_NOT_FOUND: { title: "找不到 Dockerfile", what: "所选分支下没有指定路径的 Dockerfile。", steps: ["确认分支正确", "确认 Dockerfile 路径是仓库内相对路径", "在仓库根目录添加 Dockerfile"] },
+  BUILD_FAILED: { title: "构建失败", what: "Runner 执行 Dockerfile 失败，具体原因在构建日志。", steps: ["打开构建日志查看错误行", "检查基础镜像是否可拉取", "修正 Dockerfile 后重新构建"] },
+  IMAGE_PULL_FAILED: { title: "镜像拉取失败", what: "集群无法从镜像仓库拉取构建产物。", steps: ["确认 target 可访问镜像仓库", "检查 registry 凭证与 pull secret", "确认镜像 digest 存在"] },
+  NAMESPACE_FORBIDDEN: { title: "namespace 无权限", what: "target 的 ServiceAccount 不能操作该 namespace。", steps: ["确认 namespace 与 target 配置一致", "让管理员补 RoleBinding", "不要改用 cluster-admin"] },
+  QUOTA_EXCEEDED: { title: "配额不足", what: "namespace 的 CPU / 内存配额不足以创建副本。", steps: ["降低副本数或资源 requests/limits", "让管理员提高 namespace 配额", "删除不用的工作负载"] },
+  VALIDATION_ERROR: { title: "表单校验未通过", what: "提交的字段不满足格式或必填要求。", steps: ["按字段旁提示修正", "检查是否粘贴了多余空格", "重试"] },
+  PLAN_EXPIRED: { title: "DeployPlan 已过期", what: "确认后超过有效期，计划不可再用。", steps: ["回到部署第 4 步重新生成 DeployPlan", "确认期间没有修改字段", "立即执行部署"] },
+  PLAN_INVALIDATED: { title: "DeployPlan 已失效", what: "字段修改或生成新计划使旧计划失效。", steps: ["重新确认并生成 DeployPlan", "核对摘要后部署"] },
+  TARGET_REQUIRED: { title: "缺少 K8s target", what: "部署需要至少一个 target 提供集群、namespace 与域名。", steps: ["添加 K3s target", "namespace 使用项目名推荐值", "保存后回到部署向导"] },
+  VOLUME_INVALID: { title: "存储卷配置不合法", what: "volumes 只支持引用已有 PVC（persistentVolumeClaim），卷名与 claimName 必须是合法 DNS label。", steps: ["卷名与 PVC 名使用小写字母、数字与连字符", "不要使用 hostPath / NFS / emptyDir / secret / configMap", "先在目标 namespace 创建 PVC 再引用"] },
+  VOLUME_MOUNT_INVALID: { title: "存储挂载配置不合法", what: "挂载只能通过 name 引用本 AppSpec 的存储卷，路径必须绝对且不能覆盖系统目录。", steps: ["挂载名必须与某个存储卷名一致", "mountPath 使用 /data 这类绝对路径，禁止 /、/proc、/sys、/dev", "subPath 不能以 / 开头，也不能包含 .."] },
+  PVC_NOT_FOUND: { title: "引用的 PVC 不存在", what: "部署预检在目标 namespace 中没有找到 AppSpec 引用的 PVC。", steps: ["kubectl -n <namespace> apply 你的 PVC 清单", "确认 PVC 与 target 在同一 namespace", "若权限自检提示缺少 persistentvolumeclaims get，请让管理员补 Role"] },
+  PVC_NOT_BOUND: { title: "PVC 尚未 Bound", what: "PVC 存在但未绑定到 PV，容器无法挂载。", steps: ["kubectl -n <namespace> get pvc 查看状态", "检查 StorageClass 与容量是否可满足", "状态为 Bound 后重新部署"] },
+  // 构建失败（internal/model/model.go 的稳定错误码）
+  DOCKERFILE_SYNTAX: { title: "Dockerfile 语法错误", what: "BuildKit 解析 Dockerfile 失败：指令拼写、参数或换行有误。", steps: ["按构建日志中的行号修正 Dockerfile", "确认指令大写、参数完整，续行只用反斜杠", "本地 docker build / buildctl 复现后再重新构建"] },
+  BASE_IMAGE_PULL: { title: "基础镜像拉取失败", what: "构建节点无法从 FROM 指定的仓库拉取基础镜像。", steps: ["核对镜像名、tag 与是否存在（含私有仓库路径）", "私有仓库需配置 registry 凭证，并确认构建节点可访问", "修正后点「重新构建」"] },
+  PROXY_UNREACHABLE: { title: "构建代理不可达", what: "构建节点到代理/镜像加速地址网络不可达或超时。", steps: ["检查代理地址、端口与协议是否正确", "确认 NO_PROXY 覆盖内网 GitLab / registry 域名", "由管理员在系统配置修正后重新构建"] },
+  REGISTRY_AUTH: { title: "镜像仓库认证失败", what: "推送构建产物时 registry 返回 401/403。", steps: ["确认 registry 凭证用户名与密码/Token 仍有效", "确认账号对目标 repository 有 push 权限", "在「凭证与仓库」重新测试后重新构建"] },
+  REGISTRY_UNREACHABLE: { title: "镜像仓库不可达", what: "构建节点无法连接 registry 主机。", steps: ["确认 registry 地址可从构建节点解析与访问", "内网仓库把域名加入 NO_PROXY 并放行端口", "确认 TLS 证书受信任后重新构建"] },
+  REGISTRY_DIGEST_MISMATCH: { title: "镜像 digest 回读不一致", what: "推送后仓库返回的 digest 与本地结果不一致，产物不可信。", steps: ["确认 registry 没有改写镜像（如代理缓存、镜像转换）", "重新构建一次确认是否稳定复现", "持续不一致请联系镜像仓库管理员"] },
+  REGISTRY_QUOTA: { title: "镜像仓库配额或限流", what: "registry 返回配额不足或 429 限流。", steps: ["清理不再使用的 tag / 项目", "提高仓库配额或等待限流窗口", "重新构建"] },
+  TIMEOUT: { title: "构建超时", what: "构建超过允许时长被中止，通常卡在依赖下载或大镜像层。", steps: ["检查构建日志最后阶段卡在哪里", "减少镜像层或使用缓存/内网镜像源", "必要时由管理员调整构建超时后重新构建"] },
+  DISK_FULL: { title: "构建节点磁盘不足", what: "Runner 工作目录或镜像存储空间耗尽。", steps: ["清理构建节点上的旧构建缓存与悬空镜像", "扩容磁盘或迁移构建目录", "确认空间充足后重新构建"] },
+  ARCHIVE_TOO_LARGE: { title: "源码快照超过上限", what: "仓库快照体积超过平台允许的最大值。", steps: ["在仓库添加 .dockerignore 排除 node_modules、dist 等", "不要提交大二进制或数据文件", "必要时由管理员调整快照上限"] },
+  SNAPSHOT_FAILED: { title: "读取源码快照失败", what: "Runner 拉取或打包只读快照失败。", steps: ["检查代码源凭证是否仍有效", "确认分支存在且仓库可读", "重新构建；持续失败时查看构建日志的网络错误"] },
+  NO_DOCKERFILE: { title: "分支中没有 Dockerfile", what: "构建时在所选分支的指定路径没有找到 Dockerfile。", steps: ["确认分支与 Dockerfile 路径", "在仓库根目录添加 Dockerfile 并提交", "重新构建"] },
+  CANCELED: { title: "构建已取消", what: "构建被用户或系统取消，未产生可用镜像。", steps: ["确认是否有人主动取消", "需要产物时点「重新构建」", "频繁被取消请检查并发与超时设置"] },
+  IMAGE_NOT_PUSHED: { title: "镜像尚未推送完成", what: "构建成功但镜像产物尚未写入仓库，无法部署。", steps: ["稍等后刷新构建详情，确认镜像产物 digest", "查看推送阶段日志是否被中断", "仍无产物时重新构建"] },
+  BUILD_NOT_FOUND: { title: "构建记录不存在", what: "构建 ID 不存在、已被清理或不属于当前空间。", steps: ["回到构建列表重新选择", "确认没有使用过期链接", "必要时重新触发构建"] },
+  BUILD_LEASE_LOST: { title: "Runner 租约丢失", what: "构建过程中 Runner 心跳中断，任务被回收。", steps: ["确认 Runner 进程与网络正常", "重新构建", "频繁出现请检查 Runner 副本与租约配置"] },
+  AI_UNAVAILABLE: { title: "AI 补全不可用", what: "配置的 AI 网关超时或不可达；平台会回退到规则生成。", steps: ["可直接使用内置规则生成的 AppSpec", "如需 AI 补全，请管理员检查网关与密钥", "重新生成 AppSpec"] },
+  AI_INVALID_OUTPUT: { title: "AI 返回内容不合法", what: "AI 输出不符合 AppSpec Schema，已被丢弃。", steps: ["使用规则结果或手动填写关键字段", "重试生成；持续失败请管理员检查模型配置"] },
+  // 部署失败（internal/deploy/types.go 与部署接口的稳定错误码）
+  PREFLIGHT_FAILED: { title: "部署预检未通过", what: "集群连通性、namespace、配额或 PVC 检查失败。", steps: ["确认 target 的 API 地址与 token 仍有效", "确认 namespace 存在且配额足够", "按事件里的具体资源修正后重试部署"] },
+  RBAC_DENIED: { title: "集群权限不足", what: "target 的 ServiceAccount 在目标 namespace 没有所需 verbs。", steps: ["按「K8s 目标 → 目标 SA 所需权限」补 Role", "在目标详情执行权限自检", "通过后重试部署；不要改用 cluster-admin"] },
+  APPLY_FAILED: { title: "清单应用失败", what: "server-side apply 被集群拒绝，常见于字段冲突或不可变字段。", steps: ["查看部署事件中的具体字段错误", "确认同名资源不是由其他工具创建（字段管理器冲突）", "修正后重试部署"] },
+  IMAGE_PULL_BACKOFF: { title: "镜像拉取失败（ImagePullBackOff）", what: "Pod 无法拉取镜像：地址、凭证或仓库不可达。", steps: ["确认镜像 digest 在仓库中存在", "确认 target 能访问 registry，且 pull secret 正确", "修正后重试部署"] },
+  IMAGE_PULL_SECRET_FAILED: { title: "镜像拉取凭证写入失败", what: "平台无法在 namespace 创建或更新 imagePullSecret。", steps: ["确认 target 具备 secrets 的 create/update 权限", "确认 registry 凭证未过期", "重试部署"] },
+  CRASH_LOOP_BACKOFF: { title: "容器反复重启（CrashLoopBackOff）", what: "应用启动即退出，通常是端口、启动命令或环境变量配置错误。", steps: ["查看部署事件中的 Pod 日志", "核对容器端口与 AppSpec 的 container_port", "修正镜像或配置后重试部署"] },
+  CREATE_CONTAINER_ERROR: { title: "容器创建失败", what: "kubelet 无法创建容器，常见于镜像入口或卷挂载错误。", steps: ["检查 Pod 事件中的 CreateContainerError 详情", "确认挂载路径与只读 PVC 配置", "修正后重试部署"] },
+  READINESS_TIMEOUT: { title: "Readiness 探测超时", what: "Pod 已启动但未在超时内通过就绪探针。", steps: ["确认探针路径与端口与应用实际监听一致", "确认 initialDelaySeconds 足够", "修正 AppSpec 后重新确认并部署"] },
+  ROLLOUT_TIMEOUT: { title: "Rollout 等待超时", what: "Deployment 在允许时间内没有完成可用副本更新。", steps: ["查看 Pod 状态与事件", "检查资源配额、调度与镜像拉取", "必要时回滚到上一 revision"] },
+  NAMESPACE_NOT_FOUND: { title: "namespace 不存在", what: "target 指向的 namespace 在集群中不存在。", steps: ["kubectl create namespace <ns> 或修正 target 配置", "确认 namespace 与项目一致", "重新部署"] },
+  HOST_CONFLICT: { title: "Ingress 域名冲突", what: "集群中已有其他 Ingress 使用相同 host/path。", steps: ["换一个唯一域名", "或先清理冲突的 Ingress", "重新生成 DeployPlan 后部署"] },
+  NO_PREVIOUS_REVISION: { title: "没有可回滚的 revision", what: "当前部署是首个 revision，或历史 revision 不可用。", steps: ["首个部署无法回滚，请修正后重新部署", "后续 revision 可在部署详情回滚"] },
+  DEPLOY_INTERRUPTED: { title: "部署被中断", what: "控制面重启或心跳超时，部署被标记为失败。", steps: ["确认集群中当前工作负载状态", "在部署详情点「重试部署」重新生成计划", "持续出现请检查控制面稳定性"] },
+  DEPLOY_IN_PROGRESS: { title: "已有进行中的部署", what: "同一应用同时只允许一个部署在执行。", steps: ["等待当前部署结束后重试", "在部署列表确认是否有卡住的任务", "不要重复点击确认部署"] },
+  DEPLOY_BUSY: { title: "部署暂时繁忙", what: "同一应用或 namespace 的执行槽被占用。", steps: ["稍后重试", "确认没有其他成员并发部署同一应用"] },
+  PLAN_USED: { title: "DeployPlan 已被使用", what: "该计划已执行过一次，不可重复部署。", steps: ["回到部署向导重新确认生成新计划", "核对摘要后再部署"] },
+  PLAN_UNUSABLE: { title: "DeployPlan 不可用", what: "计划已过期、已失效或字段被修改。", steps: ["在向导第 4 步重新生成 DeployPlan", "生成后立即部署"] },
+  PLAN_MISMATCH: { title: "DeployPlan 与当前内容不一致", what: "计划摘要与当前 spec / spec 版本不匹配。", steps: ["重新确认并生成计划", "不要在多处同时修改同一 spec"] },
+  PLAN_INCOMPLETE: { title: "DeployPlan 信息不完整", what: "计划缺少必需字段（namespace、镜像 digest 等）。", steps: ["回到向导检查第 1–3 步字段", "重新生成计划"] },
+  TARGET_MISMATCH: { title: "target 与项目不一致", what: "计划使用的 target 不是项目当前绑定的 target。", steps: ["确认项目绑定的 target", "重新生成 AppSpec 与计划"] },
+  APP_NAME_MISMATCH: { title: "应用名与项目不一致", what: "spec 中的应用名被改动，与项目固定应用名不一致。", steps: ["应用名由后端固定，请勿修改（输入框已只读）", "重新生成 AppSpec", "再确认生成计划"] },
+  APP_NAME_IMMUTABLE: { title: "应用名不可修改", what: "应用名在首次生成时固定，后续修改会被拒绝。", steps: ["应用名输入框已改为只读", "如确需改名，请新建项目", "重新生成 AppSpec 后再确认"] },
+};
+
+function errorTitle(code) {
+  return (ERROR_HELP[code] && ERROR_HELP[code].title) || "操作未完成";
+}
+
+function helpQuickStart() {
+  const steps = (state.onboarding && state.onboarding.steps) || [];
+  return `<div class="notice info">最短路径是 3 次主动作：创建示例 → 开始构建 → 确认并部署。页面跳转与确认勾选不计入。</div>
+    ${steps.map((step) => `<div class="start-step ${step.done ? "done" : ""}"><div class="idx">${step.done ? "✓" : ""}</div><div class="start-step-main"><b>${esc(step.title)}</b><span>${esc(step.hint)}</span></div><div class="start-step-actions"><a class="btn sm" href="${esc(step.href)}">打开</a></div></div>`).join("")}
+    <div class="help-shortcut"><a class="btn sm" href="#/resources/credentials">连接代码源</a><a class="btn sm" href="#/start">打开快速开始</a></div>`;
+}
+
+function helpConcepts() {
+  return HELP_CONCEPTS.map(([name, one, fill]) => `<details class="help-item"><summary>${esc(name)}</summary><div class="help-body"><p>${esc(one)}</p><p><b>我该填什么：</b>${esc(fill)}</p></div></details>`).join("");
+}
+
+function helpFAQ() {
+  return HELP_FAQ.map(([q, a]) => `<details class="help-item"><summary>${esc(q)}</summary><div class="help-body"><p>${esc(a)}</p></div></details>`).join("");
+}
+
+function helpErrors(activeCode) {
+  return Object.keys(ERROR_HELP).map((code) => {
+    const item = ERROR_HELP[code];
+    const open = code === activeCode ? " open" : "";
+    return `<details class="help-item"${open}><summary><span class="help-code">${esc(code)}</span> · ${esc(item.title)}</summary>
+      <div class="help-body"><p><b>这是什么：</b>${esc(item.what)}</p><p><b>怎么解决：</b></p><ol>${item.steps.map((step) => `<li>${esc(step)}</li>`).join("")}</ol></div>
+    </details>`;
+  }).join("");
+}
+
+function openHelp(tab = "start", code = "") {
+  state.helpTab = ["start", "concept", "faq", "error"].includes(tab) ? tab : "start";
+  const content = state.helpTab === "concept" ? helpConcepts()
+    : state.helpTab === "faq" ? helpFAQ()
+      : state.helpTab === "error" ? helpErrors(code)
+        : helpQuickStart();
+  openDrawer("帮助", "快速开始 / 概念 / FAQ / 排错；不含任何密钥", `
+    <div class="help-tabs">
+      ${[["start", "快速开始"], ["concept", "概念"], ["faq", "FAQ"], ["error", "排错"]].map(([key, label]) => `<button class="help-tab ${state.helpTab === key ? "active" : ""}" type="button" data-action="help-tab" data-tab="${key}">${label}</button>`).join("")}
+    </div>
+    ${content}`, `
+    <button class="btn" type="button" data-action="copy-diag">复制诊断信息</button>
+    <button class="btn primary" type="button" data-action="close-drawer">关闭</button>`);
+}
+
+async function copyDiagnostics() {
+  const text = [
+    `route=${location.hash || "#/overview"}`,
+    `space=${state.space ? state.space.name + " (" + state.space.id + ")" : "none"}`,
+    `role=${state.space ? state.space.role : "none"}`,
+    `user_agent=${navigator.userAgent}`,
+  ].join("\n");
+  try {
+    if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(text);
+    else throw new Error("clipboard unavailable");
+    toast("诊断信息已复制（不含密钥）", "ok");
+  } catch {
+    toast("复制失败，请手动记录路由与空间名", "err");
+  }
+}
+
 
 function toast(message, tone = "ok") {
   const node = document.createElement("div");
@@ -78,6 +259,25 @@ function toast(message, tone = "ok") {
 
 function notice(tone, message) {
   return `<div class="notice ${tone}">${message}</div>`;
+}
+
+// 构建/部署详情的错误条：错误码 + 人话标题 + 就地「这是什么 / 怎么解决」+ 明确下一步。
+function errorNotice(code, detail, actions = "") {
+  const help = ERROR_HELP[code];
+  const title = help ? help.title : "操作未完成";
+  return `<div class="notice err error-notice">
+    <div class="error-head"><span class="help-code">${esc(code)}</span> · <b>${esc(title)}</b></div>
+    <div class="error-detail">${esc(detail || "详细信息见下方日志与事件。")}</div>
+    ${help ? `<details class="error-help"><summary>这是什么 / 怎么解决</summary>
+      <p><b>这是什么：</b>${esc(help.what)}</p>
+      <p><b>怎么解决：</b></p><ol>${help.steps.map((step) => `<li>${esc(step)}</li>`).join("")}</ol>
+    </details>` : `<p class="hint">暂无该错误码的内置说明，可打开帮助按错误码检索或联系空间 owner。</p>`}
+    ${actions ? `<div class="error-actions">${actions}</div>` : ""}
+  </div>`;
+}
+
+function helpErrorButton(code) {
+  return `<button class="btn sm" type="button" data-action="open-help" data-tab="error" data-code="${esc(code)}">打开帮助 · 排错</button>`;
 }
 
 async function api(path, options = {}) {
@@ -97,7 +297,7 @@ async function api(path, options = {}) {
   if (text) {
     try { data = JSON.parse(text); } catch { data = { raw: text }; }
   }
-  if (res.status === 401) {
+  if (res.status === 401 && !options.silentAuth) {
     showLogin();
     throw new Error("登录已过期，请重新登录");
   }
@@ -105,19 +305,43 @@ async function api(path, options = {}) {
     const err = new Error((data && data.error && data.error.message) || `请求失败（HTTP ${res.status}）`);
     err.code = data && data.error && data.error.code;
     err.details = (data && data.error && data.error.details) || [];
+    err.requiredPermissions = (data && data.error && data.error.required_permissions) || [];
+    err.action = (data && data.error && data.error.action) || "";
+    if (err.code === "FORBIDDEN_PERMISSION") err.message = forbiddenMessage(err);
     throw err;
   }
   return data;
+}
+
+const ROLE_LABELS = { owner: "owner（空间所有者）", admin: "admin（运营）", member: "member（成员）", viewer: "viewer（只读）" };
+
+function roleLabel(name) {
+  return ROLE_LABELS[name] || name || "未知角色";
+}
+
+function forbiddenMessage(err) {
+  const perms = (err.requiredPermissions || []).join(" / ");
+  let text = err.message || "当前角色无权执行该操作";
+  if (perms) text += `；需要权限：${perms}`;
+  text += "。可联系空间 owner 在「设置与审计 → 角色 / 成员」调整角色。";
+  if (String(err.action || "").startsWith("credential.")) {
+    text += " private 凭证仅创建者可见、可用、可测试；shared 凭证由具备 shared 权限的角色管理。";
+  }
+  return text;
 }
 
 const state = {
   user: null,
   spaces: [],
   space: null,
+  permissions: new Set(),
+  role: null,
   creds: [],
   targets: [],
   projects: [],
   members: [],
+  roles: [],
+  invitations: [],
   audit: [],
   errors: {},
   details: {},
@@ -143,7 +367,33 @@ const state = {
   selfError: "",
   selfTimer: null,
   selfCountdown: null,
+  system: null,
+  systemError: "",
+  systemTest: null,
+  invite: null,
+  onboarding: null,
+  credentialTest: null,
+  generatedSSH: null,
+  demoBusy: false,
+  detect: null,
+  helpTab: "start",
 };
+
+function can(permission) {
+  return Boolean(permission && state.permissions && state.permissions.has(permission));
+}
+
+function canAny(permissions) {
+  return (permissions || []).some((p) => can(p));
+}
+
+function permissionTip(permission, extra = "") {
+  return `需要 ${permission}${extra ? `；${extra}` : ""}；可联系空间 owner 调整角色。`;
+}
+
+function disabledAttr(allowed, permission, extra = "") {
+  return allowed ? "" : `disabled title="${esc(permissionTip(permission, extra))}"`;
+}
 
 function listState(key) {
   if (!state.list[key]) state.list[key] = { page: 1, q: "", status: "", project: "", dense: false, size: 10 };
@@ -169,7 +419,7 @@ function pager(key, total, page, size) {
 }
 
 function table(headers, rows, empty = "暂无数据", dense = false) {
-  const head = headers.map((h) => (typeof h === "string" ? h : `<th class="${h.cls || ""}">${h.label}</th>`)).join("");
+  const head = headers.map((h) => (typeof h === "string" ? h : `<th scope="col" class="${h.cls || ""}">${h.label}</th>`)).join("");
   const body = rows.length
     ? rows.map((cells) => `<tr>${cells.join("")}</tr>`).join("")
     : `<tr><td colspan="${headers.length}">${esc(empty)}</td></tr>`;
@@ -177,7 +427,7 @@ function table(headers, rows, empty = "暂无数据", dense = false) {
 }
 
 function td(content, cls = "") { return `<td class="${cls}">${content}</td>`; }
-function th(label, cls = "") { return `<th class="${cls}">${label}</th>`; }
+function th(label, cls = "") { return `<th scope="col" class="${cls}">${label}</th>`; }
 
 function pageHead(title, sub, actions = "") {
   return `<div class="page-head">
@@ -193,16 +443,310 @@ function emptyState(title, hint, action = "") {
   </div>`;
 }
 
+// ---------- v3 引导层 ----------
+function credentialProviderOf(cred) {
+  return { git: "github", gitlab: "gitlab", ssh: "ssh" }[cred.type] || "";
+}
+
+function registryCredentials() {
+  return state.creds.filter((cred) => cred.type === "registry" && !cred.revoked_at);
+}
+
+function demoProject() {
+  if (state.onboarding && state.onboarding.demo) {
+    const found = state.projects.find((project) => project.id === state.onboarding.demo.id);
+    if (found) return found;
+  }
+  return state.projects.find((project) => project.source_kind === "demo") || null;
+}
+
+function sourceCredentials() {
+  return state.creds.filter((cred) => ["git", "gitlab", "ssh"].includes(cred.type) && !cred.revoked_at);
+}
+
+// 首次部署前置条件：只读现有 state.targets / state.creds / can()，不新增后端接口。
+// 没有对应 read 权限时标记为 unknown，既不谎报“已就绪”，也不在无权限时误禁用。
+function deployPreflight() {
+  const targetKnown = can("target.read");
+  const credKnown = can("credential.read");
+  const targets = targetKnown ? state.targets : [];
+  const registries = credKnown ? registryCredentials() : [];
+  const reasons = [];
+  if (!targetKnown) reasons.push("当前角色没有 target.read，无法确认 K3s 目标；请联系空间 owner 分配只读权限");
+  else if (!targets.length) reasons.push("缺少 K3s target：部署需要集群地址、namespace 与域名");
+  if (!credKnown) reasons.push("当前角色没有 credential.read，无法确认镜像仓库凭证");
+  else if (!registries.length) reasons.push("缺少 registry 凭证：构建会把镜像推送到你的镜像仓库");
+  return {
+    targetKnown,
+    credKnown,
+    targets,
+    registries,
+    targetReady: targetKnown && targets.length > 0,
+    registryReady: credKnown && registries.length > 0,
+    ready: targetKnown && targets.length > 0 && credKnown && registries.length > 0,
+    reasons,
+  };
+}
+
+function preflightRow(ok, label, detail, action = "") {
+  const tone = ok ? "ok" : "warn";
+  const mark = ok ? "✓" : "!";
+  return `<div class="preflight-row ${tone}">
+    <span class="preflight-dot ${tone}" aria-hidden="true">${mark}</span>
+    <div class="preflight-main"><b>${esc(label)}</b><span>${detail}</span></div>
+    ${action ? `<div class="preflight-action">${action}</div>` : ""}
+  </div>`;
+}
+
+function preflightCard() {
+  const pf = deployPreflight();
+  const canAddTarget = can("target.create");
+  const canAddRegistry = canAny(["credential.create_private", "credential.create_shared"]);
+  const targetDetail = !pf.targetKnown
+    ? "无 target.read 权限，无法读取 target 列表"
+    : pf.targetReady
+      ? `${pf.targets.length} 个可用：${pf.targets.slice(0, 2).map((target) => esc(target.name)).join("、")}${pf.targets.length > 2 ? " 等" : ""}`
+      : "还没有 K3s target；部署前必须至少有一个，namespace 与域名可沿用推荐值";
+  const registryDetail = !pf.credKnown
+    ? "无 credential.read 权限，无法读取凭证列表"
+    : pf.registryReady
+      ? `${pf.registries.length} 个可用 registry 凭证，构建时可直接复用`
+      : "还没有镜像仓库凭证；构建产物无处推送，部署也就无从谈起";
+  const targetAction = pf.targetReady ? "" : canAddTarget
+    ? `<button class="btn sm primary" type="button" data-action="target-drawer" data-preset="demo-node">添加 K3s</button>`
+    : `<span class="tip" title="${esc(permissionTip("target.create"))}">需要 target.create</span>`;
+  const registryAction = pf.registryReady ? "" : canAddRegistry
+    ? `<button class="btn sm primary" type="button" data-action="credential-drawer" data-type="registry">创建镜像仓库凭证</button>`
+    : `<span class="tip" title="${esc(permissionTip("credential.create_private"))}">需要 credential.create_*</span>`;
+  const deployAllowed = pf.ready && can("deployment.create");
+  const deployReason = !pf.ready
+    ? pf.reasons.join("；")
+    : !can("deployment.create") ? permissionTip("deployment.create") : "";
+  return `<section class="card preflight-card" aria-label="部署前置检查">
+    <div class="card-head">
+      <div><div class="card-title">部署前置检查</div><div class="card-sub">k3s target 与 registry 凭证就绪后才能部署；不用等到生成 plan 才报错</div></div>
+      <div class="right"><span class="badge ${pf.ready ? "ok" : "warn"}">${pf.ready ? "可部署" : "待补齐"}</span></div>
+    </div>
+    <div class="card-body">
+      ${preflightRow(pf.targetReady, "K3s target", targetDetail, targetAction)}
+      ${preflightRow(pf.registryReady, "Registry 凭证", registryDetail, registryAction)}
+      <div class="preflight-foot">
+        <button class="btn primary" type="button" data-action="start-deploy" ${deployAllowed ? "" : `disabled title="${esc(deployReason)}"`}>去部署</button>
+        <span class="preflight-reason" role="note">${deployAllowed ? "前置条件已满足，可进入部署向导。" : esc(deployReason)}</span>
+      </div>
+    </div>
+  </section>`;
+}
+
+async function loadOnboarding() {
+  if (!state.space) return;
+  try {
+    state.onboarding = await api(`/spaces/${state.space.id}/onboarding`);
+  } catch (err) {
+    state.errors.onboarding = err.message;
+  }
+}
+
+function renderOnboardingBadge() {
+  const badge = $("#nav-start-badge");
+  if (!badge) return;
+  const ob = state.onboarding;
+  if (!ob || ob.completed || ob.done_count >= ob.total) {
+    badge.hidden = true;
+    return;
+  }
+  badge.hidden = false;
+  badge.textContent = ob.done_count ? `${ob.done_count}/${ob.total}` : "新";
+}
+
+function onboardingStep(key) {
+  const ob = state.onboarding;
+  return ob && Array.isArray(ob.steps) ? ob.steps.find((step) => step.key === key) : null;
+}
+
+function startPrimary(ob) {
+  if (!ob) return { label: "重新加载", action: "start-reload" };
+  if (ob.completed || ob.done_count >= ob.total) {
+    const deploy = onboardingStep("deploy");
+    return { label: "查看部署结果", href: deploy && deploy.href ? deploy.href : "#/deployments" };
+  }
+  if (ob.skipped_at) return { label: "继续第 " + (ob.done_count + 1) + " 步", action: "start-resume" };
+  switch (ob.next_step) {
+    case "source": return { label: "连接代码源", href: "#/resources/credentials" };
+    case "project": return { label: "创建或导入项目", action: "start-project" };
+    case "build": return { label: "开始首次构建", action: "start-build" };
+    case "deploy": {
+      const pf = deployPreflight();
+      if (!pf.ready) return { label: "去部署", action: "start-deploy", disabled: true, reason: pf.reasons.join("；") };
+      return { label: "去部署", action: "start-deploy" };
+    }
+    default: return { label: "查看概览", href: "#/overview" };
+  }
+}
+
+function startActionButton(primary, cls = "btn primary") {
+  if (primary.href && !primary.disabled) return `<a class="${cls}" href="${primary.href}">${esc(primary.label)}</a>`;
+  const disabled = primary.disabled ? `disabled title="${esc(primary.reason || "")}" aria-describedby="start-primary-reason"` : "";
+  return `<button class="${cls}" type="button" data-action="${primary.action}" ${disabled}>${esc(primary.label)}</button>`;
+}
+
+function stepAction(stepKey) {
+  if (stepKey === "source") return { label: "连接代码源", href: "#/resources/credentials" };
+  if (stepKey === "project") return { label: "创建项目", action: "start-project" };
+  if (stepKey === "build") return { label: "开始构建", action: "start-build" };
+  return { label: "去部署", action: "start-deploy" };
+}
+
+function startChecklist(ob) {
+  if (!ob) return `<div class="empty-inline">引导状态加载失败，请刷新重试。</div>`;
+  return ob.steps.map((step, index) => {
+    const current = !step.done && ob.next_step === step.key;
+    const cls = step.done ? "done" : current ? "current" : "";
+    const pf = step.key === "deploy" ? deployPreflight() : null;
+    const action = step.done
+      ? `<a class="btn sm" href="${esc(step.href)}">查看</a>`
+      : pf && !pf.ready
+        ? `<button class="btn sm" type="button" disabled title="${esc(pf.reasons.join("；"))}">去部署</button>`
+        : startActionButton(stepAction(step.key), "btn sm");
+    return `<div class="start-step ${cls}">
+      <div class="idx">${step.done ? "✓" : index + 1}</div>
+      <div class="start-step-main">
+        <b>${esc(step.title)}</b>
+        <span>${esc(step.hint)}</span>
+        ${step.meta ? `<div class="meta">${esc(step.meta)}</div>` : ""}
+      </div>
+      <div class="start-step-actions">${action}</div>
+    </div>`;
+  }).join("");
+}
+
+function demoCard() {
+  const project = demoProject();
+  const ob = state.onboarding;
+  const targetCount = state.targets.length;
+  if (!project) {
+    const regs = registryCredentials();
+    const warn = regs.length
+      ? ""
+      : notice("warn", `构建会把镜像推送到你的镜像仓库。还没有 <b>registry</b> 凭证，创建示例后需补一个。${canAny(["credential.create_private","credential.create_shared"]) ? `<button class="help-inline-link" type="button" data-action="credential-drawer" data-type="registry">添加镜像仓库凭证</button>` : ""}`);
+    const targetHint = targetCount
+      ? `<div class="demo-facts"><span>已有 ${targetCount} 个 K3s target</span><span>可一键部署</span></div>`
+      : notice("info", `还没有 K3s target。可以先跑示例构建，部署前再添加；推荐 namespace <b>demo-node</b>、配额 1 vCPU / 1 GiB。`);
+    return `<div class="demo-box">
+      <h4>内置示例 demo-node</h4>
+      <div class="demo-sub">Node.js 20 + Express，监听 3000，提供 /healthz。代码内置，不需要代码源凭证。</div>
+      <div class="demo-facts"><span>Dockerfile 已内置</span><span>EXPOSE 3000</span><span>main</span></div>
+      ${warn}
+      <div class="demo-warn">${targetHint}</div>
+      <div class="demo-actions">
+        <button class="btn primary" type="button" data-action="demo-create" ${state.demoBusy ? "disabled" : disabledAttr(can("project.create"), "project.create")}>${state.demoBusy ? "创建中…" : "一键创建示例项目"}</button>
+        ${targetCount ? "" : `${can("target.create") ? `<button class="btn" type="button" data-action="target-drawer" data-preset="demo-node">添加 K3s</button>` : ""}`}
+      </div>
+    </div>`;
+  }
+  const buildStep = onboardingStep("build");
+  const deployStep = onboardingStep("deploy");
+  let primary;
+  if (deployStep && deployStep.done) primary = `<a class="btn primary" href="${esc(deployStep.href)}">查看部署结果</a>`;
+  else if (buildStep && buildStep.done) primary = `<button class="btn primary" type="button" data-action="demo-deploy" ${disabledAttr(can("deployment.create"), "deployment.create")}>一键部署</button>`;
+  else if (buildStep && buildStep.href && (buildStep.meta || "").includes("进行中")) primary = `<a class="btn primary" href="${esc(buildStep.href)}">查看构建</a>`;
+  else primary = `<button class="btn primary" type="button" data-action="demo-build" ${disabledAttr(can("build.trigger"), "build.trigger")}>开始构建</button>`;
+  return `<div class="demo-box">
+    <h4>${esc(project.name)} · 示例项目</h4>
+    <div class="demo-sub">来源：平台内置 · 分支 main · Dockerfile · 端口 3000</div>
+    <div class="demo-facts">
+      <span>${project.registry_credential_id ? "已绑定镜像仓库" : registryCredentials().length ? "构建时复用 registry 凭证" : "缺少 registry 凭证"}</span>
+      <span>${project.target_id ? "已绑定 target" : "尚未绑定 target"}</span>
+    </div>
+    ${!project.registry_credential_id && !registryCredentials().length ? notice("warn", `构建需要把镜像推送到 registry。还没有镜像仓库凭证，先补一个再开始。${canAny(["credential.create_private","credential.create_shared"]) ? `<button class="help-inline-link" type="button" data-action="credential-drawer" data-type="registry">添加镜像仓库凭证</button>` : ""}`) : ""}
+    ${project.target_id ? "" : notice("info", `部署前需要 K3s target。推荐 namespace <b>${esc(project.name)}</b>、配额 1 vCPU / 1 GiB。${can("target.create") ? `<button class="help-inline-link" type="button" data-action="target-drawer" data-preset="${esc(project.name)}">添加 K3s</button>` : ""}`)}
+    <div class="demo-actions">
+      ${primary}
+      <a class="btn" href="#/projects/${project.id}">项目详情</a>
+      <button class="btn" type="button" data-action="demo-reset-confirm" data-id="${project.id}" ${disabledAttr(can("project.create"), "project.create")}>重置示例</button>
+      <button class="btn danger" type="button" data-action="demo-delete" data-id="${project.id}" ${disabledAttr(can("project.create"), "project.create")}>删除示例</button>
+    </div>
+  </div>`;
+}
+
+function renderStart() {
+  const ob = state.onboarding;
+  const done = ob ? ob.done_count : 0;
+  const total = ob ? ob.total : 4;
+  const pct = Math.round((done / total) * 100);
+  const primary = startPrimary(ob);
+  const skipped = !!(ob && ob.skipped_at);
+  const heroSub = ob && ob.completed
+    ? "四步都已完成。可以回到示例项目查看 digest 与访问地址，或开始接入真实仓库。"
+    : "先连接代码源或直接用内置示例跑通构建与部署；卡住时打开右下角帮助。";
+  const clickCount = Number(sessionStorage.getItem("fc.flow.clicks") || 0);
+  return `<div class="stack">
+    <section class="start-hero">
+      <div class="start-hero-grid">
+        <div>
+          <div class="start-eyebrow">first run · 3–4 clicks</div>
+          <h2>从登录到<em>首次部署</em>，只需要一条最短路径。</h2>
+          <p>${esc(heroSub)}</p>
+          <div class="start-actions">
+            ${startActionButton(primary)}
+            ${ob && ob.done_count >= ob.total && !ob.completed_at ? `<button class="btn" type="button" data-action="start-complete">完成引导</button>` : ""}
+            ${ob && !ob.completed ? (skipped
+              ? `<button class="btn" type="button" data-action="start-resume">恢复引导</button>`
+              : `<button class="btn" type="button" data-action="start-skip">跳过引导</button>`) : ""}
+            <a class="btn" href="#/overview">先看看概览</a>
+          </div>
+          ${primary.disabled ? `<p id="start-primary-reason" class="start-blocked" role="note">去部署暂不可用：${esc(primary.reason)}</p>` : ""}
+          <div class="start-count">本次引导已点击 ${clickCount} 次（只统计创建示例 / 开始构建 / 保存 target / 确认部署）</div>
+        </div>
+        <div class="start-progress">
+          <svg class="progress-ring" viewBox="0 0 120 120" role="img" aria-label="已完成 ${done}/${total}">
+            <circle class="ring-track" cx="60" cy="60" r="52" pathLength="100"></circle>
+            <circle class="ring-value" cx="60" cy="60" r="52" pathLength="100" stroke-dasharray="${pct} 100"></circle>
+          </svg>
+          <div class="progress-ring-label"><b>${done}/${total}</b>${ob && ob.completed ? "全部完成" : "已完成"}</div>
+          <div class="start-note">${ob && ob.completed ? "引导已完成" : `还剩 ${total - done} 步`}</div>
+        </div>
+      </div>
+    </section>
+    ${preflightCard()}
+    <div class="split">
+      <div class="card">
+        <div class="card-head">
+          <div><div class="card-title">首次使用清单</div><div class="card-sub">状态由真实凭证、项目、构建与部署记录推导</div></div>
+          <div class="right"><span class="badge ${ob && ob.completed ? "ok" : "ai"}">快速开始 ${done}/${total}</span></div>
+        </div>
+        <div class="card-body">${startChecklist(ob)}</div>
+      </div>
+      <div class="stack">
+        ${demoCard()}
+        <div class="card">
+          <div class="card-head"><div class="card-title">卡在哪一步？</div></div>
+          <div class="card-body">
+            <div class="summary-list">
+              <div class="summary-row"><b>不知道 token 怎么建</b><span><button class="help-inline-link" type="button" data-action="open-help" data-tab="start">打开帮助 · 快速开始</button></span></div>
+              <div class="summary-row"><b>看不懂概念</b><span><button class="help-inline-link" type="button" data-action="open-help" data-tab="concept">空间 / 项目 / target / digest</button></span></div>
+              <div class="summary-row"><b>报错了</b><span><button class="help-inline-link" type="button" data-action="open-help" data-tab="error">按错误码查解决步骤</button></span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+
 function showLogin() {
   cleanupView();
   state.user = null;
   $("#app-panel").hidden = true;
+  $("#invite-panel").hidden = true;
   $("#login-panel").hidden = false;
   $("#login-password").value = "";
 }
 
 function showApp() {
   $("#login-panel").hidden = true;
+  $("#invite-panel").hidden = true;
   $("#app-panel").hidden = false;
 }
 
@@ -233,6 +777,8 @@ async function loadMe() {
   if (version && version.version) $("#version").textContent = `v${version.version}`;
   const navPlatform = $("#nav-platform");
   if (navPlatform) navPlatform.hidden = !(state.user && state.user.is_platform_admin);
+  const navSystem = $("#nav-system");
+  if (navSystem) navSystem.hidden = !(state.user && state.user.is_platform_admin);
   const saved = localStorage.getItem("fc.space");
   const space = state.spaces.find((item) => item.id === saved) || state.spaces[0];
   if (!space) {
@@ -246,7 +792,11 @@ async function loadMe() {
 }
 
 async function selectSpace(space) {
-  state.space = space;
+  const me = await api(`/me?space_id=${encodeURIComponent(space.id)}`);
+  state.user = me.user;
+  state.role = me.role || null;
+  state.permissions = new Set(me.permissions || []);
+  state.space = { ...space, role: state.role ? state.role.name : space.role, permissions: me.permissions || [] };
   localStorage.setItem("fc.space", space.id);
   state.details = {};
   state.deps = {};
@@ -262,38 +812,56 @@ async function selectSpace(space) {
   cleanupView();
   renderSpaceSelect();
   setSpaceLabels();
+  applyNavPermissions();
   await loadBase();
+}
+
+async function refreshSpaceData() {
+  if (!state.space) return;
+  const current = state.spaces.find((item) => item.id === state.space.id) || state.space;
+  await selectSpace(current);
+  await route();
+}
+
+// 重新请求 /me?space_id，重建权限与导航；角色被调整后不能继续显示旧按钮。
+async function reloadSpaceIdentity() {
+  if (!state.space) return;
+  const me = await api(`/me?space_id=${encodeURIComponent(state.space.id)}`);
+  state.user = me.user;
+  state.spaces = me.spaces || state.spaces;
+  state.role = me.role || null;
+  state.permissions = new Set(me.permissions || []);
+  const entry = state.spaces.find((item) => item.id === state.space.id);
+  state.space = { ...(entry || state.space), role: state.role ? state.role.name : entry && entry.role, permissions: me.permissions || [] };
+  renderSpaceSelect();
+  setSpaceLabels();
+  applyNavPermissions();
 }
 
 async function loadBase() {
   if (!state.space) return;
   const sid = state.space.id;
   state.errors = {};
-  const results = await Promise.allSettled([
-    api(`/spaces/${sid}/credentials`),
-    api(`/spaces/${sid}/targets`),
-    api(`/spaces/${sid}/projects`),
-    api(`/spaces/${sid}/members`),
-    api(`/spaces/${sid}/audit-events?limit=20`),
-  ]);
-  const names = ["credentials", "targets", "projects", "members", "audit"];
-  const setters = [
-    (v) => { state.creds = v.items || []; },
-    (v) => { state.targets = v.items || []; },
-    (v) => { state.projects = v.items || []; },
-    (v) => { state.members = v.items || []; },
-    (v) => { state.audit = v.items || []; },
-  ];
+  const tasks = [];
+  if (can("credential.read")) tasks.push({ name: "credentials", request: api(`/spaces/${sid}/credentials`), reset: () => { state.creds = []; }, set: (v) => { state.creds = v.items || []; } });
+  if (can("target.read")) tasks.push({ name: "targets", request: api(`/spaces/${sid}/targets`), reset: () => { state.targets = []; }, set: (v) => { state.targets = v.items || []; } });
+  if (can("project.read")) tasks.push({ name: "projects", request: api(`/spaces/${sid}/projects`), reset: () => { state.projects = []; }, set: (v) => { state.projects = v.items || []; } });
+  if (can("member.read")) tasks.push({ name: "members", request: api(`/spaces/${sid}/members`), reset: () => { state.members = []; }, set: (v) => { state.members = v.items || []; } });
+  if (can("role.read")) tasks.push({ name: "roles", request: api(`/spaces/${sid}/roles`), reset: () => { state.roles = []; }, set: (v) => { state.roles = v.items || []; } });
+  if (can("audit.read")) tasks.push({ name: "audit", request: api(`/spaces/${sid}/audit-events?limit=20`), reset: () => { state.audit = []; }, set: (v) => { state.audit = v.items || []; } });
+  if (can("space.read")) tasks.push({ name: "onboarding", request: api(`/spaces/${sid}/onboarding`), reset: () => { state.onboarding = null; }, set: (v) => { state.onboarding = v; } });
+  if (can("member.read")) {
+    tasks.push({ name: "invitations", request: api(`/spaces/${sid}/invitations`), reset: () => { state.invitations = []; }, set: (v) => { state.invitations = v.items || []; } });
+  } else {
+    state.invitations = [];
+  }
+  const results = await Promise.allSettled(tasks.map((task) => task.request));
   results.forEach((result, index) => {
     if (result.status === "fulfilled") {
-      setters[index](result.value);
+      tasks[index].set(result.value);
     } else {
-      state.errors[names[index]] = result.reason.message;
-      if (names[index] === "credentials") state.creds = [];
-      if (names[index] === "targets") state.targets = [];
-      if (names[index] === "projects") state.projects = [];
-      if (names[index] === "members") state.members = [];
-      if (names[index] === "audit") state.audit = [];
+      state.errors[tasks[index].name] = result.reason.message;
+      tasks[index].reset();
     }
   });
 }
@@ -309,6 +877,62 @@ function cleanupView() {
 }
 
 // ---------- 路由 ----------
+const ROUTE_PERMISSIONS = {
+  overview: "space.read",
+  start: "space.read",
+  projects: "project.read",
+  project: "project.read",
+  builds: "build.read",
+  build: "build.read",
+  deployments: "deployment.read",
+  deployment: "deployment.read",
+  deploy: "deployment.create",
+  resources: null,
+  settings: null,
+  credentialsNew: null,
+};
+
+function applyNavPermissions() {
+  for (const item of $$(".nav-item[data-perm]")) {
+    item.hidden = !can(item.dataset.perm);
+  }
+  const groups = $$(".nav-group");
+  groups.forEach((group) => {
+    let node = group.nextElementSibling;
+    let visible = false;
+    while (node && !node.classList.contains("nav-group")) {
+      if (node.classList.contains("nav-item") && !node.hidden) visible = true;
+      node = node.nextElementSibling;
+    }
+    group.hidden = !visible;
+  });
+}
+
+function requiredPermission(route) {
+  if (route.name === "credentialsNew") return canAny(["credential.create_private", "credential.create_shared"]) ? null : "credential.create_private";
+  if (route.name === "resources") return canAny(["credential.read", "target.read"]) ? null : (route.tab === "targets" ? "target.read" : "credential.read");
+  if (route.name === "settings") {
+    if (route.tab === "platform" || route.tab === "system") return "__platform_admin__";
+    return {
+      members: "member.read", roles: "role.read", runners: "runner.read",
+      audit: "audit.read", space: "space.read",
+    }[route.tab] || "space.read";
+  }
+  if (route.name === "project") {
+    if (route.tab === "builds") return "build.read";
+    if (route.tab === "deployments") return "deployment.read";
+    return "project.read";
+  }
+  return ROUTE_PERMISSIONS[route.name] || null;
+}
+
+function forbiddenPage(permission) {
+  if (permission === "__platform_admin__") {
+    return `<div class="stack">${notice("warn", "此页面仅平台管理员可见。")}${emptyState("403 · 需要平台管理员", "系统配置与平台升级不属于空间角色权限，请联系平台管理员。", `<a class="btn" href="#/overview">返回概览</a>`)}</div>`;
+  }
+  return `<div class="stack">${emptyState("403 · 权限不足", permissionTip(permission), `<a class="btn" href="#/overview">返回概览</a>`)}${notice("info", "页面不会发起该页 API 请求；服务端仍会独立校验权限，隐藏入口不等于安全边界。")}</div>`;
+}
+
 function parseRoute() {
   const raw = (location.hash || "#/overview").slice(1);
   const [path, queryString] = raw.split("?");
@@ -316,6 +940,8 @@ function parseRoute() {
   const query = new URLSearchParams(queryString || "");
   const [first, second, third] = segments;
   if (!first || first === "overview") return { name: "overview", query };
+  if (first === "start") return { name: "start", query };
+  if (first === "credentials" && second === "new") return { name: "credentialsNew", provider: third || "", query };
   if (first === "projects") {
     if (!second) return { name: "projects", query };
     return { name: "project", id: second, tab: third || "overview", query };
@@ -329,6 +955,7 @@ function parseRoute() {
     return { name: "deployment", id: second, query };
   }
   if (first === "deploy") return { name: "deploy", query };
+  if (first === "invite" && second) return { name: "invite", token: second, query };
   if (first === "resources") return { name: "resources", tab: second || "credentials", query };
   if (first === "settings") return { name: "settings", tab: second || "members", query };
   return { name: "overview", unknown: true, query };
@@ -347,6 +974,8 @@ function setCrumbs(route) {
     .map((part, i) => (i === parts.length - 1 ? `<span class="current">${esc(part)}</span>` : `<b>${esc(part)}</b>`))
     .join('<span class="sep">/</span>');
   let parts = ["工作台", "概览"];
+  if (route.name === "start") parts = ["工作台", "快速开始"];
+  if (route.name === "credentialsNew") parts = ["资源", "凭证与仓库", "连接代码源"];
   if (route.name === "projects") parts = ["工作台", "项目"];
   if (route.name === "project") {
     const project = projectOf(route.id);
@@ -358,16 +987,19 @@ function setCrumbs(route) {
   if (route.name === "deployment") parts = ["部署", route.id.slice(0, 8)];
   if (route.name === "deploy") parts = ["部署", "新建部署"];
   if (route.name === "resources") parts = ["资源", route.tab === "targets" ? "K8s 目标" : "凭证与仓库"];
-  if (route.name === "settings") parts = ["设置与审计", { members: "成员", runners: "执行器", audit: "审计", space: "空间设置", platform: "平台升级" }[route.tab] || route.tab];
+  if (route.name === "settings") parts = ["设置与审计", { members: "成员", roles: "角色", runners: "执行器", audit: "审计", space: "空间设置", platform: "平台升级", system: "系统配置" }[route.tab] || route.tab];
   $("#crumbs").innerHTML = crumb(parts);
 }
 
 function setActiveNav(route) {
-  const group = { overview: "overview", projects: "projects", project: "projects", builds: "builds", build: "builds", deployments: "deployments", deployment: "deployments", deploy: "deployments", resources: "resources", settings: "settings" }[route.name];
+  const group = { start: "start", overview: "overview", projects: "projects", project: "projects", builds: "builds", build: "builds", deployments: "deployments", deployment: "deployments", deploy: "deployments", resources: "resources", credentialsNew: "resources", settings: "settings" }[route.name];
   for (const item of $$(".nav-item")) {
     const target = item.dataset.route;
     const exact = route.name === "resources" ? item.getAttribute("href").endsWith(`/${route.tab}`) : route.name === "settings" ? item.getAttribute("href").endsWith(`/${route.tab}`) : true;
-    item.classList.toggle("active", target === group && exact);
+    const active = target === group && exact;
+    item.classList.toggle("active", active);
+    if (active) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
   }
 }
 
@@ -381,6 +1013,10 @@ async function route() {
     history.replaceState(null, "", "#/overview");
     parsed = { name: "overview", query: new URLSearchParams() };
   }
+  if (parsed.name === "invite") {
+    await openInvite(parsed.token);
+    return;
+  }
   if (!state.user) return;
   state.route = parsed;
   const seq = ++state.seq;
@@ -388,6 +1024,15 @@ async function route() {
   setCrumbs(parsed);
   setActiveNav(parsed);
   closeNav();
+  const required = requiredPermission(parsed);
+  if (required === "__platform_admin__" && !(state.user && state.user.is_platform_admin)) {
+    $("#page").innerHTML = forbiddenPage(required);
+    return;
+  }
+  if (required && required !== "__platform_admin__" && !can(required)) {
+    $("#page").innerHTML = forbiddenPage(required);
+    return;
+  }
   $("#page").innerHTML = loadingPage();
   try {
     await loadRouteData(parsed);
@@ -399,6 +1044,7 @@ async function route() {
 }
 
 async function loadRouteData(route) {
+  if (route.name === "start" || route.name === "credentialsNew") { await loadOnboarding(); return; }
   if (route.name === "overview") { await loadRecent(); return; }
   if (route.name === "project") {
     await loadProjectDetail(route.id);
@@ -409,8 +1055,14 @@ async function loadRouteData(route) {
   if (route.name === "build") { await loadBuild(route.id); return; }
   if (route.name === "deployments") { await loadAllDeps(); return; }
   if (route.name === "deployment") { await loadDeployment(route.id); return; }
-  if (route.name === "deploy") { await initWizard(route.query); }
+  if (route.name === "deploy") {
+    await initWizard(route.query);
+    if (route.query.get("demo") === "1" && state.wizard && state.wizard.buildId && !state.wizard.raw) {
+      await autoDemoWizard();
+    }
+  }
   if (route.name === "settings" && route.tab === "platform") { await loadSelf(); }
+  if (route.name === "settings" && route.tab === "system" && state.user && state.user.is_platform_admin) { await loadSystemSettings(); }
 }
 
 function renderCurrent() {
@@ -418,6 +1070,8 @@ function renderCurrent() {
   const route = state.route;
   let html = "";
   switch (route.name) {
+    case "start": html = renderStart(); break;
+    case "credentialsNew": html = renderStart(); break;
     case "overview": html = renderOverview(); break;
     case "projects": html = renderProjects(); break;
     case "project": html = renderProject(route); break;
@@ -431,6 +1085,7 @@ function renderCurrent() {
     default: html = renderOverview();
   }
   $("#page").innerHTML = html;
+  document.body.dataset.route = route.name;
   afterRender(route);
 }
 
@@ -560,7 +1215,7 @@ function renderOverview() {
 
   return `${pageHead(`概览`, `空间 <b>${esc(state.space ? state.space.name : "")}</b> 的资源与最近活动`, `
       <button class="btn" type="button" data-action="refresh">刷新</button>
-      <button class="btn primary" type="button" data-action="deploy-new">新建部署</button>
+      <button class="btn primary" type="button" data-action="deploy-new" ${disabledAttr(can("deployment.create"), "deployment.create")}>新建部署</button>
     `)}
     ${state.errors.projects ? notice("err", esc(state.errors.projects)) : ""}
     <div class="stack">
@@ -630,10 +1285,11 @@ function renderProjects() {
 
   return `${pageHead("项目", "源码接入、Dockerfile 与镜像仓库配置", `
       <button class="btn" type="button" data-action="refresh">刷新</button>
-      <button class="btn primary" type="button" data-action="project-drawer">新建项目</button>
+      ${can("project.create") ? `<button class="btn primary" type="button" data-action="project-drawer">新建项目</button>` : `<span class="tip" title="${esc(permissionTip("project.create"))}">新建项目需要 project.create</span>`}
     `)}
     ${state.errors.projects ? notice("err", esc(state.errors.projects)) : ""}
-    <div class="card">
+    ${state.projects.length === 0 ? emptyState("还没有项目", "项目把「一个仓库、一个 Dockerfile、一个部署目标」绑在一起；也可以先试用内置示例。", `${can("project.create") ? `<button class="btn primary" type="button" data-action="project-drawer">创建第一个项目</button>` : `<span class="tip" title="${esc(permissionTip("project.create"))}">创建项目需要 project.create</span>`}<div class="hint">或到「快速开始」用示例项目试用</div>`) : ""}
+    ${state.projects.length === 0 ? "" : `<div class="card">
       <div class="card-head">
         <div><div class="card-title">全部项目</div><div class="card-sub">共 ${state.projects.length} 个</div></div>
         <div class="right">
@@ -649,7 +1305,7 @@ function renderProjects() {
         ${table([th("项目"), th("来源", "col-optional"), th("镜像仓库", "col-optional"), th("状态"), th("更新时间", "col-optional"), th("", "right")], body, "暂无项目，点击右上角新建。", current.dense)}
         ${pager("projects", total, current.page, current.size)}
       </div>
-    </div>`;
+    </div>`}`;
 }
 
 // ---------- 项目详情 ----------
@@ -664,8 +1320,8 @@ function renderProject(route) {
   const builds = (detail && detail.builds) || [];
   const tabs = `<div class="tabs">
     ${projectTab(route.id, "overview", "概览", tab)}
-    ${projectTab(route.id, "builds", `构建 ${builds.length ? `(${builds.length})` : ""}`, tab)}
-    ${projectTab(route.id, "deployments", `部署 ${deps.length ? `(${deps.length})` : ""}`, tab)}
+    ${can("build.read") ? projectTab(route.id, "builds", `构建 ${builds.length ? `(${builds.length})` : ""}`, tab) : ""}
+    ${can("deployment.read") ? projectTab(route.id, "deployments", `部署 ${deps.length ? `(${deps.length})` : ""}`, tab) : ""}
     ${projectTab(route.id, "settings", "设置", tab)}
   </div>`;
   let body = "";
@@ -677,14 +1333,14 @@ function renderProject(route) {
   return `${pageHead(esc(project.name), `${esc(sourceLabel(project.source_kind))} · <span class="mono">${esc(project.image_repository || "未设置镜像仓库")}</span>`, `
       <span class="badge ${statusTone(project.status)}">${esc(project.status)}</span>
       <button class="btn" type="button" data-action="refresh">刷新</button>
-      <a class="btn primary" href="#/deploy?project=${project.id}">新建部署</a>
+      <button class="btn primary" type="button" data-action="deploy-new" ${disabledAttr(can("deployment.create"), "deployment.create")}>新建部署</button>
     `)}
     ${tabs}
     <div class="stack" data-tab-panel>${body}</div>`;
 }
 
 function projectTab(id, tab, label, active) {
-  return `<a class="tab ${active === tab ? "active" : ""}" href="#/projects/${id}/${tab}">${esc(label)}</a>`;
+  return `<a class="tab ${active === tab ? "active" : ""}" href="#/projects/${id}/${tab}" ${active === tab ? 'aria-current="page"' : ""}>${esc(label)}</a>`;
 }
 
 function projectOverviewTab(project, detail, builds, deps) {
@@ -743,7 +1399,7 @@ function projectBuildsTab(projectId, builds) {
         <form class="inline-form" data-form="build" data-project="${projectId}">
           <label class="field grow">分支<input name="ref" class="input" placeholder="留空使用默认分支"></label>
           <label class="field grow">构建参数<input name="args" class="input" placeholder="VERSION=1.0.0,DEBUG=false"></label>
-          <button class="btn primary" type="submit">开始构建</button>
+          <button class="btn primary" type="submit" ${disabledAttr(can("build.trigger"), "build.trigger")}>开始构建</button>
         </form>
       </div>
     </div>
@@ -784,8 +1440,8 @@ function projectSettingsTab(project) {
           <div class="summary-row"><b>绑定目标</b><span>${esc(project.target_id || "未绑定")}</span></div>
         </div>
         <div class="form-actions">
-          <button class="btn" type="button" disabled>编辑项目（未开放）</button>
-          <button class="btn danger" type="button" disabled>删除项目（未开放）</button>
+          <button class="btn" type="button" disabled title="${esc(can("project.update") ? "项目编辑 API 尚未开放" : permissionTip("project.update"))}">编辑项目（未开放）</button>
+          <button class="btn danger" type="button" disabled title="${esc(can("project.delete") ? "项目删除 API 尚未开放" : permissionTip("project.delete"))}">删除项目（未开放）</button>
         </div>
       </div>
     </div>`;
@@ -817,6 +1473,7 @@ function renderBuilds() {
       <button class="btn" type="button" data-action="refresh">刷新</button>
       <a class="btn primary" href="#/projects">选择项目构建</a>
     `)}
+    ${can("project.read") ? "" : notice("warn", "跨项目构建列表需要 project.read：当前实现是逐个项目读取详情后聚合，没有项目读权限时无法列出其他项目的构建。请从有权限的项目进入「构建」页查看，而不是把这里当成“暂无记录”。")}
     <div class="card">
       <div class="card-head">
         <div><div class="card-title">全部构建</div><div class="card-sub">共 ${builds.length} 条，展示最近 20 条/项目</div></div>
@@ -834,7 +1491,7 @@ function renderBuilds() {
         </div>
       </div>
       <div class="card-body tight">
-        ${table([th("构建"), th("项目", "col-optional"), th("分支", "col-optional"), th("状态"), th("耗时", "col-optional"), th("时间", "col-optional"), th("", "right")], body, "暂无构建记录。", current.dense)}
+        ${table([th("构建"), th("项目", "col-optional"), th("分支", "col-optional"), th("状态"), th("耗时", "col-optional"), th("时间", "col-optional"), th("", "right")], body, can("project.read") ? "暂无构建记录。" : "缺少 project.read，无法聚合跨项目构建。", current.dense)}
         ${pager("builds", total, current.page, current.size)}
       </div>
     </div>`;
@@ -864,11 +1521,14 @@ function renderBuild(route) {
   return `${pageHead(`构建 ${esc(build.id.slice(0, 8))}`, `${esc(project ? project.name : "—")} · <span class="mono">${esc(build.commit_sha || "—")}</span>`, `
       <span id="build-live" class="badge ${statusTone(build.status)}">${esc(build.status)}${build.error_code ? ` · ${esc(build.error_code)}` : ""}</span>
       <button class="btn" type="button" data-action="refresh">刷新</button>
-      ${active ? `<button class="btn danger" type="button" data-action="cancel-build" data-id="${build.id}">取消构建</button>` : ""}
+      ${active ? `<button class="btn danger" type="button" data-action="cancel-build" data-id="${build.id}" ${disabledAttr(can("build.cancel"), "build.cancel")}>取消构建</button>` : ""}
       ${project ? `<button class="btn" type="button" data-action="rebuild" data-project="${project.id}" data-ref="${esc(build.ref || "")}">重新构建</button>` : ""}
       ${build.status === "SUCCEEDED" && project ? `<a class="btn primary" href="#/deploy?project=${project.id}&build=${build.id}">基于此构建部署</a>` : ""}
     `)}
-    ${build.error_code ? notice("err", `<b>${esc(build.error_code)}</b>：${esc(build.error_detail || "构建失败")}`) : ""}
+    ${build.error_code ? errorNotice(build.error_code, build.error_detail || "构建失败", `
+      ${project ? `<button class="btn sm primary" type="button" data-action="rebuild" data-project="${project.id}" data-ref="${esc(build.ref || "")}">重新构建</button>` : ""}
+      ${project ? `<a class="btn sm" href="#/projects/${project.id}">返回项目</a>` : `<a class="btn sm" href="#/builds">返回构建列表</a>`}
+      ${helpErrorButton(build.error_code)}`) : ""}
     <div class="stack">
       <div class="card">
         <div class="card-head"><div class="card-title">构建信息</div></div>
@@ -929,8 +1589,9 @@ function renderDeployments() {
   ]);
   return `${pageHead("部署", "revision、Pod 状态与回滚；回滚复用历史 digest", `
       <button class="btn" type="button" data-action="refresh">刷新</button>
-      <button class="btn primary" type="button" data-action="deploy-new">新建部署</button>
+      <button class="btn primary" type="button" data-action="deploy-new" ${disabledAttr(can("deployment.create"), "deployment.create")}>新建部署</button>
     `)}
+    ${can("project.read") ? "" : notice("warn", "跨项目部署列表需要 project.read：当前实现是逐个读取项目部署记录后聚合，没有项目读权限时无法列出其他项目的部署。请从有权限的项目进入「部署」页查看，而不是把这里当成“暂无记录”。")}
     <div class="card">
       <div class="card-head">
         <div><div class="card-title">全部部署</div><div class="card-sub">共 ${deps.length} 条</div></div>
@@ -948,7 +1609,7 @@ function renderDeployments() {
         </div>
       </div>
       <div class="card-body tight">
-        ${table([th("Revision"), th("状态"), th("镜像 digest", "col-optional"), th("Namespace", "col-optional"), th("错误码", "col-optional"), th("时间", "col-optional"), th("", "right")], body, "暂无部署记录。", current.dense)}
+        ${table([th("Revision"), th("状态"), th("镜像 digest", "col-optional"), th("Namespace", "col-optional"), th("错误码", "col-optional"), th("时间", "col-optional"), th("", "right")], body, can("project.read") ? "暂无部署记录。" : "缺少 project.read，无法聚合跨项目部署。", current.dense)}
         ${pager("deployments", total, current.page, current.size)}
       </div>
     </div>`;
@@ -981,9 +1642,13 @@ function renderDeployment(route) {
       <span id="dep-live" class="badge ${statusTone(dep.status)}">${esc(dep.status)}</span>
       <button class="btn" type="button" data-action="refresh">刷新</button>
       <a class="btn" href="#/projects/${dep.project_id}/deployments">项目部署</a>
-      <button class="btn danger" type="button" data-action="rollback" data-id="${dep.id}" ${rollbackable ? "" : "disabled"}>回滚到上一 revision</button>
+      <button class="btn danger" type="button" data-action="rollback" data-id="${dep.id}" ${rollbackable && can("deployment.rollback") ? "" : `disabled title="${esc(can("deployment.rollback") ? "没有可回滚的上一 revision" : permissionTip("deployment.rollback"))}"`}>回滚到上一 revision</button>
     `)}
-    ${dep.error_code ? notice("err", `<b>${esc(dep.error_code)}</b>：${esc(dep.error_detail || "部署失败")}`) : ""}
+    ${dep.error_code ? errorNotice(dep.error_code, dep.error_detail || "部署失败", `
+      <a class="btn sm" href="#/projects/${dep.project_id}">返回项目</a>
+      <a class="btn sm primary" href="#/deploy?project=${dep.project_id}">重试部署</a>
+      ${rollbackable && can("deployment.rollback") ? `<button class="btn sm" type="button" data-action="rollback" data-id="${dep.id}">回滚到上一 revision</button>` : ""}
+      ${helpErrorButton(dep.error_code)}`) : ""}
     ${!terminal ? notice("info", "部署正在执行，页面每 2 秒自动刷新；离开页面会停止轮询。") : ""}
     ${access ? notice("ok", `访问地址：<a class="mono" href="${esc(access)}" target="_blank" rel="noreferrer">${esc(access)}</a>`) : ""}
     <div class="stack">
@@ -1035,6 +1700,7 @@ async function initWizard(query) {
       artifact: null,
       dirty: false,
       error: "",
+      volumeRowsExtra: 0,
     };
   } else if (buildId) {
     state.wizard.buildId = buildId;
@@ -1061,7 +1727,7 @@ function renderWizard() {
     ${stepLabels.map((label, index) => {
       const n = index + 1;
       const cls = wizard.step === n ? "active" : wizard.step > n ? "done" : "";
-      return `${index ? '<span class="step-line"></span>' : ""}<button type="button" class="step ${cls}" data-action="wizard-step" data-step="${n}"><span class="num">${wizard.step > n ? "✓" : n}</span><span class="lbl">${label}</span></button>`;
+      return `${index ? '<span class="step-line"></span>' : ""}<button type="button" class="step ${cls}" data-action="wizard-step" data-step="${n}" ${wizard.step === n ? 'aria-current="step"' : ""}><span class="num">${wizard.step > n ? "✓" : n}</span><span class="lbl">${label}</span></button>`;
     }).join("")}
   </div>`;
 
@@ -1075,11 +1741,12 @@ function renderWizard() {
 
   const footer = `<div class="wizard-footer">
       <span class="hint">步骤 ${wizard.step}/4 · ${esc(stepLabels[wizard.step - 1])}</span>
+      ${wizard.step === 4 && project && !project.target_id ? `<span class="preflight-reason" role="note">项目未绑定 K3s target，无法生成 DeployPlan；请返回第 1 步补齐。</span>` : ""}
       <div class="right">
         ${wizard.step > 1 ? `<button class="btn" type="button" data-action="wizard-prev">上一步</button>` : ""}
         ${wizard.step < 4 ? `<button class="btn primary" type="button" data-action="wizard-next">下一步</button>` : ""}
-        ${wizard.step === 4 && wizard.raw ? `<button class="btn" type="button" data-action="wizard-save">保存并重新校验</button><button class="btn primary" type="button" data-action="wizard-confirm">确认并生成 DeployPlan</button>` : ""}
-        ${wizard.plan ? `<button id="deploy-plan-btn" class="btn primary" type="button" data-action="wizard-deploy" ${wizard.planState && wizard.planState.usable === false ? "disabled" : ""}>部署到 K3s</button>` : ""}
+        ${wizard.step === 4 && wizard.raw ? `<button class="btn" type="button" data-action="wizard-save">保存并重新校验</button><button class="btn primary" type="button" data-action="wizard-confirm" ${project && !project.target_id ? `disabled title="项目未绑定 K3s target"` : disabledAttr(can("deployment.confirm"), "deployment.confirm")}>确认并生成 DeployPlan</button>` : ""}
+        ${wizard.plan ? `<button id="deploy-plan-btn" class="btn primary" type="button" data-action="wizard-deploy" ${wizard.planState && wizard.planState.usable === false ? "disabled" : disabledAttr(can("deployment.create"), "deployment.create")}>确认并部署</button>` : ""}
       </div>
     </div>`;
 
@@ -1094,21 +1761,59 @@ function renderWizard() {
     ${footer}`;
 }
 
+function wizardPreflight(project) {
+  const credKnown = can("credential.read");
+  const registries = credKnown ? registryCredentials() : [];
+  const target = project && project.target_id ? state.targets.find((item) => item.id === project.target_id) : null;
+  const targetReady = Boolean(project && project.target_id);
+  const registryReady = Boolean(project && project.registry_credential_id) || registries.length > 0;
+  const targetDetail = targetReady
+    ? `已绑定 ${esc(target ? `${target.name} · ${target.namespace}` : shortDigest(project.target_id, 12))}`
+    : "项目未绑定 target；部署需要集群地址、namespace 与域名";
+  const registryDetail = project && project.registry_credential_id
+    ? "项目已绑定镜像仓库凭证"
+    : registries.length
+      ? `构建时复用 ${registries.length} 个可用 registry 凭证`
+      : credKnown ? "缺少 registry 凭证，构建无法推送镜像" : "无 credential.read 权限，无法确认镜像仓库凭证";
+  const targetAction = targetReady ? "" : can("target.create")
+    ? `<button class="btn sm" type="button" data-action="target-drawer" data-preset="${esc((project && project.name) || "demo-node")}">添加 K3s</button>`
+    : `<span class="tip" title="${esc(permissionTip("target.create"))}">需要 target.create</span>`;
+  const registryAction = registryReady ? "" : canAny(["credential.create_private", "credential.create_shared"])
+    ? `<button class="btn sm" type="button" data-action="credential-drawer" data-type="registry">创建镜像仓库凭证</button>`
+    : `<span class="tip" title="${esc(permissionTip("credential.create_private"))}">需要 credential.create_*</span>`;
+  return `<div class="preflight-inline">
+    ${preflightRow(targetReady, "K3s target", targetDetail, targetAction)}
+    ${preflightRow(registryReady, "Registry 凭证", registryDetail, registryAction)}
+  </div>`;
+}
+
 function wizardStepBasic(wizard, project, builds) {
   const spec = wizard.raw;
   const projectOptions = state.projects.map((item) => `<option value="${item.id}" ${item.id === wizard.projectId ? "selected" : ""}>${esc(item.name)} · ${esc(item.status)}</option>`).join("");
   const buildOptions = builds.length
     ? builds.map((build) => `<option value="${build.id}" ${build.id === wizard.buildId ? "selected" : ""}>${esc((build.commit_sha || build.id).slice(0, 8))} · ${esc(build.ref || "—")} · ${esc(fmtTime(build.created_at))}</option>`).join("")
     : `<option value="">暂无成功构建</option>`;
-  const base = `<div class="form-section"><div class="form-section-title">来源</div>
+  const credKnown = can("credential.read");
+  const registryReady = Boolean(project && project.registry_credential_id) || (credKnown && registryCredentials().length > 0);
+  const registryBlocked = credKnown && !registryReady;
+  const generateReason = !project || !wizard.buildId
+    ? "请先选择项目与成功构建"
+    : !can("project.build")
+      ? permissionTip("project.build")
+      : registryBlocked ? "缺少 registry 凭证，构建无法推送镜像" : "";
+  const base = `<div class="form-section"><div class="form-section-title">部署前置检查</div>
+      ${wizardPreflight(project)}
+    </div>
+    <div class="form-section"><div class="form-section-title">来源</div>
       <div class="form-grid">
         <label class="field">项目<select name="project_id" data-wizard-project>${projectOptions}</select></label>
         <label class="field">成功构建<select name="build_id" data-wizard-build>${buildOptions}</select></label>
       </div>
       <div class="form-actions">
-        <button class="btn primary" type="button" data-action="wizard-generate" ${project && wizard.buildId ? "" : "disabled"}>生成 AppSpec</button>
+        <button class="btn primary" type="button" data-action="wizard-generate" ${generateReason ? `disabled title="${esc(generateReason)}"` : ""}>生成 AppSpec</button>
         ${wizard.artifact && wizard.artifact.digest ? `<span class="hint mono">digest ${esc(shortDigest(wizard.artifact.digest, 24))}</span>` : `<span class="hint">会重新读取只读快照并抽取证据</span>`}
       </div>
+      ${generateReason ? `<p class="preflight-reason" role="note">生成 AppSpec 暂不可用：${esc(generateReason)}</p>` : ""}
     </div>`;
   if (!spec) {
     return `${base}<div class="empty-inline">尚未生成 AppSpec。选择项目与成功构建后点击「生成 AppSpec」。</div>`;
@@ -1121,7 +1826,7 @@ function wizardStepBasic(wizard, project, builds) {
       <div class="form-section">
         <div class="form-section-title">应用</div>
         <div class="form-grid">
-          <label class="field">应用名<input name="app_name" value="${esc(app.name || "")}" required></label>
+          <label class="field">应用名（只读）<input class="locked" name="app_name" value="${esc(app.name || "")}" readonly title="应用名由后端按项目固定，修改会被拒绝（APP_NAME_IMMUTABLE）"></label>
           <label class="field">镜像 digest（只读）<input class="locked" value="${esc((spec.image && spec.image.digest) || "")}" readonly></label>
           <label class="field">副本数<input name="replicas" type="number" min="1" max="50" value="${esc(spec.replicas || 1)}"></label>
           <label class="field">更新策略<select name="strategy">
@@ -1163,7 +1868,15 @@ function wizardStepNetwork(wizard) {
         </select></label>
         <label class="field">TLS Secret<input name="ingress_tls_secret" value="${esc(ingress.tls_secret || "")}" placeholder="可选，目标 namespace 中已存在"></label>
       </div>
-      <div class="notice info">存储：当前 AppSpec 仅生成无状态工作负载，持久卷与 PVC 未开放。</div>
+      <div class="notice info">存储卷只引用目标 namespace 中已存在的 PVC；平台不会创建或删除 PVC。请先 kubectl apply 并确认 Bound；RWO 卷请使用 Recreate 策略。</div>
+    </div>
+    <div class="form-section">
+      <div class="form-section-title">存储卷</div>
+      <div class="volume-list" data-volume-list>${volumeRows(wizard)}</div>
+      <div class="form-actions">
+        <button class="btn sm" type="button" data-action="wizard-add-volume">添加存储卷</button>
+        <span class="hint">卷名与挂载名一致；只读挂载请勾选「只读」；subPath 可选。</span>
+      </div>
     </div>
     <div class="form-section">
       <div class="form-section-title">环境变量</div>
@@ -1177,8 +1890,53 @@ function wizardStepNetwork(wizard) {
   </form>`;
 }
 
-function wizardStepHealth(wizard) {
-  const spec = wizard.raw;
+// 存储卷行由 spec.volumes 与 spec.volume_mounts 联合派生：孤儿挂载也要显示，避免表单静默丢弃。
+function volumeRowPairs(spec) {
+  const volumes = Array.isArray(spec.volumes) ? spec.volumes : [];
+  const mounts = Array.isArray(spec.volume_mounts) ? spec.volume_mounts : [];
+  const mountsByName = new Map();
+  mounts.forEach((mount) => {
+    if (mount && mount.name && !mountsByName.has(mount.name)) mountsByName.set(mount.name, mount);
+  });
+  const rows = [];
+  const used = new Set();
+  volumes.forEach((volume) => {
+    const name = (volume && volume.name) || "";
+    const claim = (volume && volume.persistent_volume_claim) || {};
+    const mount = (name && mountsByName.get(name)) || {};
+    if (name) used.add(name);
+    rows.push({ name, claim: claim.claim_name || "", path: mount.mount_path || "", sub: mount.sub_path || "", ro: !!claim.read_only || !!mount.read_only });
+  });
+  mounts.forEach((mount) => {
+    if (!mount || !mount.name || used.has(mount.name)) return;
+    rows.push({ name: mount.name, claim: "", path: mount.mount_path || "", sub: mount.sub_path || "", ro: !!mount.read_only });
+  });
+  return rows;
+}
+
+function volumeRowHtml(row, index) {
+  return `<div class="volume-row" data-volume-row>
+    <label class="field">卷名<input data-vol-name value="${esc(row.name)}" placeholder="data"></label>
+    <label class="field">PVC 名<input data-vol-claim value="${esc(row.claim)}" placeholder="app-data"></label>
+    <label class="field">挂载路径<input data-vol-path value="${esc(row.path)}" placeholder="/data"></label>
+    <label class="field">subPath（可选）<input data-vol-sub value="${esc(row.sub)}" placeholder="可选"></label>
+    <label class="check-field"><input type="checkbox" data-vol-ro ${row.ro ? "checked" : ""}><span>只读</span></label>
+    <button class="btn sm danger" type="button" data-action="wizard-remove-volume" data-index="${index}">移除</button>
+  </div>`;
+}
+
+function volumeRows(wizard) {
+  const rows = volumeRowPairs(wizard.raw || {});
+  const extra = Math.max(0, Number(wizard.volumeRowsExtra) || 0);
+  const html = rows.map((row, index) => volumeRowHtml(row, index));
+  for (let i = 0; i < extra; i += 1) {
+    html.push(volumeRowHtml({ name: "", claim: "", path: "", sub: "", ro: false }, rows.length + i));
+  }
+  if (!html.length) return `<div class="empty-inline">未配置存储卷。需要持久化时点击「添加存储卷」并填写目标 namespace 中已存在的 PVC。</div>`;
+  return html.join("");
+}
+
+function wizardStepHealth(wizard) {  const spec = wizard.raw;
   if (!spec) return `<div class="empty-inline">请先在步骤 1 生成 AppSpec。</div>`;
   const readiness = (spec.probes && spec.probes.readiness) || {};
   const liveness = (spec.probes && spec.probes.liveness) || {};
@@ -1212,6 +1970,19 @@ function wizardStepHealth(wizard) {
   </form>`;
 }
 
+function storageSummary(spec) {
+  const volumes = Array.isArray(spec.volumes) ? spec.volumes : [];
+  const mounts = Array.isArray(spec.volume_mounts) ? spec.volume_mounts : [];
+  if (!volumes.length) return "未引用 PVC";
+  return volumes.map((volume) => {
+    const claim = (volume.persistent_volume_claim && volume.persistent_volume_claim.claim_name) || "—";
+    const mount = mounts.find((item) => item && item.name === volume.name) || {};
+    const readOnly = (volume.persistent_volume_claim && volume.persistent_volume_claim.read_only) || mount.read_only;
+    const sub = mount.sub_path ? `（subPath ${mount.sub_path}）` : "";
+    return `${volume.name}: ${claim} → ${mount.mount_path || "—"}${sub}${readOnly ? " · 只读" : ""}`;
+  }).join("；");
+}
+
 function wizardStepConfirm(wizard) {
   const spec = wizard.raw;
   if (!spec) return `<div class="empty-inline">请先在步骤 1 生成 AppSpec。</div>`;
@@ -1234,7 +2005,16 @@ function wizardStepConfirm(wizard) {
   const issueItems = issues.map((issue) => `<li class="${issue.severity === "warning" ? "warning" : "error"}">${esc(issue.field)} · ${esc(issue.code)} · ${esc(issue.message)}</li>`).join("") || `<li class="muted">无校验问题</li>`;
   const status = (wizard.validation && wizard.validation.status) || "";
   const ready = status === "PENDING_CONFIRM" || status === "CONFIRMED";
+  const lowFields = Object.keys(fields).filter((path) => (fields[path].confidence || 0) < 0.6 && fields[path].origin === "ai");
+  const project = projectOf(wizard.projectId);
+  const target = project && project.target_id ? state.targets.find((item) => item.id === project.target_id) : null;
+  const namespace = (wizard.plan && wizard.plan.namespace) || (target && target.namespace) || "未绑定 target";
+  const host = (wizard.plan && wizard.plan.ingress_host) || (ingress.enabled ? ingress.host : "");
+  const digest = (spec.image && spec.image.digest) || "—";
+  const oneLine = `把 ${shortDigest(digest, 26)}（构建 #${String(wizard.buildId || "").slice(0, 8)}）部署到 ${namespace}。${host ? `对外地址 ${host}，` : ""}首次部署为 revision 1。`;
   return `<div class="stack">
+    ${lowFields.length ? `<div class="notice warn low-confidence">${lowFields.length} 个字段置信度较低：${lowFields.slice(0, 4).map((path) => `${esc(path)}（${Math.round((fields[path].confidence || 0) * 100)}%）`).join("、")}。<button class="help-inline-link" type="button" data-action="wizard-accept-recs">使用全部推荐值</button></div>` : ""}
+    <div class="one-line-summary">${esc(oneLine)}</div>
     <div class="card">
       <div class="card-head"><div><div class="card-title">部署摘要</div><div class="card-sub">确认前请检查镜像 digest、端口与资源</div></div><div class="right">${ready ? `<span class="badge ok">${status === "CONFIRMED" ? "已确认" : "可确认"}</span>` : `<span class="badge warn">${esc(status || "待校验")}</span>`}</div></div>
       <div class="card-body">
@@ -1244,6 +2024,7 @@ function wizardStepConfirm(wizard) {
           <div class="summary-row"><b>副本 / 端口</b><span>${esc(spec.replicas || 1)} 副本 · 容器 ${esc(ports.container_port || "—")} → Service ${esc(ports.service_port || "—")}</span></div>
           <div class="summary-row"><b>资源</b><span>requests ${esc(resources.requests.cpu || "—")} / ${esc(resources.requests.memory || "—")} · limits ${esc(resources.limits.cpu || "—")} / ${esc(resources.limits.memory || "—")}</span></div>
           <div class="summary-row"><b>Ingress</b><span>${ingress.enabled ? `${esc(ingress.host || "未填 host")}${esc(ingress.path || "/")} · ${ingress.tls ? "TLS" : "HTTP"}` : "未启用"}</span></div>
+          <div class="summary-row"><b>存储</b><span>${esc(storageSummary(spec))}</span></div>
           <div class="summary-row"><b>Readiness</b><span>${esc(readiness.path || "—")}:${esc(readiness.port || "—")}</span></div>
         </div>
         ${ready ? "" : notice("warn", "存在阻塞确认的问题，请返回修改字段或查看后端校验信息。")}
@@ -1293,6 +2074,17 @@ function renderPlanBox(wizard) {
 
 // ---------- 渲染后：SSE / 轮询 / 倒计时 ----------
 function afterRender(route) {
+  renderOnboardingBadge();
+  if (route.name === "credentialsNew") {
+    openCredentialWizard(route.provider || "github");
+    history.replaceState(null, "", "#/resources/credentials");
+    // 深链背景页与最终地址保持一致：抽屉后面直接渲染资源页，而不是快速开始。
+    const next = parseRoute();
+    state.route = next;
+    setCrumbs(next);
+    setActiveNav(next);
+    $("#page").innerHTML = renderResources(next);
+  }
   if (route.name === "build") openBuildStream(route.id);
   if (route.name === "deployment") {
     const data = state.deployment && state.deployment.id === route.id ? state.deployment.data : null;
@@ -1335,7 +2127,13 @@ function openBuildStream(id) {
     const known = state.buildData && state.buildData.id === id ? state.buildData.data.build.status : "";
     if (!["QUEUED", "BUILDING", "PUSHING"].includes(known)) return;
     toast("构建已结束", "ok");
-    loadBuild(id, true).then(() => renderCurrent()).catch(() => {});
+    loadBuild(id, true).then(() => {
+      if (state.route.query && state.route.query.get("from") === "start") {
+        setTimeout(() => navigate("#/start"), 900);
+        return;
+      }
+      renderCurrent();
+    }).catch(() => {});
   });
   source.onerror = () => {
     if (state.events) log.textContent += "[连接中断，自动重连中…]\n";
@@ -1387,14 +2185,34 @@ function startPlanTimer() {
 
 // ---------- 资源 ----------
 function renderResources(route) {
-  const tab = route.tab === "targets" ? "targets" : "credentials";
+  const canCred = can("credential.read");
+  const canTarget = can("target.read");
+  let tab = route.tab === "targets" ? "targets" : "credentials";
+  // 当前 Tab 无权限时切到有权限的 Tab，不渲染 403。
+  if (tab === "targets" && !canTarget) {
+    if (canCred) {
+      navigate("#/resources/credentials");
+      return loadingPage();
+    }
+    return forbiddenPage("target.read");
+  }
+  if (tab === "credentials" && !canCred) {
+    if (canTarget) {
+      navigate("#/resources/targets");
+      return loadingPage();
+    }
+    return forbiddenPage("credential.read");
+  }
   const tabs = `<div class="tabs">
-    <a class="tab ${tab === "credentials" ? "active" : ""}" href="#/resources/credentials">凭证与仓库</a>
-    <a class="tab ${tab === "targets" ? "active" : ""}" href="#/resources/targets">K8s 目标</a>
+    ${canCred ? `<a class="tab ${tab === "credentials" ? "active" : ""}" href="#/resources/credentials" ${tab === "credentials" ? 'aria-current="page"' : ""}>凭证与仓库</a>` : ""}
+    ${canTarget ? `<a class="tab ${tab === "targets" ? "active" : ""}" href="#/resources/targets" ${tab === "targets" ? 'aria-current="page"' : ""}>K8s 目标</a>` : ""}
   </div>`;
+  const canCreateCred = canAny(["credential.create_private", "credential.create_shared"]);
   const head = pageHead("资源", "凭证加密存储；K8s 目标使用 namespace 级最小权限", `
     <button class="btn" type="button" data-action="refresh">刷新</button>
-    <button class="btn primary" type="button" data-action="${tab === "targets" ? "target-drawer" : "credential-drawer"}">${tab === "targets" ? "接入 K3s" : "新建凭证"}</button>
+    ${tab === "targets"
+      ? (can("target.create") ? `<button class="btn primary" type="button" data-action="target-drawer">接入 K3s</button>` : `<span class="tip" title="${esc(permissionTip("target.create"))}">接入 K3s 需要 target.create</span>`)
+      : (canCreateCred ? `<button class="btn" type="button" data-action="credential-drawer">其他凭证类型</button><button class="btn primary" type="button" data-action="credential-wizard" data-provider="github">连接代码源</button>` : `<span class="tip" title="${esc(permissionTip("credential.create_private"))}">创建凭证需要 credential.create_private</span>`)}
   `);
   return `${head}${tabs}<div class="stack" data-tab-panel>${tab === "targets" ? renderTargets() : renderCredentials()}</div>`;
 }
@@ -1409,18 +2227,36 @@ function renderCredentials() {
   });
   const { rows, total, ls: current } = paginate(filtered, "credentials", 12);
   const types = [...new Set(state.creds.map((cred) => cred.type))];
-  const body = rows.map((cred) => [
-    td(`<span class="cell-title">${esc(cred.type)}</span><div class="cell-sub mono">${esc(cred.id.slice(0, 8))}</div>`),
-    td(esc(cred.visibility || "space"), "col-optional"),
-    td(esc((cred.allowed_uses || []).join(", ") || "—"), "col-optional"),
-    td(`<span class="mono">${esc(shortDigest(cred.fingerprint, 22))}</span>`, "col-optional"),
-    td(esc(fmtTime(cred.created_at)), "col-optional"),
-    td(`<div class="actions"><button class="btn sm danger" type="button" data-action="revoke-credential" data-id="${cred.id}">撤销</button></div>`, "right"),
-  ]);
+  const body = rows.map((cred) => {
+    const own = state.user && cred.owner_user_id === state.user.id;
+    const privateCred = cred.visibility === "private";
+    const canTest = privateCred ? (own && can("credential.test_own")) : can("credential.test_shared");
+    const canDelete = privateCred ? (own && can("credential.delete_own")) : can("credential.delete_shared");
+    const testableType = ["git", "gitlab"].includes(cred.type);
+    const testTip = !testableType ? "该类凭证在连接向导或项目校验中测试" : privateCred ? permissionTip("credential.test_own", "private 仅创建者可测试") : permissionTip("credential.test_shared", "shared 由具备 shared 权限的角色测试");
+    return [
+      td(`<span class="cell-title">${esc(credentialProviderLabel(cred))}</span><div class="cell-sub mono">${esc(cred.id.slice(0, 8))}</div>`),
+      td(esc(privateCred ? "仅本人" : "空间共享") + (privateCred && !own ? `<div class="cell-sub">他人 private（不可操作）</div>` : ""), "col-optional"),
+      td(esc((cred.allowed_uses || []).join(", ") || "—"), "col-optional"),
+      td(`<span class="mono">${esc(shortDigest(cred.fingerprint, 22))}</span>`, "col-optional"),
+      td(esc(fmtTime(cred.created_at)), "col-optional"),
+      td(`<div class="actions">
+        <button class="btn sm" type="button" data-action="test-credential" data-id="${cred.id}" ${(canTest && testableType) ? "" : `disabled title="${esc(testTip)}"`}>测试</button>
+        <button class="btn sm danger" type="button" data-action="revoke-credential" data-id="${cred.id}" ${canDelete ? "" : disabledAttr(false, privateCred ? "credential.delete_own" : "credential.delete_shared", privateCred ? "private 仅创建者可撤销" : "shared 由具备 shared 权限的角色撤销")}>撤销</button>
+      </div>`, "right"),
+    ];
+  });
+  const empty = state.creds.length === 0
+    ? `${emptyState("还没有任何凭证", "平台需要只读权限读取仓库与 Dockerfile，密钥加密保存、保存后不可回读。", canAny(["credential.create_private", "credential.create_shared"]) ? `<button class="btn primary" type="button" data-action="credential-wizard" data-provider="github">连接代码源</button>` : "")}
+      <p class="hint">还没有 target 或项目也可以先跑内置示例。</p>`
+    : "";
   return `${state.errors.credentials ? notice("err", esc(state.errors.credentials)) : ""}
+    ${notice("info", "private 凭证仅创建者可见、可用、可测试、可撤销；shared 凭证由具备 credential.create_shared/test_shared/delete_shared 的角色管理，member 可在项目与构建中引用，但看不到明文。")}
+    ${empty}
+    ${providerCards()}
     <div class="card">
       <div class="card-head">
-        <div><div class="card-title">凭证</div><div class="card-sub">共 ${state.creds.length} 个；明文永不返回</div></div>
+        <div><div class="card-title">已保存凭证</div><div class="card-sub">共 ${state.creds.length} 个；明文永不返回，只显示指纹</div></div>
         <div class="right">
           <input class="search" type="search" placeholder="搜索类型 / 指纹" value="${esc(current.q)}" data-filter="credentials.q">
           <select class="filter-select" data-filter="credentials.status">
@@ -1431,11 +2267,81 @@ function renderCredentials() {
         </div>
       </div>
       <div class="card-body tight">
-        ${table([th("类型"), th("可见性", "col-optional"), th("用途", "col-optional"), th("指纹", "col-optional"), th("创建时间", "col-optional"), th("", "right")], body, "暂无凭证。", current.dense)}
+        ${table([th("类型"), th("可见性", "col-optional"), th("用途", "col-optional"), th("指纹", "col-optional"), th("创建时间", "col-optional"), th("", "right")], body, "暂无已保存凭证；从上方选择代码源开始连接。", current.dense)}
         ${pager("credentials", total, current.page, current.size)}
       </div>
     </div>`;
 }
+
+function visibilitySelect() {
+  const shared = can("credential.create_shared");
+  return `<select name="visibility"><option value="private" selected>仅本人（private）</option><option value="shared" ${shared ? "" : "disabled"}>空间共享（shared，需要 credential.create_shared）</option></select>`;
+}
+
+function credentialProviderLabel(cred) {
+  if (cred.type === "git") return "GitHub · fine-grained PAT";
+  if (cred.type === "gitlab") return "GitLab · Access Token";
+  if (cred.type === "ssh") return "SSH · 只读部署密钥";
+  if (cred.type === "registry") return "镜像仓库 · registry";
+  return cred.type;
+}
+
+const CREDENTIAL_PROVIDERS = [
+  {
+    key: "github",
+    title: "GitHub",
+    sub: "github.com",
+    recommended: true,
+    desc: "授权指定仓库的只读内容，最小权限，可随时撤销。",
+    scopes: ["Contents: Read"],
+    note: "不需要 OAuth；按仓库选择，权限比 classic token 更小。",
+  },
+  {
+    key: "gitlab",
+    title: "自建 GitLab",
+    sub: "gitlab.example.com",
+    desc: "填写你的 GitLab 地址，用 Access Token 只读仓库。",
+    scopes: ["read_repository", "read_api（可选）"],
+    note: "支持 Project / Group / Personal Token；不需要管理员账号。",
+  },
+  {
+    key: "ssh",
+    title: "SSH",
+    sub: "git.example.com:22",
+    desc: "用平台生成的只读部署密钥访问 Git 仓库。",
+    scopes: ["只读 Deploy Key"],
+    note: "私钥平台加密保存；公钥只读，不可推送。",
+  },
+];
+
+function providerCards() {
+  return `<div class="provider-grid">
+    ${CREDENTIAL_PROVIDERS.map((provider) => `<div class="provider-card ${provider.recommended ? "recommended" : ""}">
+      <div class="row between">
+        <h4>${esc(provider.title)}${provider.recommended ? ` <span class="badge ai">推荐</span>` : ""}</h4>
+        <span class="provider-sub mono">${esc(provider.sub)}</span>
+      </div>
+      <p>${esc(provider.desc)}</p>
+      <div class="demo-facts">${provider.scopes.map((scope) => `<span class="scope-pill">${esc(scope)}</span>`).join("")}</div>
+      <div class="provider-sub">${esc(provider.note)}</div>
+      <div class="provider-foot">
+        <span class="secret-note">密钥只写不回读</span>
+        ${canAny(["credential.create_private", "credential.create_shared"]) ? `<button class="btn primary sm" type="button" data-action="credential-wizard" data-provider="${provider.key}">开始连接</button>` : `<span class="tip" title="${esc(permissionTip("credential.create_private"))}">需要创建凭证权限</span>`}
+      </div>
+    </div>`).join("")}
+  </div>`;
+}
+
+
+// 目标 namespace 级 SA 所需权限（与 internal/kube/probe.go 的 requiredResources 保持一致）。
+const TARGET_PERMISSIONS = [
+  ["deployments", "apps", "get, list, watch, create, update, patch, delete"],
+  ["services", "core", "get, list, watch, create, update, patch, delete"],
+  ["ingresses", "networking.k8s.io", "get, list, watch, create, update, patch, delete"],
+  ["configmaps", "core", "get, list, watch, create, update, patch, delete"],
+  ["secrets", "core", "get, list, watch, create, update, patch, delete"],
+  ["persistentvolumeclaims", "core", "get（只读，部署前校验引用的 PVC）"],
+];
 
 function renderTargets() {
   const body = state.targets.map((target) => [
@@ -1444,55 +2350,208 @@ function renderTargets() {
     td(`<span class="mono">${esc(target.api_server || "—")}</span>`, "col-optional"),
     td(badge(target.status)),
     td(esc(fmtTime(target.last_probed_at)), "col-optional"),
-    td(`<div class="actions"><button class="btn sm" type="button" data-action="probe-target" data-id="${target.id}">权限自检</button><button class="btn sm danger" type="button" data-action="delete-target" data-id="${target.id}">删除</button></div>`, "right"),
+    td(`<div class="actions">
+      <button class="btn sm" type="button" data-action="probe-target" data-id="${target.id}" ${disabledAttr(can("target.test"), "target.test")}>权限自检</button>
+      <button class="btn sm danger" type="button" data-action="delete-target" data-id="${target.id}" ${disabledAttr(can("target.delete"), "target.delete")}>删除</button>
+    </div>`, "right"),
   ]);
   return `${state.errors.targets ? notice("err", esc(state.errors.targets)) : ""}
-    <div class="card">
+    ${state.targets.length === 0 ? emptyState("还没有 K8s 目标", "部署需要至少一个 target；namespace、配额与域名有推荐值，保存后可自检权限。", can("target.create") ? `<button class="btn primary" type="button" data-action="target-drawer" data-preset="demo-node">添加 K3s 目标</button>` : `<span class="tip" title="${esc(permissionTip("target.create"))}">添加 K3s 目标需要 target.create</span>`) : ""}
+    ${state.targets.length === 0 ? "" : `<div class="card">
       <div class="card-head">
         <div><div class="card-title">K8s 目标</div><div class="card-sub">只接受 namespace 级 SA token 或 kubeconfig；拒绝 cluster-admin</div></div>
         <div class="right"><span class="badge outline">${state.targets.length} 个</span></div>
       </div>
       <div class="card-body tight">${table([th("名称"), th("Namespace"), th("API Server", "col-optional"), th("状态"), th("最近自检", "col-optional"), th("", "right")], body, "尚未接入 K8s 目标。")}</div>
+    </div>`}
+    <div class="card">
+      <div class="card-head">
+        <div><div class="card-title">目标 SA 所需权限</div><div class="card-sub">限定在 target namespace 的 Role；权限自检会逐项校验，缺失即失败并提示补 Role</div></div>
+        <div class="right"><span class="badge outline">含 PVC 只读 get</span></div>
+      </div>
+      <div class="card-body tight">${table([th("资源"), th("API Group"), th("verbs")], TARGET_PERMISSIONS.map(([resource, group, verbs]) => [
+        td(`<span class="mono">${esc(resource)}</span>`),
+        td(esc(group)),
+        td(`<span class="mono">${esc(verbs)}</span>`),
+      ]))}</div>
     </div>`;
 }
 
 // ---------- 设置与审计 ----------
 function renderSettings(route) {
   const isAdmin = !!(state.user && state.user.is_platform_admin);
-  const tab = ["members", "runners", "audit", "space", "platform"].includes(route.tab) ? route.tab : "members";
-  const labels = { members: "成员", runners: "执行器", audit: "审计", space: "空间设置" };
-  if (isAdmin) labels.platform = "平台升级";
-  const tabs = `<div class="tabs">${Object.entries(labels).map(([key, label]) => `<a class="tab ${tab === key ? "active" : ""}" href="#/settings/${key}">${label}</a>`).join("")}</div>`;
-  const head = pageHead("设置与审计", "团队、执行器与空间级配置", `<button class="btn" type="button" data-action="refresh">刷新</button>`);
+  const tab = ["members", "roles", "runners", "audit", "space", "platform", "system"].includes(route.tab) ? route.tab : "members";
+  const labels = { members: "成员", roles: "角色", runners: "执行器", audit: "审计", space: "空间设置" };
+  if (can("member.read") === false) delete labels.members;
+  if (can("role.read") === false) delete labels.roles;
+  if (can("runner.read") === false) delete labels.runners;
+  if (can("audit.read") === false) delete labels.audit;
+  if (can("space.read") === false) delete labels.space;
+  if (isAdmin) {
+    labels.system = "系统配置";
+    labels.platform = "平台升级";
+  }
+  const tabs = `<div class="tabs">${Object.entries(labels).map(([key, label]) => `<a class="tab ${tab === key ? "active" : ""}" href="#/settings/${key}" ${tab === key ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</div>`;
+  const head = pageHead("设置与审计", "团队、执行器与平台级配置", `<button class="btn" type="button" data-action="refresh">刷新</button>`);
   let body = "";
-  if (tab === "platform") {
+  if (tab === "system") {
+    body = isAdmin ? renderSystemSettings() : renderSystemSettingsForbidden();
+  } else if (tab === "platform") {
     body = isAdmin ? renderPlatform() : renderPlatformForbidden();
   } else if (tab === "members") body = renderMembers();
+  else if (tab === "roles") body = renderRoles();
   else if (tab === "runners") body = renderRunners();
   else if (tab === "audit") body = renderAudit();
   else body = renderSpaceSettings();
   return `${head}${tabs}<div class="stack" data-tab-panel>${body}</div>`;
 }
 
-function renderMembers() {
-  const owner = state.space && state.space.role === "owner";
-  const rows = state.members.map((member) => [
-    td(`<span class="cell-title">${esc(member.display_name || member.email)}</span><div class="cell-sub">${esc(member.email)}</div>`),
-    td(`<span class="badge ${member.role === "owner" ? "ai" : "outline"}">${esc(member.role)}</span>`),
-    td(esc(fmtTime(member.created_at)), "col-optional"),
-  ]);
-  const form = owner ? `<form class="inline-form" data-form="member">
-      <label class="field grow">邮箱<input name="email" type="email" placeholder="member@example.com" required></label>
-      <label class="field">角色<select name="role"><option value="member">member</option><option value="viewer">viewer</option><option value="owner">owner</option></select></label>
-      <button class="btn primary" type="submit">添加成员</button>
-    </form>
-    <p class="hint">只支持添加已注册用户；邀请未注册用户（未开放）。</p>`
-    : notice("warn", "只有 owner 可以添加成员。");
-  return `<div class="card">
-      <div class="card-head"><div><div class="card-title">成员</div><div class="card-sub">共 ${state.members.length} 人</div></div><div class="right"><span class="badge outline">${esc(state.space ? state.space.role : "")}</span></div></div>
-      <div class="card-body tight">${table([th("成员"), th("角色"), th("加入时间", "col-optional")], rows, "暂无成员信息。")}</div>
-      <div class="card-body">${form}</div>
+function inviteStatusBadge(status) {
+  const tone = { pending: "info", accepted: "ok", expired: "warn", revoked: "muted" }[status] || "muted";
+  const label = { pending: "待接受", accepted: "已接受", expired: "已过期", revoked: "已撤销" }[status] || status;
+  return `<span class="badge ${tone}">${esc(label)}</span>`;
+}
+
+function renderRoles() {
+  const manage = can("role.manage");
+  const rows = state.roles.map((role) => {
+    const perms = (role.permissions || []).length;
+    const actions = `<div class="actions">
+      <button class="btn sm" type="button" data-action="role-view" data-id="${esc(role.id)}">查看</button>
+      ${role.is_system ? `<span class="badge outline">系统只读</span>` : `
+        <button class="btn sm" type="button" data-action="role-edit" data-id="${esc(role.id)}" ${disabledAttr(manage, "role.manage")}>编辑</button>
+        <button class="btn sm danger" type="button" data-action="role-delete" data-id="${esc(role.id)}" ${disabledAttr(manage, "role.manage")}>删除</button>`}
     </div>`;
+    return [
+      td(`<span class="cell-title">${esc(role.name)}</span><div class="cell-sub">${esc(role.description || "—")}</div>`),
+      td(`<span class="badge ${role.is_system ? "ai" : "outline"}">${role.is_system ? "系统角色" : "自定义"}</span>`),
+      td(`${perms} 项`, "mono"),
+      td(actions, "right"),
+    ];
+  });
+  const create = manage
+    ? `<button class="btn primary" type="button" data-action="role-create">新建角色</button>`
+    : `<span class="tip" title="${esc(permissionTip("role.manage"))}">新建角色需要 role.manage</span>`;
+  return `<div class="stack">
+    <div class="card">
+      <div class="card-head"><div><div class="card-title">角色与权限</div><div class="card-sub">系统角色只读；自定义角色不能授予 role.manage、空间转让或删除权限</div></div><div class="right">${create}</div></div>
+      <div class="card-body tight">${table([th("角色"), th("类型"), th("权限数"), th("", "right")], rows, "暂无角色数据。")}</div>
+      <div class="card-body">${notice("info", "前端隐藏/禁用只是体验层；服务端按 permissions 独立校验并返回 403。owner 角色始终拥有全部权限。")}</div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div><div class="card-title">系统角色默认矩阵</div><div class="card-sub">owner / admin / member / viewer</div></div></div>
+      <div class="card-body tight"><div class="table-wrap"><table class="table dense"><thead><tr><th scope="col">操作</th><th scope="col">owner</th><th scope="col">admin</th><th scope="col">member</th><th scope="col">viewer</th></tr></thead><tbody>
+        ${[["查看空间/项目/构建/部署", "✓", "✓", "✓", "✓"], ["查看成员/角色", "✓", "✓", "✓", "✓"], ["创建项目、构建、部署、回滚", "✓", "✓", "✓", "—"], ["创建 private 凭证并测试/撤销", "✓", "✓", "✓", "—"], ["创建/测试/撤销 shared 凭证", "✓", "✓", "—", "—"], ["创建/删除 target、权限自检", "✓", "✓", "自检", "—"], ["邀请/移除成员、改角色", "✓", "—", "—", "—"], ["创建/编辑/删除自定义角色", "✓", "—", "—", "—"], ["空间转让/删除、查看审计", "✓", "审计", "—", "审计"], ["平台系统配置/升级", "平台管理员", "平台管理员", "平台管理员", "平台管理员"]].map((r) => `<tr>${r.map((c, i) => i === 0 ? `<td>${esc(c)}</td>` : `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}
+      </tbody></table></div></div>
+    </div>
+  </div>`;
+}
+
+function openRoleModal(role, readOnly = false) {
+  const editing = Boolean(role);
+  const disabled = readOnly || !can("role.manage") || Boolean(role && role.is_system);
+  openModal(editing ? `角色 ${role.name}${disabled ? "（只读）" : ""}` : "新建角色", `
+    <form id="role-form" data-form="role" data-id="${esc(role ? role.id : "")}" class="stack-form">
+      <label class="field">名称<input name="name" value="${esc(role ? role.name : "")}" placeholder="developer" ${disabled ? "disabled" : ""} required></label>
+      <label class="field">描述<input name="description" value="${esc(role ? role.description : "")}" placeholder="开发者：项目/构建/部署" ${disabled ? "disabled" : ""}></label>
+      <div class="perm-grid">${permissionGroupHTML(role ? role.permissions : [], disabled)}</div>
+      <p class="hint">role.manage、space.transfer、space.delete 只属于 owner 系统角色，不能写入自定义角色；自定义角色也不能包含自己不具备的权限。</p>
+    </form>`, `
+    <button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn primary" type="submit" form="role-form" ${disabled ? "disabled" : ""}>保存</button>`);
+}
+
+async function submitRole(form) {
+  const permissions = [...form.querySelectorAll('input[name="permissions"]:checked')].map((input) => input.value);
+  const body = { name: form.name.value.trim(), description: form.description.value.trim(), permissions };
+  const id = form.dataset.id;
+  await api(`/spaces/${state.space.id}/roles${id ? `/${id}` : ""}`, { method: id ? "PATCH" : "POST", body });
+  closeModal();
+  await refreshSpaceData();
+  toast(id ? "角色已更新" : "角色已创建", "ok");
+}
+
+async function deleteRole(id) {
+  const role = state.roles.find((r) => r.id === id);
+  if (!role) return;
+  if (!confirm(`确认删除角色「${role.name}」？已分配给成员的角色会被拒绝删除。`)) return;
+  await api(`/spaces/${state.space.id}/roles/${id}`, { method: "DELETE" });
+  await refreshSpaceData();
+  toast("角色已删除", "ok");
+}
+
+function roleNameByID(id, fallback = "") {
+  const role = state.roles.find((item) => item.id === id);
+  return role ? role.name : fallback;
+}
+
+function renderMembers() {
+  const canInvite = can("member.invite");
+  const canUpdate = can("member.update");
+  const canRemove = can("member.remove");
+  const rows = state.members.map((member) => {
+    const isOwnerMember = member.role === "owner";
+    const roleControl = isOwnerMember
+      ? `<span class="badge ai">owner</span>`
+      : canUpdate && state.roles.length
+        ? `<select class="filter-select" data-member-role data-id="${esc(member.user_id)}" title="修改成员角色">${roleOptions(member.role_id)}</select>`
+        : `<span class="badge outline" title="${esc(permissionTip("member.update"))}">${esc(member.role)}</span>`;
+    const remove = isOwnerMember ? "" : `<button class="btn sm danger" type="button" data-action="member-remove" data-id="${esc(member.user_id)}" ${disabledAttr(canRemove, "member.remove")}>移除</button>`;
+    return [
+      td(`<span class="cell-title">${esc(member.display_name || member.email)}</span><div class="cell-sub">${esc(member.email)}</div>`),
+      td(roleControl),
+      td(`<div class="actions">${remove}</div>`, "right"),
+      td(esc(fmtTime(member.created_at)), "col-optional"),
+    ];
+  });
+  const inviteRows = state.invitations.map((invite) => {
+    const actionable = invite.status === "pending" || invite.status === "expired";
+    return [
+      td(`<span class="cell-title">${esc(invite.email)}</span><div class="cell-sub">邀请人 ${esc(invite.invited_by_name || "—")}</div>`),
+      td(`<span class="badge outline">${esc(roleNameByID(invite.role_id, invite.role))}</span>`),
+      td(inviteStatusBadge(invite.status)),
+      td(esc(fmtTime(invite.expires_at)), "col-optional"),
+      td(esc(fmtTime(invite.last_sent_at)), "col-optional"),
+      td(`<div class="actions">${actionable ? `<button class="btn sm" type="button" data-action="resend-invite" data-id="${invite.id}" ${disabledAttr(canInvite, "member.invite")}>重发</button><button class="btn sm danger" type="button" data-action="revoke-invite" data-id="${invite.id}" ${disabledAttr(canInvite, "member.invite")}>撤销</button>` : `<span class="hint">—</span>`}</div>`, "right"),
+    ];
+  });
+  const headAction = canInvite
+    ? `<button class="btn primary" type="button" data-action="member-drawer">邀请/添加成员</button>`
+    : `<span class="tip" title="${esc(permissionTip("member.invite"))}">邀请需要 member.invite</span>`;
+  const invites = can("member.read") ? `<div class="card">
+      <div class="card-head">
+        <div><div class="card-title">成员邀请</div><div class="card-sub">有效期 72 小时，单次使用；链接只在创建或重发时显示一次</div></div>
+        <div class="right"><span class="badge outline">${state.invitations.length} 条</span></div>
+      </div>
+      <div class="card-body tight">
+        ${state.errors.invitations ? notice("warn", "邀请列表加载失败：" + esc(state.errors.invitations)) : ""}
+        ${table([th("邮箱"), th("角色"), th("状态"), th("过期时间", "col-optional"), th("最近发送", "col-optional"), th("", "right")], inviteRows, "暂无邀请记录。未注册邮箱会在这里生成待接受邀请。")}
+      </div>
+      <div class="card-body"><p class="hint">未配置 SMTP 时不会发信，请复制邀请链接通过安全渠道发送；被邀请人必须使用同一邮箱登录或注册。</p></div>
+    </div>` : "";
+  return `<div class="stack">
+    <div class="card">
+      <div class="card-head"><div><div class="card-title">成员</div><div class="card-sub">共 ${state.members.length} 人；owner 唯一且不可移除</div></div><div class="right">${headAction}</div></div>
+      <div class="card-body tight">${table([th("成员"), th("角色"), th("", "right"), th("加入时间", "col-optional")], rows, "暂无成员信息。")}</div>
+      ${canInvite ? "" : `<div class="card-body">${notice("warn", "当前角色没有成员管理权限；可联系空间 owner 分配含 member.invite / member.update / member.remove 的角色。")}</div>`}
+    </div>
+    ${invites}
+  </div>`;
+}
+
+async function updateMemberRole(userID, roleID) {
+  await api(`/spaces/${state.space.id}/members/${userID}`, { method: "PATCH", body: { role_id: roleID } });
+  await refreshSpaceData();
+  toast("成员角色已更新", "ok");
+}
+
+async function removeMember(userID) {
+  const member = state.members.find((m) => m.user_id === userID);
+  if (!member) return;
+  if (!confirm(`确认移除 ${member.display_name || member.email}？`)) return;
+  await api(`/spaces/${state.space.id}/members/${userID}`, { method: "DELETE" });
+  await refreshSpaceData();
+  toast("成员已移除", "ok");
 }
 
 function renderRunners() {
@@ -1557,9 +2616,32 @@ function renderAudit() {
     </div>`;
 }
 
+function transferOwnerCard() {
+  const allowed = can("space.transfer");
+  const candidates = state.members.filter((member) => member.role !== "owner");
+  const options = candidates.map((member) => `<option value="${esc(member.user_id)}">${esc(member.display_name || member.email)} · ${esc(member.email)} · ${esc(member.role)}</option>`).join("");
+  let body;
+  if (!allowed) {
+    body = `<p class="hint">只有 owner 可以转让空间所有权；当前角色：${esc(state.space ? state.space.role : "—")}。</p>`;
+  } else if (!candidates.length) {
+    body = `<p class="hint">空间还没有其他成员可转让；先在「成员」页邀请成员加入。</p>`;
+  } else {
+    body = `<form class="stack-form" data-form="transfer">
+      <label class="field">新 owner<select name="user_id" required>${options}</select></label>
+      <p class="hint">转让完成后：你将降为 admin，失去邀请/改角色、角色管理与空间转让能力；对方成为唯一 owner。该操作不可撤销，只能由新 owner 再转让回来。</p>
+      <label class="check-field"><input type="checkbox" name="ack" required><span>我确认把空间 <b>${esc(state.space ? state.space.name : "")}</b> 的所有权转让给所选成员</span></label>
+      <div class="form-actions"><button class="btn danger" type="submit">转让所有权</button></div>
+    </form>`;
+  }
+  return `<div class="card">
+    <div class="card-head"><div><div class="card-title">转让所有权</div><div class="card-sub">owner 唯一；转让后原 owner 自动降为 admin</div></div><div class="right"><span class="badge ${allowed ? "warn" : "muted"}">${allowed ? "需二次确认" : "仅 owner"}</span></div></div>
+    <div class="card-body">${body}</div>
+  </div>`;
+}
+
 function renderSpaceSettings() {
   const space = state.space;
-  return `<div class="grid g2">
+  return `<div class="stack"><div class="grid g2">
     <div class="card">
       <div class="card-head"><div><div class="card-title">当前空间</div><div class="card-sub">空间级配置</div></div><div class="right"><span class="badge warn">编辑未开放</span></div></div>
       <div class="card-body">
@@ -1567,12 +2649,12 @@ function renderSpaceSettings() {
           <div class="summary-row"><b>名称</b><span>${esc(space ? space.name : "—")}</span></div>
           <div class="summary-row"><b>Slug</b><span class="mono">${esc(space ? space.slug : "—")}</span></div>
           <div class="summary-row"><b>类型</b><span>${esc(space ? space.type : "—")}</span></div>
-          <div class="summary-row"><b>我的角色</b><span>${esc(space ? space.role : "—")}</span></div>
+          <div class="summary-row"><b>我的角色</b><span>${esc(roleLabel(space ? space.role : ""))}</span></div>
           <div class="summary-row"><b>创建时间</b><span>${esc(fmtTime(space ? space.created_at : ""))}</span></div>
         </div>
         <div class="form-actions">
-          <button class="btn" type="button" disabled>重命名（未开放）</button>
-          <button class="btn danger" type="button" disabled>删除空间（未开放）</button>
+          <button class="btn" type="button" disabled title="${esc(can("space.update") ? "重命名 API 尚未开放" : permissionTip("space.update"))}">重命名（未开放）</button>
+          <button class="btn danger" type="button" disabled title="${esc(can("space.delete") ? "删除空间 API 尚未开放" : permissionTip("space.delete", "仅 owner 可删除空间"))}">删除空间（未开放）</button>
         </div>
       </div>
     </div>
@@ -1586,7 +2668,223 @@ function renderSpaceSettings() {
         <p class="hint">空间管理 API 目前仅支持创建；重命名与删除未开放。</p>
       </div>
     </div>
+  </div>
+  ${transferOwnerCard()}
   </div>`;
+}
+
+async function submitTransfer(form) {
+  const userID = form.user_id.value;
+  if (!userID) throw new Error("请选择新的 owner 成员");
+  if (!form.ack || !form.ack.checked) throw new Error("请先勾选二次确认");
+  const member = state.members.find((item) => item.user_id === userID);
+  const name = member ? (member.display_name || member.email) : userID;
+  if (!window.confirm(`确认把空间「${state.space.name}」的所有权转让给 ${name}？你将降为 admin，此操作不可撤销。`)) return;
+  await api(`/spaces/${state.space.id}/transfer`, { method: "POST", body: { user_id: userID } });
+  toast("空间所有权已转让；你的角色已变为 admin", "ok");
+  await reloadSpaceIdentity();
+  await loadBase();
+  renderCurrent();
+}
+
+// ---------- 系统配置（平台管理员） ----------
+function systemSourceBadge(source) {
+  const map = {
+    db: ["ai", "页面（db）"],
+    env: ["info", "环境变量（env）"],
+    default: ["muted", "默认值（default）"],
+  };
+  const [tone, label] = map[source] || ["muted", source || "未知"];
+  return `<span class="badge ${tone}">${esc(label)}</span>`;
+}
+
+function systemItem(key) {
+  const groups = (state.system && state.system.groups) || [];
+  for (const group of groups) {
+    for (const item of group.items || []) {
+      if (item.key === key) return item;
+    }
+  }
+  return null;
+}
+
+function systemField(item) {
+  const badges = `${systemSourceBadge(item.source)}${item.secret ? (item.configured ? '<span class="badge ok">已设置</span>' : '<span class="badge muted">未设置</span>') : ""}`;
+  const error = item.error ? notice("err", "该项设置无法解密，请重新保存后再试。") : "";
+  if (item.type === "boolean") {
+    return `<label class="check-field"><input type="checkbox" name="${esc(item.key)}" ${item.value === "true" ? "checked" : ""}> ${esc(item.label)} ${badges}</label>`;
+  }
+  const help = item.description ? `<span class="help">${esc(item.description)}</span>` : "";
+  if (item.secret) {
+    return `${error}<div class="inline-form">
+      <label class="field grow">
+        <span class="label">${esc(item.label)} ${badges}</span>
+        <input class="input" type="password" name="${esc(item.key)}" autocomplete="new-password" placeholder="${item.configured ? "已设置，留空表示不修改" : "未设置"}">
+        ${help}
+      </label>
+      ${item.configured ? `<button class="btn sm danger" type="button" data-action="system-clear" data-key="${esc(item.key)}">清除</button>` : ""}
+    </div>`;
+  }
+  const type = item.type === "number" ? "number" : item.type === "url" ? "url" : "text";
+  return `${error}<label class="field">
+    <span class="label">${esc(item.label)} ${badges}</span>
+    <input class="input" type="${type}" name="${esc(item.key)}" value="${esc(item.value || "")}" placeholder="${item.type === "duration" ? "例如 30m" : ""}" autocomplete="off">
+    ${help}
+  </label>`;
+}
+
+function renderSystemGroup(group) {
+  const meta = {
+    general: ["通用", "对外访问地址与邀请链接"],
+    security: ["安全", "出站白名单、可信代理与登录限流"],
+    mail: ["邮件", "SMTP 邀请邮件与测试邮件"],
+    ai: ["AI", "AppSpec 补全网关；留空使用内置规则 Provider"],
+    runtime: ["运行限制", "每次操作读取并校验范围"],
+    retention: ["数据保留", "maintenance 清理审计与构建日志；0 表示不清理"],
+  }[group.id] || [group.label, ""];
+  let status = "";
+  if (group.id === "mail") {
+    status = `<span class="badge ${state.system && state.system.mail_ready ? "ok" : "muted"}">${state.system && state.system.mail_ready ? "可发信" : "未就绪"}</span>`;
+  } else if (group.id === "ai") {
+    status = `<span class="badge ${state.system && state.system.ai_ready ? "ok" : "muted"}">${state.system && state.system.ai_ready ? "已配置" : "规则模式"}</span>`;
+  }
+  return `<div class="card">
+    <div class="card-head"><div><div class="card-title">${esc(meta[0])}</div><div class="card-sub">${esc(meta[1])}</div></div><div class="right">${status}</div></div>
+    <div class="card-body"><div class="form-grid">${(group.items || []).map((item) => `<div class="${item.type === "boolean" ? "wide" : ""}">${systemField(item)}</div>`).join("")}</div></div>
+  </div>`;
+}
+
+function renderSystemSettings() {
+  if (state.systemError) {
+    return `<div class="card"><div class="card-head"><div><div class="card-title">系统配置</div><div class="card-sub">页面优先于 Helm / 环境变量</div></div><div class="right"><span class="badge err">读取失败</span></div></div>
+      <div class="card-body">${notice("err", esc(state.systemError))}
+        <div class="form-actions"><button class="btn" type="button" data-action="refresh">重试</button></div>
+      </div></div>`;
+  }
+  const groups = (state.system && state.system.groups) || [];
+  if (!groups.length) {
+    return `${emptyState("暂无系统设置", "设置项由服务端定义；请刷新或检查数据库迁移 0008。", `<button class="btn" type="button" data-action="refresh">刷新</button>`)}`;
+  }
+  const intro = notice("info", "保存后立即生效，无需重启。读取顺序：<b>页面（数据库）</b> → 环境变量 / Helm 种子 → 默认值。密码与 API Key 只写不读，页面只显示“已设置”。");
+  const mailReady = !!(state.system && state.system.mail_ready);
+  const testResult = state.systemTest ? notice(state.systemTest.tone, esc(state.systemTest.message)) : "";
+  const testCard = `<div class="card">
+    <div class="card-head"><div><div class="card-title">测试邮件</div><div class="card-sub">使用已保存的 SMTP 设置发送一封测试邮件；每分钟最多 5 次</div></div><div class="right"><span class="badge ${mailReady ? "ok" : "muted"}">${mailReady ? "SMTP 就绪" : "SMTP 未就绪"}</span></div></div>
+    <div class="card-body">
+      ${testResult}
+      ${mailReady ? "" : notice("warn", "host、发件人未配置或邮件被关闭时无法发送；邀请仍会返回链接。")}
+      <form class="inline-form" data-form="system-test-email">
+        <label class="field grow">收件人邮箱<input name="to" type="email" placeholder="ops@example.com" autocomplete="off" required ${mailReady ? "" : "disabled"}></label>
+        <button class="btn primary" type="submit" ${mailReady ? "" : "disabled"}>发送测试邮件</button>
+      </form>
+      <p class="hint">测试失败时会返回 SMTP_NOT_CONFIGURED / SMTP_AUTH_FAILED / SMTP_CONNECT_FAILED / SMTP_TLS_FAILED 等错误码。</p>
+    </div>
+  </div>`;
+  return `${intro}
+    <form class="stack-form" data-form="system-settings">
+      ${groups.map(renderSystemGroup).join("")}
+      <div class="form-actions">
+        <button class="btn primary" type="submit">保存设置</button>
+        <button class="btn" type="button" data-action="refresh">撤销并刷新</button>
+        <span class="hint">留空的密码 / API Key 表示保留已有值；需要删除请点“清除”。</span>
+      </div>
+    </form>
+    ${testCard}`;
+}
+
+function renderSystemSettingsForbidden() {
+  return `<div class="card">
+    <div class="card-head"><div><div class="card-title">系统配置</div><div class="card-sub">仅平台管理员可访问</div></div><div class="right"><span class="badge err">403</span></div></div>
+    <div class="card-body">${notice("err", "当前账号不是平台管理员，无法查看或修改 SMTP、publicURL 与 AI 设置。请联系管理员授权。")}</div>
+  </div>`;
+}
+
+async function loadSystemSettings() {
+  state.systemError = "";
+  state.systemTest = null;
+  try {
+    state.system = await api("/system/settings");
+  } catch (err) {
+    state.system = null;
+    state.systemError = err.message;
+  }
+}
+
+function collectSystemSettings(form) {
+  const values = {};
+  const groups = (state.system && state.system.groups) || [];
+  for (const group of groups) {
+    for (const item of group.items || []) {
+      const input = field(form, item.key);
+      if (!input) continue;
+      if (item.secret) {
+        // secret 留空=不修改，只有输入了新值才提交。
+        if (input.value !== "") values[item.key] = input.value;
+      } else if (item.type === "boolean") {
+        const current = item.value === "true";
+        if (input.checked !== current) values[item.key] = input.checked ? "true" : "false";
+      } else {
+        const current = item.value == null ? "" : String(item.value);
+        if (input.value.trim() !== current) values[item.key] = input.value.trim();
+      }
+    }
+  }
+  return { values };
+}
+
+function applySystemResponse(data) {
+  if (!data) return;
+  state.system = {
+    groups: data.groups || [],
+    mail_ready: !!data.mail_ready,
+    ai_ready: !!data.ai_ready,
+  };
+  state.systemError = "";
+}
+
+async function submitSystemSettings(form) {
+  const payload = collectSystemSettings(form);
+  if (!Object.keys(payload.values).length) {
+    toast("没有变更", "ok");
+    return;
+  }
+  const data = await api("/system/settings", { method: "PUT", body: payload });
+  applySystemResponse(data);
+  state.systemTest = null;
+  renderCurrent();
+  const count = (data.updated || []).length;
+  toast(count ? `已保存 ${count} 项设置` : "没有变更", "ok");
+}
+
+function confirmSystemClear(key) {
+  const item = systemItem(key);
+  if (!item) return;
+  openModal(`清除 ${item.label}`, `<p>清除后该项在页面显示“未设置”，并且不会自动回退到环境变量。如需使用环境变量，请删除数据库中的对应记录。</p>`, `
+    <button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn danger" type="button" data-action="do-system-clear" data-key="${esc(key)}">确认清除</button>`);
+}
+
+async function clearSystemSetting(key) {
+  const data = await api("/system/settings", { method: "PUT", body: { clear: [key] } });
+  closeModal();
+  applySystemResponse(data);
+  state.systemTest = null;
+  renderCurrent();
+  toast("已清除", "ok");
+}
+
+async function submitSystemTestEmail(form) {
+  const to = field(form, "to").value.trim();
+  try {
+    const data = await api("/system/settings/test-email", { method: "POST", body: { to } });
+    state.systemTest = { tone: "ok", message: `测试邮件已发送到 ${data.to || to}` };
+    renderCurrent();
+    toast("测试邮件已发送", "ok");
+  } catch (err) {
+    state.systemTest = { tone: "err", message: `${err.message}${err.code ? `（${err.code}）` : ""}` };
+    renderCurrent();
+    toast(err.message, "err");
+  }
 }
 
 // ---------- 平台升级（P1-lite） ----------
@@ -1828,7 +3126,59 @@ async function abortSelfUpgrade(id) {
 }
 
 // ---------- 抽屉与弹窗 ----------
+// 焦点管理：打开时聚焦弹层内首个可交互元素，Tab 限制在弹层内，关闭后恢复原焦点。
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+let focusStack = [];
+
+function dialogRoot() {
+  const modal = $("#modal-root");
+  if (modal && modal.children.length) return modal;
+  const drawer = $("#drawer-root");
+  if (drawer && drawer.children.length) return drawer;
+  return null;
+}
+
+function visibleFocusables(root) {
+  return [...root.querySelectorAll(FOCUSABLE)].filter((node) => node.offsetWidth || node.offsetHeight || node.getClientRects().length);
+}
+
+function rememberFocus() {
+  focusStack.push(document.activeElement instanceof HTMLElement ? document.activeElement : null);
+}
+
+function restoreFocus() {
+  const node = focusStack.pop();
+  if (node && node.isConnected && typeof node.focus === "function") node.focus();
+}
+
+function focusDialog(root) {
+  const panel = root.querySelector('[role="dialog"]') || root;
+  const body = panel.querySelector(".modal-body, .drawer-body") || panel;
+  const nodes = visibleFocusables(body);
+  const first = panel.querySelector("[data-autofocus]") || nodes[0] || panel;
+  if (!panel.hasAttribute("tabindex")) panel.setAttribute("tabindex", "-1");
+  first.focus();
+}
+
+function trapDialogFocus(event) {
+  if (event.key !== "Tab") return;
+  const root = dialogRoot();
+  if (!root) return;
+  const nodes = visibleFocusables(root);
+  if (!nodes.length) return;
+  const first = nodes[0];
+  const last = nodes[nodes.length - 1];
+  if (event.shiftKey && (document.activeElement === first || !root.contains(document.activeElement))) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 function openDrawer(title, sub, body, footer) {
+  rememberFocus();
   $("#drawer-root").innerHTML = `<div class="drawer">
     <div class="drawer-scrim" data-action="close-drawer"></div>
     <div class="drawer-panel" role="dialog" aria-modal="true" aria-label="${esc(title)}">
@@ -1840,11 +3190,18 @@ function openDrawer(title, sub, body, footer) {
       <div class="drawer-foot">${footer}</div>
     </div>
   </div>`;
+  focusDialog($("#drawer-root"));
 }
 
-function closeDrawer() { $("#drawer-root").replaceChildren(); }
+function closeDrawer() {
+  const root = $("#drawer-root");
+  if (!root || !root.children.length) return;
+  root.replaceChildren();
+  restoreFocus();
+}
 
 function openModal(title, body, footer) {
+  rememberFocus();
   $("#modal-root").innerHTML = `<div class="modal">
     <div class="modal-scrim" data-action="close-modal"></div>
     <div class="modal-panel" role="dialog" aria-modal="true" aria-label="${esc(title)}">
@@ -1853,9 +3210,15 @@ function openModal(title, body, footer) {
       <div class="modal-foot">${footer}</div>
     </div>
   </div>`;
+  focusDialog($("#modal-root"));
 }
 
-function closeModal() { $("#modal-root").replaceChildren(); }
+function closeModal() {
+  const root = $("#modal-root");
+  if (!root || !root.children.length) return;
+  root.replaceChildren();
+  restoreFocus();
+}
 
 function toggleBlocks(selector, attribute, value) {
   for (const node of $$(selector)) node.hidden = node.dataset[attribute] !== value;
@@ -1863,71 +3226,275 @@ function toggleBlocks(selector, attribute, value) {
 
 // ---------- 创建表单 ----------
 function openProjectDrawer() {
-  const sourceCreds = state.creds.filter((cred) => ["git", "gitlab", "ssh"].includes(cred.type));
-  const regCreds = state.creds.filter((cred) => cred.type === "registry");
+  const sourceCreds = sourceCredentials();
+  const regCreds = registryCredentials();
   const targets = state.targets;
-  openDrawer("新建项目", "分支与 Dockerfile 会在线校验，失败不会落库", `
+  const first = sourceCreds[0];
+  const target = targets[0];
+  if (!sourceCreds.length) {
+    openDrawer("新建项目", "项目需要绑定一个只读代码源凭证", `
+      ${emptyState("还没有代码源凭证", "GitHub、自建 GitLab 或 SSH 只读凭证都可以；也可以先用内置示例项目。", `<a class="btn primary" href="#/resources/credentials">连接代码源</a>`)}
+      <div class="form-actions"><a class="btn" href="#/start">先用示例项目</a></div>`, `
+      <button class="btn" type="button" data-action="close-drawer">关闭</button>`);
+    return;
+  }
+  openDrawer("新建项目", "3 组字段；自动探测分支、Dockerfile 与端口，高级项默认收起", `
     <form id="drawer-form" data-form="project" class="stack-form">
-      <div class="form-grid">
-        <label class="field">项目名称<input name="name" placeholder="demo-app" required></label>
-        <label class="field">来源<select name="source_kind" data-project-source>
-          <option value="github">GitHub</option>
-          <option value="gitlab">自建 GitLab</option>
-          <option value="ssh_path">SSH 路径</option>
-        </select></label>
-      </div>
-      <div data-source="github">
-        <label class="field">GitHub 仓库（owner/repo）<input name="github_repo" placeholder="acme/demo"></label>
-      </div>
-      <div data-source="gitlab" hidden>
+      <div class="form-section">
+        <div class="form-section-title">1 · 代码来源</div>
         <div class="form-grid">
-          <label class="field">GitLab 地址<input name="gitlab_endpoint" placeholder="https://gitlab.example.com"></label>
-          <label class="field">项目路径<input name="gitlab_repo" placeholder="group/demo"></label>
+          <label class="field">源码凭证<select name="credential_id" data-project-cred required>
+            ${sourceCreds.map((cred) => `<option value="${cred.id}" data-kind="${credentialProviderOf(cred)}" ${first && cred.id === first.id ? "selected" : ""}>${esc(credentialProviderLabel(cred))} · ${esc(cred.fingerprint.slice(0, 10))}</option>`).join("")}
+          </select></label>
+          <label class="field">仓库 / 路径<span class="tip" title="GitHub 填 owner/repo；GitLab 填 group/project；SSH 填服务器目录。">?</span>
+            <input name="repo" placeholder="${first && first.type === "ssh" ? "/srv/repos/demo" : "acme/demo-node"}">
+          </label>
+          <label class="field" data-project-field="gitlab">GitLab 地址
+            <input name="gitlab_endpoint" value="${esc(first && first.type === "gitlab" ? first.base_url || "" : "")}" placeholder="https://gitlab.example.com">
+          </label>
+          <label class="field" data-project-field="ssh">SSH 主机[:端口]
+            <input name="ssh_host" placeholder="git.example.com:22">
+          </label>
+        </div>
+        <div class="form-actions">
+          <button class="btn" type="button" data-action="project-detect">自动探测分支 / Dockerfile</button>
+          <div id="project-detect-result" class="row"></div>
         </div>
       </div>
-      <div data-source="ssh_path" hidden>
+
+      <div class="form-section">
+        <div class="form-section-title">2 · 项目信息</div>
         <div class="form-grid">
-          <label class="field">SSH 主机[:端口]<input name="ssh_host" placeholder="git.example.com:22"></label>
-          <label class="field">服务器目录<input name="ssh_path" placeholder="/srv/repos/demo"></label>
-          <label class="field">Git 分支<input name="ssh_ref" placeholder="main"></label>
+          <label class="field">项目名称<input name="name" placeholder="demo-app" required></label>
+          <label class="field">分支<span class="tip" title="默认使用仓库默认分支；探测后可确认。">?</span><input name="default_branch" value="main"></label>
+          <label class="field">Dockerfile 路径<input name="dockerfile_path" value="Dockerfile"></label>
+          <div class="field"><span class="label">探测结果</span><div id="project-detect-pills" class="demo-facts"><span>尚未探测</span></div></div>
         </div>
       </div>
-      <div class="form-grid">
-        <label class="field">默认分支<input name="default_branch" placeholder="main"></label>
-        <label class="field">Dockerfile 路径<input name="dockerfile_path" value="Dockerfile"></label>
-        <label class="field">源码凭证<select name="credential_id" required>
-          <option value="">选择凭证</option>
-          ${sourceCreds.map((cred) => `<option value="${cred.id}">${esc(cred.type)} · ${esc(cred.fingerprint.slice(0, 10))}</option>`).join("")}
-        </select></label>
-        <label class="field">Harbor 凭证<select name="registry_credential_id">
-          <option value="">不设置</option>
-          ${regCreds.map((cred) => `<option value="${cred.id}">${esc(cred.fingerprint.slice(0, 10))}</option>`).join("")}
-        </select></label>
-        <label class="field">K8s 目标<select name="target_id">
-          <option value="">不绑定</option>
-          ${targets.map((target) => `<option value="${target.id}">${esc(target.name)} · ${esc(target.namespace)}</option>`).join("")}
-        </select></label>
-        <label class="field">镜像仓库<input name="image_repository" placeholder="team/demo-app"></label>
+
+      <div class="form-section">
+        <div class="form-section-title">3 · 部署目标</div>
+        <div class="form-grid">
+          <label class="field">K8s target<select name="target_id">
+            <option value="">稍后绑定</option>
+            ${targets.map((item) => `<option value="${item.id}" ${target && item.id === target.id ? "selected" : ""}>${esc(item.name)} · ${esc(item.namespace)}</option>`).join("")}
+          </select></label>
+          <div class="field"><span class="label">Namespace</span><div class="hint">${target ? `来自 target：${esc(target.namespace)}` : "添加 target 后自动带出推荐 namespace"}</div></div>
+        </div>
+        <details class="advanced">
+          <summary>高级：镜像仓库与命名</summary>
+          <div class="advanced-body">
+            <div class="form-grid">
+              <label class="field">Harbor 凭证<select name="registry_credential_id">
+                <option value="">不设置</option>
+                ${regCreds.map((cred) => `<option value="${cred.id}" ${regCreds.length === 1 ? "selected" : ""}>${esc(cred.fingerprint.slice(0, 10))}</option>`).join("")}
+              </select></label>
+              <label class="field">镜像仓库<input name="image_repository" placeholder="team/demo-app"></label>
+            </div>
+          </div>
+        </details>
       </div>
     </form>`, `
     <button class="btn" type="button" data-action="close-drawer">取消</button>
+    <button class="btn" type="button" data-action="project-recommend">使用推荐配置</button>
     <button class="btn primary" type="submit" form="drawer-form">校验并创建</button>`);
+  syncProjectSourceFields();
 }
 
-function openCredentialDrawer() {
-  openDrawer("新建凭证", "凭证加密存储，API 与日志永不返回明文", `
+function syncProjectSourceFields() {
+  const form = $("#drawer-form");
+  if (!form || form.dataset.form !== "project") return;
+  const select = form.credential_id;
+  if (!select) return;
+  const option = select.options[select.selectedIndex];
+  const kind = option ? option.dataset.kind : "";
+  const cred = state.creds.find((item) => item.id === select.value);
+  for (const node of $$("[data-project-field]", form)) {
+    const fieldName = node.dataset.projectField;
+    node.hidden = fieldName === "gitlab" ? kind !== "gitlab" : fieldName === "ssh" ? kind !== "ssh" : false;
+  }
+  const repo = field(form, "repo");
+  if (repo) repo.placeholder = kind === "ssh" ? "/srv/repos/demo" : kind === "gitlab" ? "group/demo-node" : "acme/demo-node";
+  const endpoint = field(form, "gitlab_endpoint");
+  if (endpoint && kind === "gitlab" && !endpoint.value && cred && cred.base_url) endpoint.value = cred.base_url;
+}
+
+async function detectProject(button) {
+  const form = $("#drawer-form");
+  if (!form) return;
+  const credentialID = field(form, "credential_id").value;
+  const repo = field(form, "repo").value.trim();
+  if (!repo) {
+    toast("先填写仓库或路径再探测", "warn");
+    return;
+  }
+  const cred = state.creds.find((item) => item.id === credentialID);
+  const kind = cred ? { git: "github", gitlab: "gitlab", ssh: "ssh_path" }[cred.type] : "";
+  setBusy(button, true);
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/detect`, {
+      method: "POST",
+      body: {
+        credential_id: credentialID,
+        repo,
+        dockerfile_path: field(form, "dockerfile_path").value.trim(),
+        source_kind: kind === "ssh_path" ? "ssh_path" : kind,
+        endpoint: kind === "gitlab" ? field(form, "gitlab_endpoint").value.trim() : kind === "ssh_path" ? field(form, "ssh_host").value.trim() : "",
+        ref: field(form, "default_branch").dataset.touched ? field(form, "default_branch").value.trim() : "",
+      },
+    });
+    if (!field(form, "name").value.trim()) field(form, "name").value = data.name || "";
+    if (data.default_branch) field(form, "default_branch").value = data.default_branch;
+    if (data.dockerfile_path) field(form, "dockerfile_path").value = data.dockerfile_path;
+    const pills = [];
+    pills.push(`<span>${data.dockerfile_found ? "Dockerfile 已找到" : "未找到 Dockerfile"}</span>`);
+    if (data.expose_ports && data.expose_ports.length) pills.push(`<span>EXPOSE ${data.expose_ports.join(", ")}</span>`);
+    pills.push(`<span>分支 ${esc(data.default_branch)}</span>`);
+    const node = $("#project-detect-pills");
+    if (node) node.innerHTML = pills.join("");
+    const result = $("#project-detect-result");
+    if (result) result.innerHTML = `<span class="badge ${data.dockerfile_found ? "ok" : "warn"}">${data.dockerfile_found ? "探测通过" : "Dockerfile 未找到"}</span><span class="hint">项目名与分支已自动填好；端口 ${esc(data.port)}（${esc(data.port_source)}）</span>`;
+    toast("探测完成", data.dockerfile_found ? "ok" : "warn");
+  } catch (err) {
+    showApiError(err);
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+function recommendProjectForm() {
+  const form = $("#drawer-form");
+  if (!form) return;
+  const repo = field(form, "repo").value.trim();
+  const base = repo.split("/").filter(Boolean).pop() || "demo-app";
+  const slug = base.toLowerCase().replace(/\.git$/, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "demo-app";
+  if (!field(form, "name").value.trim()) field(form, "name").value = slug;
+  if (!field(form, "default_branch").value.trim()) field(form, "default_branch").value = "main";
+  if (!field(form, "dockerfile_path").value.trim()) field(form, "dockerfile_path").value = "Dockerfile";
+  if (!field(form, "target_id").value && state.targets.length) field(form, "target_id").value = state.targets[0].id;
+  const registry = field(form, "registry_credential_id");
+  if (registry && !registry.value && registryCredentials().length === 1) registry.value = registryCredentials()[0].id;
+  toast("已填入推荐值，未覆盖你已修改的字段", "ok");
+}
+
+function credentialStepList(items) {
+  return items.map((item, index) => `<div class="cred-step"><span class="n">${index + 1}</span><div>${item}</div></div>`).join("");
+}
+
+function credentialTestBox() {
+  const result = state.credentialTest;
+  if (!result) return `<div id="cred-test-slot"></div>`;
+  let inner = "";
+  if (result.ok) {
+    inner = `<div class="test-result ok"><b>连接成功</b> · ${result.latency_ms}ms · 可读取 ${result.repo_count} 个仓库${result.default_branch ? ` · 默认分支 ${esc(result.default_branch)}` : ""}${result.dockerfile_found ? " · 找到 Dockerfile" : ""}. ${esc(result.message || "")}</div>`;
+  } else {
+    inner = `<div class="test-result err"><b>${esc(errorTitle(result.code))}</b> · <span class="code">${esc(result.code || "CONNECTION_FAILED")}</span><div>${esc(result.message || "连接失败")}</div><button class="help-inline-link" type="button" data-action="open-help" data-tab="error" data-code="${esc(result.code || "")}">这是什么 / 怎么解决</button></div>`;
+  }
+  return `<div id="cred-test-slot">${inner}</div>`;
+}
+
+function openCredentialWizard(provider = "github", generated = null) {
+  const meta = CREDENTIAL_PROVIDERS.find((item) => item.key === provider) || CREDENTIAL_PROVIDERS[0];
+  let body = "";
+  let footer = "";
+  if (provider === "github") {
+    body = `<div class="notice info">只需 <b>Contents: Read</b>；不需要 OAuth。后续可选 OAuth，但 MVP 用 PAT 权限更小、可随时撤销。</div>
+      ${credentialStepList([
+        `打开深链 <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">github.com/settings/personal-access-tokens/new</a>（或 Settings → Developer settings → Personal access tokens → Fine-grained tokens）。`,
+        `Token name 填 <code>fast-cicd-readonly</code>；Repository access 选 <b>Only select repositories</b>，只勾选目标仓库。`,
+        `Repository permissions → <b>Contents: Read-only</b>；Metadata 自动只读；不要勾 Actions / Secrets / Administration。`,
+        `Generate token 后复制 <code>github_pat_</code> 开头的字符串（只显示一次）；<code>ghp_</code> 是 classic token，建议重生成。`,
+      ])}
+      <form id="cred-wizard-form" data-form="credential" data-provider="github" class="stack-form">
+        <label class="field">Fine-grained token<span class="tip" title="以 github_pat_ 开头。仅需 Contents: Read，不要使用带 repo 全权限的 classic token。">?</span>
+          <input name="token" type="password" autocomplete="off" placeholder="github_pat_••••" required>
+        </label>
+        <label class="field">仓库（owner/repo，可选但推荐）<input name="repo" placeholder="acme/demo-node"></label>
+        <label class="field">可见性
+          ${visibilitySelect()}
+          <span class="secret-note">仅本人：只有你能在项目里选择；空间共享：空间内 member 及以上可使用。</span>
+        </label>
+        <input type="hidden" name="base_url" value="">
+        ${credentialTestBox()}
+      </form>`;
+    footer = `<button class="btn" type="button" data-action="close-drawer">取消</button>
+      <button class="btn" type="button" data-action="credential-test" data-provider="github">测试连接</button>
+      <button class="btn primary" type="submit" form="cred-wizard-form">保存凭证</button>`;
+  } else if (provider === "gitlab") {
+    body = `<div class="notice info">不需要 OAuth，也不需要管理员账号。Project Token 权限最小；同群组多仓库可用 Group Token。</div>
+      ${credentialStepList([
+        `先填实例根地址：包含 <code>https://</code>，不要以 <code>/</code> 结尾，集群内需能解析。`,
+        `Project Token 深链：<code>{base}/&lt;group&gt;/&lt;project&gt;/-/settings/access_tokens</code>；Group：<code>{base}/groups/&lt;group&gt;/-/settings/access_tokens</code>；Personal：<code>{base}/-/user_settings/personal_access_tokens</code>。 <button class="help-inline-link" type="button" data-action="gitlab-token-link">按当前地址打开</button>`,
+        `角色选 <b>Reporter</b>；scope 必须勾 <code>read_repository</code>，需要读分支/项目信息时加 <code>read_api</code>；不要 <code>write_repository</code> 或 <code>api</code>。`,
+        `生成后复制 <code>glpat-</code> 开头的 token（只显示一次）。`,
+      ])}
+      <form id="cred-wizard-form" data-form="credential" data-provider="gitlab" class="stack-form">
+        <label class="field">GitLab 地址<span class="tip" title="自建实例根地址，包含 http/https，不要以 / 结尾。集群内需能解析并访问。">?</span>
+          <input name="base_url" placeholder="https://gitlab.example.com" required>
+        </label>
+        <label class="field">Token 类型
+          <select name="token_kind"><option value="gitlab_project_token">Project Access Token（推荐）</option><option value="gitlab_group_token">Group Access Token</option><option value="gitlab_personal_token">Personal Access Token（临时验证）</option></select>
+        </label>
+        <label class="field">项目路径（group/project，可选但推荐）<input name="repo" placeholder="platform/demo-node"></label>
+        <label class="field">Access Token<span class="tip" title="以 glpat- 开头。至少需要 read_repository；需要读 API 时加 read_api。">?</span>
+          <input name="token" type="password" autocomplete="off" placeholder="glpat-••••" required>
+        </label>
+        <label class="field">可见性
+          ${visibilitySelect()}
+        </label>
+        ${credentialTestBox()}
+      </form>`;
+    footer = `<button class="btn" type="button" data-action="close-drawer">取消</button>
+      <button class="btn" type="button" data-action="credential-test" data-provider="gitlab">测试连接</button>
+      <button class="btn primary" type="submit" form="cred-wizard-form">保存凭证</button>`;
+  } else {
+    const saved = generated || state.generatedSSH;
+    body = `<div class="notice info">私钥由平台生成或你粘贴，均只写不回读；公钥只读，不能推送。主机会校验 known_hosts 指纹，不跳过校验。</div>
+      ${credentialStepList([
+        `生成密钥或粘贴已有只读私钥；GitHub 仓库 → Settings → Deploy keys，GitLab 项目 → Settings → Repository → Deploy keys。`,
+        `只勾选读权限，不要勾 write access；仓库地址使用 <code>git@host:group/repo.git</code> 或 <code>ssh://git@host:2222/group/repo.git</code>。`,
+        `粘贴 known_hosts（或 <code>ssh-keyscan host</code> 的输出）后测试连接；失败按错误码处理，不无限重试。`,
+      ])}
+      ${saved ? `<div class="test-result ok"><b>已生成只读密钥</b><div class="mono mono-wrap">${esc(saved.public_key)}</div><div class="secret-note">指纹 ${esc(saved.fingerprint)} · 凭证 ${esc(saved.credential_id.slice(0, 8))}；私钥已加密保存，不会再次显示。</div></div>` : ""}
+      <form id="cred-wizard-form" data-form="credential" data-provider="ssh" class="stack-form">
+        <input type="hidden" name="credential_id" value="${saved ? esc(saved.credential_id) : ""}">
+        <div class="form-grid">
+          <label class="field">用户名<input name="username" value="git" placeholder="git"></label>
+          <label class="field">主机（host[:port]）<input name="host" placeholder="git.example.com:22" required></label>
+        </div>
+        <label class="field">known_hosts 条目<span class="tip" title="必填。用 ssh-keyscan git.example.com 获取；平台会校验主机指纹，拒绝跳过校验。">?</span>
+          <textarea name="known_hosts" rows="2" placeholder="git.example.com ssh-ed25519 AAAA..."></textarea>
+        </label>
+        ${saved ? `<input type="hidden" name="private_key" value="">` : `<label class="field">私钥（只写不读）<textarea name="private_key" rows="6" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></label>`}
+        <label class="field">可见性
+          ${visibilitySelect()}
+          ${saved ? `<span class="secret-note">密钥已保存；测试通过后可直接关闭。</span>` : ""}
+        </label>
+        ${credentialTestBox()}
+      </form>`;
+    footer = saved
+      ? `<button class="btn" type="button" data-action="close-drawer">完成</button>
+        <button class="btn primary" type="button" data-action="credential-test" data-provider="ssh">测试已保存凭证</button>`
+      : `<button class="btn" type="button" data-action="close-drawer">取消</button>
+        <button class="btn" type="button" data-action="ssh-generate">生成只读密钥</button>
+        <button class="btn" type="button" data-action="credential-test" data-provider="ssh">测试连接</button>
+        <button class="btn primary" type="submit" form="cred-wizard-form">保存凭证</button>`;
+  }
+  openDrawer(`连接 ${meta.title}`, meta.sub + " · 只读接入，密钥只写不回读", body, footer);
+}
+
+function openCredentialDrawer(type = "") {
+  const preferred = type || "registry";
+  openDrawer("其他凭证类型", "镜像仓库、BuildKit secret 与 K8s 凭证；代码源请使用 provider 向导", `
     <form id="drawer-form" data-form="credential" class="stack-form">
       <div class="form-grid">
         <label class="field">类型<select name="type" data-cred-type>
-          <option value="registry">registry（镜像仓库）</option>
-          <option value="git">git（GitHub PAT / App）</option>
-          <option value="gitlab">gitlab（PAT）</option>
-          <option value="ssh">ssh（私钥）</option>
-          <option value="kubeconfig">kubeconfig</option>
-          <option value="sa_token">ServiceAccount token</option>
-          <option value="build_secret">build_secret</option>
+          <option value="registry" ${preferred === "registry" ? "selected" : ""}>registry（镜像仓库）</option>
+          <option value="kubeconfig" ${preferred === "kubeconfig" ? "selected" : ""}>kubeconfig</option>
+          <option value="sa_token" ${preferred === "sa_token" ? "selected" : ""}>ServiceAccount token</option>
+          <option value="build_secret" ${preferred === "build_secret" ? "selected" : ""}>build_secret</option>
         </select></label>
-        <label class="field">可见性<select name="visibility"><option value="space">space</option><option value="private">private</option></select></label>
+        <label class="field">可见性${visibilitySelect()}</label>
       </div>
 
       <div data-cred="registry">
@@ -1935,20 +3502,6 @@ function openCredentialDrawer() {
           <label class="field">Registry 主机<input name="registry" placeholder="harbor.example.com"></label>
           <label class="field">用户名<input name="registry_username" autocomplete="off"></label>
           <label class="field wide">密码<input name="registry_password" type="password" autocomplete="new-password"></label>
-        </div>
-      </div>
-      <div data-cred="git" hidden>
-        <label class="field">GitHub Token<input name="git_token" type="password" autocomplete="off"></label>
-        <p class="hint">也支持在 API 中直接写入 App 私钥字段；控制台只提供 PAT。</p>
-      </div>
-      <div data-cred="gitlab" hidden>
-        <label class="field">GitLab Token<input name="gitlab_token" type="password" autocomplete="off"></label>
-      </div>
-      <div data-cred="ssh" hidden>
-        <div class="form-grid">
-          <label class="field">用户名<input name="ssh_username" placeholder="git"></label>
-          <label class="field">Known Hosts<input name="ssh_known_hosts" placeholder="可选"></label>
-          <label class="field wide">私钥<textarea name="ssh_private_key" rows="6"></textarea></label>
         </div>
       </div>
       <div data-cred="kubeconfig" hidden>
@@ -1969,14 +3522,22 @@ function openCredentialDrawer() {
     <button class="btn primary" type="submit" form="drawer-form">创建凭证</button>`);
 }
 
-function openTargetDrawer() {
-  openDrawer("接入 K3s", "只接受 namespace 级 SA token 或 kubeconfig", `
+function openTargetDrawer(preset = "") {
+  const namespace = preset || "demo-node";
+  const name = preset || "dev";
+  openDrawer("接入 K3s", "只接受 namespace 级 SA token 或 kubeconfig；推荐值可直接保存", `
+    <div class="rec-panel">
+      <div class="rec-row"><b>Namespace</b><span>${esc(namespace)} <span class="hint">来自项目名</span></span></div>
+      <div class="rec-row"><b>配额</b><span>Small · 1 vCPU / 1 GiB <span class="hint">空间默认</span></span></div>
+      <div class="rec-row"><b>IngressClass</b><span>traefik <span class="hint">集群默认</span></span></div>
+      <div class="rec-row"><b>域名后缀</b><span>example.com <span class="hint">示例，请换成你的域名</span></span></div>
+    </div>
     <form id="drawer-form" data-form="target" class="stack-form">
       <div class="form-grid">
-        <label class="field">名称<input name="name" placeholder="dev" required></label>
-        <label class="field">Namespace<input name="namespace" placeholder="app-a" required></label>
+        <label class="field">名称<input name="name" value="${esc(name)}" placeholder="dev" required></label>
+        <label class="field">Namespace<span class="tip" title="项目部署的隔离空间，默认与项目名一致；配额限制 CPU / 内存上限。">?</span><input name="namespace" value="${esc(namespace)}" placeholder="demo-node" required></label>
         <label class="field">IngressClass<input name="ingress_class" value="traefik"></label>
-        <label class="field">Base Domain<input name="base_domain" placeholder="apps.example.com"></label>
+        <label class="field">Base Domain<input name="base_domain" placeholder="example.com"></label>
         <label class="field wide">认证方式<select name="auth_type" data-auth-type>
           <option value="sa_token">ServiceAccount token</option>
           <option value="kubeconfig">kubeconfig</option>
@@ -1994,45 +3555,46 @@ function openTargetDrawer() {
       </div>
     </form>`, `
     <button class="btn" type="button" data-action="close-drawer">取消</button>
-    <button class="btn primary" type="submit" form="drawer-form">创建并自检</button>`);
+    <button class="btn primary" type="submit" form="drawer-form">使用推荐配置并保存</button>`);
 }
 
 // ---------- 表单提交 ----------
 async function submitProject(form) {
-  const kind = form.source_kind.value;
+  const credentialID = field(form, "credential_id").value;
+  const cred = state.creds.find((item) => item.id === credentialID);
+  const kind = cred ? { git: "github", gitlab: "gitlab", ssh: "ssh_path" }[cred.type] : "";
+  if (!kind) throw new Error("请先选择源码凭证");
+  const repo = field(form, "repo").value.trim();
+  if (!repo) throw new Error("请填写仓库或路径");
+  const branch = field(form, "default_branch").value.trim() || "main";
   const body = {
     name: field(form, "name").value.trim(),
     source_kind: kind,
-    repo_ref: "",
-    endpoint: "",
-    path: "",
-    default_branch: form.default_branch.value.trim(),
-    dockerfile_path: form.dockerfile_path.value.trim() || "Dockerfile",
-    credential_id: form.credential_id.value,
-    registry_credential_id: form.registry_credential_id.value,
-    target_id: form.target_id.value,
-    image_repository: form.image_repository.value.trim(),
+    repo_ref: kind === "ssh_path" ? branch : repo,
+    endpoint: kind === "gitlab" ? field(form, "gitlab_endpoint").value.trim() : kind === "ssh_path" ? field(form, "ssh_host").value.trim() : "",
+    path: kind === "ssh_path" ? repo : "",
+    default_branch: branch,
+    dockerfile_path: field(form, "dockerfile_path").value.trim() || "Dockerfile",
+    credential_id: credentialID,
+    registry_credential_id: field(form, "registry_credential_id").value,
+    target_id: field(form, "target_id").value,
+    image_repository: field(form, "image_repository").value.trim(),
   };
-  if (kind === "github") body.repo_ref = form.github_repo.value.trim();
-  if (kind === "gitlab") {
-    body.repo_ref = form.gitlab_repo.value.trim();
-    body.endpoint = form.gitlab_endpoint.value.trim();
-  }
-  if (kind === "ssh_path") {
-    body.repo_ref = form.ssh_ref.value.trim() || "main";
-    body.endpoint = form.ssh_host.value.trim();
-    body.path = form.ssh_path.value.trim();
-  }
   const data = await api(`/spaces/${state.space.id}/projects`, { method: "POST", body });
   closeDrawer();
-  toast("项目已创建", "ok");
+  toast("项目已创建，下一步开始构建", "ok");
   await loadBase();
+  await loadOnboarding();
   const id = data.project && data.project.id;
-  if (id) navigate(`#/projects/${id}`);
+  if (id) navigate(`#/projects/${id}/builds`);
   else renderCurrent();
 }
 
 async function submitCredential(form) {
+  if (form.dataset.provider) {
+    await submitProviderCredential(form);
+    return;
+  }
   const type = form.type.value;
   let payload = {};
   if (type === "registry") {
@@ -2067,6 +3629,169 @@ async function submitCredential(form) {
   renderCurrent();
 }
 
+function providerFormRequest(provider, form) {
+  const request = { provider };
+  if (provider === "github") {
+    request.token = field(form, "token").value.trim();
+    request.repo = field(form, "repo").value.trim();
+  } else if (provider === "gitlab") {
+    request.token = field(form, "token").value.trim();
+    request.repo = field(form, "repo").value.trim();
+    request.base_url = field(form, "base_url").value.trim();
+  } else if (provider === "ssh") {
+    request.username = field(form, "username").value.trim();
+    request.host = field(form, "host").value.trim();
+    request.known_hosts = field(form, "known_hosts").value.trim();
+    request.credential_id = field(form, "credential_id") ? field(form, "credential_id").value : "";
+    const key = field(form, "private_key");
+    request.private_key = key ? key.value : "";
+  }
+  return request;
+}
+
+async function testSavedCredential(button, id) {
+  const cred = state.creds.find((item) => item.id === id);
+  if (!cred) return;
+  setBusy(button, true);
+  try {
+    const result = await api(`/spaces/${state.space.id}/credentials/test`, {
+      method: "POST",
+      body: { credential_id: id, provider: credentialProviderOf(cred) },
+    });
+    if (result.ok) toast("连接成功", "ok");
+    else toast(result.message || "连接失败", "err");
+  } catch (err) {
+    showApiError(err);
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+async function testProviderConnection(button, provider) {
+  const form = $("#cred-wizard-form");
+  if (!form) return;
+  setBusy(button, true);
+  try {
+    const result = await api(`/spaces/${state.space.id}/credentials/test`, {
+      method: "POST",
+      body: providerFormRequest(provider, form),
+    });
+    state.credentialTest = result;
+    if (result.ok && provider === "ssh") {
+      const credentialID = field(form, "credential_id") ? field(form, "credential_id").value : "";
+      if (credentialID) {
+        await api(`/spaces/${state.space.id}/credentials/${credentialID}`, {
+          method: "PATCH",
+          body: { known_hosts: field(form, "known_hosts").value.trim(), username: field(form, "username").value.trim() },
+        }).catch(() => {});
+      }
+    }
+    const slot = $("#cred-test-slot");
+    if (slot) slot.innerHTML = credentialTestBox();
+    if (result.ok) toast("连接成功，可以保存凭证", "ok");
+    else toast(result.message || "连接失败", "err");
+  } catch (err) {
+    showApiError(err);
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+async function submitProviderCredential(form) {
+  const provider = form.dataset.provider;
+  const credentialID = field(form, "credential_id") ? field(form, "credential_id").value : "";
+  if (provider === "ssh" && credentialID) {
+    closeDrawer();
+    toast("SSH 只读密钥已保存", "ok");
+    await loadBase();
+    renderCurrent();
+    return;
+  }
+  if (!state.credentialTest || !state.credentialTest.ok) {
+    toast("请先测试连接，成功后再保存", "warn");
+    return;
+  }
+  let type = "github_pat";
+  let payload = {};
+  if (provider === "github") {
+    payload = { token: field(form, "token").value.trim() };
+  } else if (provider === "gitlab") {
+    type = field(form, "token_kind").value;
+    payload = { token: field(form, "token").value.trim(), base_url: field(form, "base_url").value.trim() };
+  } else if (provider === "ssh") {
+    type = "ssh_key";
+    payload = {
+      username: field(form, "username").value.trim(),
+      host: field(form, "host").value.trim(),
+      private_key: field(form, "private_key").value,
+      known_hosts: field(form, "known_hosts").value.trim(),
+    };
+  }
+  await api(`/spaces/${state.space.id}/credentials`, {
+    method: "POST",
+    body: { type, visibility: field(form, "visibility").value, payload },
+  });
+  closeDrawer();
+  state.credentialTest = null;
+  toast("凭证已保存；明文不会再次显示", "ok");
+  await loadBase();
+  renderCurrent();
+}
+
+function openGitLabTokenPage() {
+  const form = $("#cred-wizard-form");
+  if (!form) return;
+  const base = field(form, "base_url").value.trim().replace(/\/+$/, "");
+  if (!base) {
+    toast("先填写 GitLab 地址", "warn");
+    return;
+  }
+  const kind = field(form, "token_kind").value;
+  const repo = field(form, "repo").value.trim().replace(/^\/+|\/+$/g, "");
+  let path = "/-/user_settings/personal_access_tokens";
+  if (kind === "gitlab_project_token" && repo) path = `/${repo}/-/settings/access_tokens`;
+  else if (kind === "gitlab_group_token" && repo) path = `/groups/${repo.split("/")[0]}/-/settings/access_tokens`;
+  else if (kind === "gitlab_project_token" && !repo) {
+    toast("Project Token 需要先填写 group/project 路径", "warn");
+    return;
+  }
+  window.open(base + path, "_blank", "noopener,noreferrer");
+}
+
+async function generateSSHKey(button) {
+  const form = $("#cred-wizard-form");
+  const host = form && field(form, "host") ? field(form, "host").value.trim() : "";
+  if (!host) {
+    toast("先填写主机（host[:port]）再生成密钥，便于后续复用已保存凭证", "warn");
+    return;
+  }
+  setBusy(button, true);
+  try {
+    const result = await api(`/spaces/${state.space.id}/credentials/ssh-key`, {
+      method: "POST",
+      body: {
+        visibility: form ? field(form, "visibility").value : "private",
+        username: form && field(form, "username") ? field(form, "username").value.trim() || "git" : "git",
+        host,
+        known_hosts: form && field(form, "known_hosts") ? field(form, "known_hosts").value.trim() : "",
+      },
+    });
+    state.generatedSSH = {
+      credential_id: result.credential.id,
+      public_key: result.public_key,
+      fingerprint: result.fingerprint,
+    };
+    state.credentialTest = null;
+    toast("已生成只读密钥，请复制公钥添加 Deploy Key", "ok");
+    await loadBase();
+    openCredentialWizard("ssh", state.generatedSSH);
+  } catch (err) {
+    showApiError(err);
+  } finally {
+    setBusy(button, false);
+  }
+}
+
 async function submitTarget(form) {
   const type = form.auth_type.value;
   const auth = type === "kubeconfig"
@@ -2082,10 +3807,186 @@ async function submitTarget(form) {
       auth,
     },
   });
+  bumpFlowClicks();
   closeDrawer();
   toast("K8s 目标已创建", "ok");
   await loadBase();
   renderCurrent();
+}
+
+function bumpFlowClicks() {
+  const next = Number(sessionStorage.getItem("fc.flow.clicks") || 0) + 1;
+  sessionStorage.setItem("fc.flow.clicks", String(next));
+}
+
+async function onboardingAction(action, goOverview = false) {
+  try {
+    state.onboarding = await api(`/spaces/${state.space.id}/onboarding`, { method: "PATCH", body: { action } });
+    if (goOverview) navigate("#/overview");
+    else {
+      toast({ skip: "已跳过引导；侧栏入口仍然保留", resume: "已恢复引导", complete: "引导已完成", reset: "引导状态已重置" }[action] || "已更新", "ok");
+      renderCurrent();
+    }
+  } catch (err) {
+    showApiError(err);
+  }
+}
+
+// 「继续第 N 步」要先恢复引导，再跳到下一步的真实入口，而不是停留在原地。
+async function resumeOnboarding() {
+  try {
+    state.onboarding = await api(`/spaces/${state.space.id}/onboarding`, { method: "PATCH", body: { action: "resume" } });
+  } catch (err) {
+    showApiError(err);
+    return;
+  }
+  toast("已恢复引导，继续下一步", "ok");
+  const next = ((state.onboarding && state.onboarding.steps) || []).find((step) => !step.done);
+  if (!next) {
+    renderCurrent();
+    return;
+  }
+  if (next.href) {
+    navigate(next.href);
+    return;
+  }
+  const action = stepAction(next.key);
+  if (action.href) navigate(action.href);
+  else await handleAction(action.action, null);
+}
+
+async function createDemo() {
+  if (state.demoBusy) return;
+  state.demoBusy = true;
+  renderCurrent();
+  try {
+    const body = { template: "demo-node" };
+    const regs = registryCredentials();
+    if (regs.length === 1) body.registry_credential_id = regs[0].id;
+    if (state.targets.length === 1) body.target_id = state.targets[0].id;
+    await api(`/spaces/${state.space.id}/demo-projects`, { method: "POST", body });
+    bumpFlowClicks();
+    toast("示例项目已创建；下一步开始构建", "ok");
+    await loadBase();
+    await loadOnboarding();
+  } catch (err) {
+    showApiError(err);
+  } finally {
+    state.demoBusy = false;
+    renderCurrent();
+  }
+}
+
+async function buildDemo() {
+  const project = demoProject();
+  if (!project) return;
+  const registry = project.registry_credential_id || (registryCredentials()[0] && registryCredentials()[0].id);
+  if (!registry) {
+    toast("示例构建需要一个 registry（镜像仓库）凭证", "err");
+    openCredentialDrawer("registry");
+    return;
+  }
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/${project.id}/builds`, {
+      method: "POST",
+      body: { ref: "main", registry_credential_id: registry, build_args: {} },
+    });
+    bumpFlowClicks();
+    toast(data.deduplicated ? "命中幂等键，复用已有构建" : "构建已触发", "ok");
+    navigate(`#/builds/${data.build.id}?from=start`);
+  } catch (err) {
+    showApiError(err);
+  }
+}
+
+async function demoBuildId(project) {
+  const step = onboardingStep("build");
+  if (step && step.done && step.href) return step.href.split("/").pop();
+  try {
+    const detail = await api(`/spaces/${state.space.id}/projects/${project.id}`);
+    const success = (detail.builds || []).find((build) => build.status === "SUCCEEDED");
+    return success ? success.id : "";
+  } catch {
+    return "";
+  }
+}
+
+async function deployDemo() {
+  const project = demoProject();
+  if (!project) return;
+  const buildID = await demoBuildId(project);
+  if (!buildID) {
+    toast("还没有成功构建，先点「开始构建」", "warn");
+    return;
+  }
+  navigate(`#/deploy?project=${project.id}&build=${buildID}&demo=1`);
+}
+
+async function startBuild() {
+  if (demoProject() && onboardingStep("build") && !onboardingStep("build").done) {
+    await buildDemo();
+    return;
+  }
+  const project = state.projects[0];
+  if (!project) {
+    openProjectDrawer();
+    return;
+  }
+  navigate(`#/projects/${project.id}`);
+}
+
+async function startDeploy() {
+  if (demoProject() && onboardingStep("build") && onboardingStep("build").done) {
+    await deployDemo();
+    return;
+  }
+  navigate("#/deploy");
+}
+
+function confirmResetDemo(id) {
+  openModal("重置示例", `<p>清空该示例项目的构建与部署记录，保留项目本身；引导第 3/4 步会回到未完成。</p>
+    ${notice("warn", "不会删除真实项目或其他 namespace 工作负载。")}`,
+  `<button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn danger" type="button" data-action="demo-reset" data-id="${esc(id)}">确认重置</button>`);
+}
+
+async function resetDemo(id) {
+  if (!id) return;
+  closeModal();
+  try {
+    await api(`/spaces/${state.space.id}/demo-projects/${id}/reset`, { method: "POST", body: {} });
+    toast("示例已重置", "ok");
+    await loadBase();
+    await loadOnboarding();
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+  }
+}
+
+function confirmDeleteDemo(id) {
+  openModal("删除示例", `<p>删除示例项目及其构建、部署记录，操作不可恢复。</p>
+    <label class="check-field"><input id="demo-delete-ack" type="checkbox"><span>我确认删除该示例项目</span></label>`,
+  `<button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn danger" type="button" data-action="do-delete-demo" data-id="${esc(id)}">确认删除</button>`);
+}
+
+async function deleteDemo(id) {
+  const ack = $("#demo-delete-ack");
+  if (!ack || !ack.checked) {
+    toast("请先勾选确认", "warn");
+    return;
+  }
+  try {
+    await api(`/spaces/${state.space.id}/demo-projects/${id}`, { method: "DELETE", body: {} });
+    closeModal();
+    toast("示例已删除", "ok");
+    await loadBase();
+    await loadOnboarding();
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+  }
 }
 
 async function submitBuild(form) {
@@ -2109,14 +4010,115 @@ function parseArgs(raw) {
   return out;
 }
 
+const ROLE_DESCRIPTIONS = {
+  owner: "空间所有者：全部权限，负责转让与删除空间",
+  admin: "运营：构建、部署与共享凭证，不能邀请/改成员",
+  member: "成员：创建项目、构建、部署，可管理自己的 private 凭证",
+  viewer: "只读：查看项目、构建、部署与审计，不能写操作",
+};
+
+// owner 不出现在可邀请/可分配角色里；默认选中 member 而不是 admin。
+function roleOptions(selectedID = "") {
+  const roles = state.roles.filter((role) => role.name !== "owner");
+  const fallback = roles.find((role) => role.name === "member") || roles.find((role) => !role.is_system) || roles[0];
+  const picked = roles.some((role) => role.id === selectedID) ? selectedID : fallback ? fallback.id : "";
+  return roles
+    .map((role) => `<option value="${esc(role.id)}" ${role.id === picked ? "selected" : ""}>${esc(role.name)} · ${esc(role.description || ROLE_DESCRIPTIONS[role.name] || "自定义角色")}</option>`)
+    .join("");
+}
+
+function roleOptionHints() {
+  const roles = state.roles.filter((role) => role.name !== "owner");
+  if (!roles.length) return "";
+  return `<p class="hint">可邀请角色：${roles.map((role) => `<b>${esc(role.name)}</b> ${esc(ROLE_DESCRIPTIONS[role.name] || role.description || "自定义角色")}`).join("；")}</p>`;
+}
+
+function openMemberModal() {
+  openModal("添加成员", `
+    <form id="member-form" data-form="member" class="stack-form">
+      <label class="field">邮箱<input name="email" type="email" placeholder="member@example.com" autocomplete="off" required></label>
+      <label class="field">角色<select name="role_id" required>${roleOptions("")}</select></label>
+      ${roleOptionHints()}
+      <p class="hint">已注册邮箱会直接加入空间；未注册邮箱会创建 72 小时有效、单次使用的邀请。owner 唯一，不能通过邀请或添加变更。</p>
+    </form>`, `
+    <button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn primary" type="submit" form="member-form">提交</button>`);
+}
+
+async function copyInviteLink(url) {
+  if (!url) return;
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(url);
+    } else {
+      const input = document.createElement("textarea");
+      input.value = url;
+      input.className = "clipboard-helper";
+      document.body.append(input);
+      input.select();
+      const ok = document.execCommand("copy");
+      input.remove();
+      if (!ok) throw new Error("copy failed");
+    }
+    toast("邀请链接已复制", "ok");
+  } catch {
+    toast("复制失败，请手动选择链接复制", "err");
+  }
+}
+
+function showInviteResult(data, title = "邀请已创建") {
+  const link = data.invite_url || "";
+  const mail = data.email_sent
+    ? notice("ok", "邀请邮件已发送。")
+    : notice("warn", "未配置 SMTP，未发送邮件。请复制下方链接，通过安全渠道发送给被邀请人。");
+  openModal(title, `
+    <div class="stack">
+      ${mail}
+      <label class="field">邀请链接（仅显示一次）
+        <input id="invite-link" type="text" readonly value="${esc(link)}">
+      </label>
+      <p class="hint">链接 72 小时内有效、只能使用一次；重发会立即使旧链接失效。被邀请人的登录/注册邮箱必须与 ${esc(data.invitation ? data.invitation.email : "邀请邮箱")} 一致。</p>
+    </div>`, `
+    <button class="btn" type="button" data-action="close-modal">关闭</button>
+    <button class="btn primary" type="button" data-action="copy-invite" data-url="${esc(link)}">复制邀请链接</button>`);
+}
+
 async function submitMember(form) {
-  await api(`/spaces/${state.space.id}/members`, {
+  const data = await api(`/spaces/${state.space.id}/members`, {
     method: "POST",
-    body: { email: form.email.value.trim(), role: form.role.value },
+    body: { email: form.email.value.trim(), role_id: form.role_id.value },
   });
-  toast("成员已添加", "ok");
+  closeModal();
   await loadBase();
   renderCurrent();
+  if (data && data.status === "invited") {
+    toast("邀请已创建", "ok");
+    showInviteResult(data);
+    return;
+  }
+  toast("成员已加入", "ok");
+}
+
+function confirmRevokeInvite(id) {
+  openModal("撤销邀请", `<p>撤销后该邀请链接立即失效，被邀请人将无法再接受。已加入的成员不受影响。</p>`, `
+    <button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn danger" type="button" data-action="do-revoke-invite" data-id="${esc(id)}">确认撤销</button>`);
+}
+
+async function revokeInvite(id) {
+  await api(`/spaces/${state.space.id}/invitations/${id}`, { method: "DELETE", body: {} });
+  closeModal();
+  toast("邀请已撤销", "ok");
+  await loadBase();
+  renderCurrent();
+}
+
+async function resendInvite(id) {
+  const data = await api(`/spaces/${state.space.id}/invitations/${id}/resend`, { method: "POST", body: {} });
+  await loadBase();
+  renderCurrent();
+  toast("邀请已重发，旧链接已失效", "ok");
+  showInviteResult(data, "邀请已重发");
 }
 
 async function submitSpace(form) {
@@ -2154,10 +4156,18 @@ function clearFieldErrors(form) {
 function showApiError(err) {
   toast((err && err.message) || "操作失败", "err");
   const details = (err && err.details) || [];
-  if (details.length) {
-    openModal("操作未完成", `<p>${esc(err.message)}</p>
-      <ul class="issue-list">${details.map((item) => `<li class="error">${esc(item)}</li>`).join("")}</ul>`,
-      `<button class="btn" type="button" data-action="close-modal">关闭</button>`);
+  const code = (err && err.code) || "";
+  const help = ERROR_HELP[code];
+  if (help || details.length) {
+    const helpBody = help
+      ? `<div class="notice info"><b>${esc(help.title)}</b><div>${esc(help.what)}</div><ol>${help.steps.map((step) => `<li>${esc(step)}</li>`).join("")}</ol></div>`
+      : "";
+    openModal("操作未完成", `<p>${esc((err && err.message) || "请求失败")}</p>
+      ${code ? `<p class="hint">错误码 <span class="help-code">${esc(code)}</span></p>` : ""}
+      ${helpBody}
+      ${details.length ? `<ul class="issue-list">${details.map((item) => `<li class="error">${esc(item)}</li>`).join("")}</ul>` : ""}`,
+      `<button class="btn" type="button" data-action="open-help" data-tab="error" data-code="${esc(code)}">这是什么 / 怎么解决</button>
+       <button class="btn primary" type="button" data-action="close-modal">关闭</button>`);
   }
 }
 
@@ -2243,6 +4253,55 @@ function syncWizardForm() {
         fail(form.env, err.message || "env 不是合法 JSON");
       }
     }
+    // 存储卷：表单行与 spec.volumes / spec.volume_mounts 双向同步，空白行不写入 spec。
+    const dnsLabel = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+    const blockedPath = (path) => path === "/" || ["/proc", "/sys", "/dev"].some((blocked) => path === blocked || path.startsWith(blocked + "/"));
+    const rows = Array.from(form.querySelectorAll("[data-volume-row]"));
+    const volumes = [];
+    const mounts = [];
+    const usedNames = new Set();
+    const usedPaths = new Set();
+    let emptyRows = 0;
+    rows.forEach((row, index) => {
+      const nameInput = row.querySelector("[data-vol-name]");
+      const claimInput = row.querySelector("[data-vol-claim]");
+      const pathInput = row.querySelector("[data-vol-path]");
+      const subInput = row.querySelector("[data-vol-sub]");
+      const roInput = row.querySelector("[data-vol-ro]");
+      const name = nameInput ? nameInput.value.trim() : "";
+      const claim = claimInput ? claimInput.value.trim() : "";
+      const mountPath = pathInput ? pathInput.value.trim() : "";
+      const subPath = subInput ? subInput.value.trim() : "";
+      const readOnly = !!(roInput && roInput.checked);
+      if (!name && !claim && !mountPath && !subPath) {
+        emptyRows += 1;
+        return;
+      }
+      const label = `存储卷 ${index + 1}`;
+      if (!name) fail(nameInput, `${label}：卷名不能为空`);
+      else if (!dnsLabel.test(name)) fail(nameInput, `${label}：卷名需符合 DNS-1123`);
+      else if (usedNames.has(name)) fail(nameInput, `${label}：卷名重复`);
+      usedNames.add(name);
+      if (!claim) fail(claimInput, `${label}：PVC 名不能为空`);
+      else if (!dnsLabel.test(claim)) fail(claimInput, `${label}：PVC 名需符合 DNS-1123`);
+      if (!mountPath) fail(pathInput, `${label}：挂载路径不能为空`);
+      else if (!mountPath.startsWith("/")) fail(pathInput, `${label}：挂载路径必须是绝对路径`);
+      else if (blockedPath(mountPath)) fail(pathInput, `${label}：禁止挂载到 ${mountPath}`);
+      else if (mountPath.split("/").includes("..")) fail(pathInput, `${label}：挂载路径不得包含 ..`);
+      else if (usedPaths.has(mountPath)) fail(pathInput, `${label}：挂载路径重复`);
+      usedPaths.add(mountPath);
+      if (subPath) {
+        if (subPath.startsWith("/")) fail(subInput, `${label}：subPath 不能是绝对路径`);
+        else if (subPath.split("/").includes("..")) fail(subInput, `${label}：subPath 不得包含 ..`);
+      }
+      if (name) {
+        volumes.push({ name, persistent_volume_claim: { claim_name: claim, read_only: readOnly } });
+        mounts.push({ name, mount_path: mountPath, sub_path: subPath, read_only: readOnly });
+      }
+    });
+    if (volumes.length) spec.volumes = volumes; else delete spec.volumes;
+    if (mounts.length) spec.volume_mounts = mounts; else delete spec.volume_mounts;
+    wizard.volumeRowsExtra = emptyRows;
   } else if (wizard.step === 3) {
     const path = form.probe_path.value.trim();
     if (!path) fail(form.probe_path, "Readiness 路径不能为空");
@@ -2268,6 +4327,50 @@ function syncWizardForm() {
   }
   wizard.raw = spec;
   return errors;
+}
+
+function acceptWizardRecommendations() {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.recommended) {
+    toast("当前没有可用的推荐值快照", "warn");
+    return;
+  }
+  wizard.raw = JSON.parse(JSON.stringify(wizard.recommended));
+  wizard.dirty = true;
+  if (wizard.plan) wizard.planState = { usable: false, invalidated: true };
+  toast("已恢复为模型推荐值，请重新确认", "ok");
+  renderCurrent();
+}
+
+function addVolumeRow() {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.raw) return;
+  if (syncWizardForm().length) {
+    toast("请先修正表单错误", "err");
+    return;
+  }
+  wizard.volumeRowsExtra = (Number(wizard.volumeRowsExtra) || 0) + 1;
+  renderCurrent();
+}
+
+function removeVolumeRow(index) {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.raw) return;
+  const rows = Array.from(document.querySelectorAll("[data-volume-row]"));
+  const target = rows[index];
+  const nameInput = target ? target.querySelector("[data-vol-name]") : null;
+  const name = nameInput ? nameInput.value.trim() : "";
+  syncWizardForm();
+  const spec = wizard.raw;
+  if (index < volumeRowPairs(spec).length && name) {
+    spec.volumes = (spec.volumes || []).filter((item) => item.name !== name);
+    spec.volume_mounts = (spec.volume_mounts || []).filter((item) => item.name !== name);
+    if (!spec.volumes.length) delete spec.volumes;
+    if (!spec.volume_mounts.length) delete spec.volume_mounts;
+  } else {
+    wizard.volumeRowsExtra = Math.max(0, (Number(wizard.volumeRowsExtra) || 0) - 1);
+  }
+  renderCurrent();
 }
 
 function wizardGoto(step) {
@@ -2321,27 +4424,8 @@ async function wizardGenerate(button) {
   }
   setBusy(button, true);
   try {
-    const data = await api(`/spaces/${state.space.id}/projects/${projectId}/specs/generate`, {
-      method: "POST",
-      body: { build_id: buildId },
-    });
-    Object.assign(wizard, {
-      projectId,
-      buildId,
-      step: 1,
-      raw: data.spec.app_spec,
-      specId: data.spec.id,
-      evidence: data.evidence,
-      validation: data.validation,
-      artifact: data.artifact,
-      ai: data.ai,
-      plan: null,
-      planState: null,
-      dirty: false,
-      error: "",
-    });
-    toast(`AppSpec 已生成（填充率 ${Math.round((data.fill_rate || 0) * 100)}%）`, "ok");
-    state.loadedAt.details[projectId] = 0;
+    await generateWizardSpec(projectId, buildId);
+    toast(`AppSpec 已生成（填充率 ${Math.round((state.wizard.flowFillRate || 0) * 100)}%）`, "ok");
     renderCurrent();
   } catch (err) {
     wizard.error = err.message;
@@ -2349,6 +4433,52 @@ async function wizardGenerate(button) {
     renderCurrent();
   } finally {
     setBusy(button, false);
+  }
+}
+
+async function generateWizardSpec(projectId, buildId) {
+  const data = await api(`/spaces/${state.space.id}/projects/${projectId}/specs/generate`, {
+    method: "POST",
+    body: { build_id: buildId },
+  });
+  Object.assign(state.wizard, {
+    projectId,
+    buildId,
+    step: 1,
+    raw: data.spec.app_spec,
+    recommended: JSON.parse(JSON.stringify(data.spec.app_spec)),
+    specId: data.spec.id,
+    evidence: data.evidence,
+    validation: data.validation,
+    artifact: data.artifact,
+    ai: data.ai,
+    plan: null,
+    planState: null,
+    dirty: false,
+    error: "",
+    volumeRowsExtra: 0,
+    flowFillRate: data.fill_rate || 0,
+  });
+  state.loadedAt.details[projectId] = 0;
+  return data;
+}
+
+// 示例项目「一键部署」：自动生成并确认 AppSpec，但仍需用户点击最终「确认并部署」。
+async function autoDemoWizard() {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.projectId || !wizard.buildId) return;
+  try {
+    await generateWizardSpec(wizard.projectId, wizard.buildId);
+    const data = await api(`/specs/${wizard.specId}/confirm`, { method: "POST", body: {} });
+    wizard.plan = { ...data.plan, manifest: data.manifest, diff: data.diff };
+    wizard.planState = data.state;
+    wizard.validation = { ...(wizard.validation || {}), status: "CONFIRMED" };
+    wizard.step = 4;
+    wizard.dirty = false;
+    toast("推荐配置与 DeployPlan 已就绪；确认后部署", "ok");
+  } catch (err) {
+    wizard.error = err.message || "自动生成失败，请手动检查";
+    toast("自动生成失败，已回到手动步骤", "warn");
   }
 }
 
@@ -2396,6 +4526,14 @@ async function wizardConfirm(button) {
     toast("请先生成 AppSpec", "warn");
     return;
   }
+  const wizardProject = projectOf(wizard.projectId);
+  if (wizardProject && !wizardProject.target_id) {
+    wizard.step = 1;
+    wizard.error = "部署前置检查未通过：项目未绑定 K3s target，请先补齐再确认。";
+    toast("项目未绑定 K3s target，无法生成 DeployPlan", "err");
+    renderCurrent();
+    return;
+  }
   setBusy(button, true);
   try {
     if (!(await saveWizardSpec(false))) {
@@ -2434,6 +4572,7 @@ async function wizardDeploy(button) {
   setBusy(button, true);
   try {
     const data = await api(`/plans/${wizard.plan.plan_hash}/deploy`, { method: "POST", body: {} });
+    bumpFlowClicks();
     toast("部署已提交，正在执行", "ok");
     state.loadedAt.deps = {};
     navigate(`#/deployments/${data.deployment.id}`);
@@ -2458,6 +4597,7 @@ async function wizardChangeProject(projectId) {
     planState: null,
     dirty: false,
     error: "",
+    volumeRowsExtra: 0,
   });
   try {
     await loadProjectDetail(projectId, true);
@@ -2610,8 +4750,15 @@ async function refreshCurrent() {
   cleanupView();
   try {
     await loadBase();
+    await reloadSpaceIdentity();
   } catch (err) {
     toast(err.message, "err");
+  }
+  const required = requiredPermission(current);
+  if (required && required !== "__platform_admin__" && !can(required)) {
+    toast("权限已变化，已按最新角色重建导航", "warn");
+    await route();
+    return;
   }
   try {
     if (current.name === "overview") {
@@ -2633,6 +4780,8 @@ async function refreshCurrent() {
       await loadProjectDetail(state.wizard.projectId, true);
     } else if (current.name === "settings" && current.tab === "platform") {
       await loadSelf();
+    } else if (current.name === "settings" && current.tab === "system") {
+      await loadSystemSettings();
     }
     renderCurrent();
     toast("已刷新", "ok");
@@ -2669,6 +4818,28 @@ async function handleAction(action, element) {
   switch (action) {
     case "toggle-nav": toggleNav(); break;
     case "close-nav": closeNav(); break;
+    case "open-help": closeModal(); openHelp(element.dataset.tab || "start", element.dataset.code || ""); break;
+    case "help-tab": openHelp(element.dataset.tab || "start"); break;
+    case "copy-diag": await copyDiagnostics(); break;
+    case "start-skip": await onboardingAction("skip", true); break;
+    case "start-complete": await onboardingAction("complete"); break;
+    case "start-resume": await resumeOnboarding(); break;
+    case "start-reload": await loadOnboarding(); renderCurrent(); break;
+    case "start-project": openProjectDrawer(); break;
+    case "start-build": await startBuild(); break;
+    case "start-deploy": await startDeploy(); break;
+    case "demo-create": await createDemo(); break;
+    case "demo-build": await buildDemo(); break;
+    case "demo-deploy": await deployDemo(); break;
+    case "demo-reset": await resetDemo(element.dataset.id); break;
+    case "demo-reset-confirm": confirmResetDemo(element.dataset.id); break;
+    case "demo-delete": confirmDeleteDemo(element.dataset.id); break;
+    case "do-delete-demo": await deleteDemo(element.dataset.id); break;
+    case "credential-wizard": state.credentialTest = null; state.generatedSSH = null; openCredentialWizard(element.dataset.provider || "github"); break;
+    case "credential-test": await testProviderConnection(element, element.dataset.provider || "github"); break;
+    case "test-credential": await testSavedCredential(element, element.dataset.id); break;
+    case "ssh-generate": await generateSSHKey(element); break;
+    case "gitlab-token-link": openGitLabTokenPage(); break;
     case "refresh": await refreshCurrent(); break;
     case "page": {
       const key = element.dataset.key;
@@ -2686,8 +4857,10 @@ async function handleAction(action, element) {
       break;
     }
     case "project-drawer": openProjectDrawer(); break;
-    case "credential-drawer": openCredentialDrawer(); break;
-    case "target-drawer": openTargetDrawer(); break;
+    case "project-detect": await detectProject(element); break;
+    case "project-recommend": recommendProjectForm(); break;
+    case "credential-drawer": openCredentialDrawer(element.dataset.type || ""); break;
+    case "target-drawer": openTargetDrawer(element.dataset.preset || ""); break;
     case "close-drawer": closeDrawer(); break;
     case "close-modal": closeModal(); break;
     case "deploy-new": navigate("#/deploy"); break;
@@ -2695,6 +4868,9 @@ async function handleAction(action, element) {
     case "wizard-next": wizardNext(); break;
     case "wizard-prev": wizardPrev(); break;
     case "wizard-generate": await wizardGenerate(element); break;
+    case "wizard-accept-recs": acceptWizardRecommendations(); break;
+    case "wizard-add-volume": addVolumeRow(); break;
+    case "wizard-remove-volume": removeVolumeRow(Number(element.dataset.index)); break;
     case "wizard-save": await wizardSave(element); break;
     case "wizard-confirm": await wizardConfirm(element); break;
     case "wizard-deploy": await wizardDeploy(element); break;
@@ -2708,6 +4884,22 @@ async function handleAction(action, element) {
     case "delete-target": confirmDeleteTarget(element.dataset.id); break;
     case "do-delete-target": await deleteTarget(element.dataset.id); break;
     case "self-abort": await abortSelfUpgrade(element.dataset.id); break;
+    case "system-clear": confirmSystemClear(element.dataset.key); break;
+    case "do-system-clear": await clearSystemSetting(element.dataset.key); break;
+    case "member-drawer": openMemberModal(); break;
+    case "member-remove": await removeMember(element.dataset.id); break;
+    case "role-create": openRoleModal(null); break;
+    case "role-edit": openRoleModal(state.roles.find((r) => r.id === element.dataset.id) || null); break;
+    case "role-view": openRoleModal(state.roles.find((r) => r.id === element.dataset.id) || null, true); break;
+    case "role-delete": await deleteRole(element.dataset.id); break;
+    case "copy-invite": await copyInviteLink(element.dataset.url); break;
+    case "revoke-invite": confirmRevokeInvite(element.dataset.id); break;
+    case "do-revoke-invite": await revokeInvite(element.dataset.id); break;
+    case "resend-invite": await resendInvite(element.dataset.id); break;
+    case "invite-accept": await acceptInvitation(); break;
+    case "invite-switch-account": await switchInviteAccount(); break;
+    case "invite-enter": await enterConsole(); break;
+    case "invite-refresh": await openInvite(state.invite ? state.invite.token : ""); break;
     default: break;
   }
 }
@@ -2742,9 +4934,15 @@ async function onSubmit(event) {
     else if (kind === "target") await submitTarget(form);
     else if (kind === "build") await submitBuild(form);
     else if (kind === "member") await submitMember(form);
+    else if (kind === "role") await submitRole(form);
     else if (kind === "space") await submitSpace(form);
+    else if (kind === "transfer") await submitTransfer(form);
     else if (kind === "self-plan") await submitSelfPlan(form);
     else if (kind === "self-confirm") await submitSelfConfirm(form);
+    else if (kind === "system-settings") await submitSystemSettings(form);
+    else if (kind === "system-test-email") await submitSystemTestEmail(form);
+    else if (kind === "invite-login") await submitInviteLogin(form);
+    else if (kind === "invite-register") await submitInviteRegister(form);
   } catch (err) {
     showApiError(err);
   } finally {
@@ -2754,6 +4952,11 @@ async function onSubmit(event) {
 
 function onInput(event) {
   const element = event.target;
+  if (state.credentialTest && element.closest && element.closest("#cred-wizard-form")) {
+    state.credentialTest = null;
+    const slot = $("#cred-test-slot");
+    if (slot) slot.innerHTML = "";
+  }
   if (element.matches("[data-filter]")) {
     const path = element.dataset.filter;
     setFilterValue(path, element.value);
@@ -2769,11 +4972,20 @@ function onInput(event) {
 
 async function onChange(event) {
   const element = event.target;
+  if (state.credentialTest && element.closest && element.closest("#cred-wizard-form")) {
+    state.credentialTest = null;
+    const slot = $("#cred-test-slot");
+    if (slot) slot.innerHTML = "";
+  }
   if (element.id === "space-select") {
     const space = state.spaces.find((item) => item.id === element.value);
     if (!space) return;
     await selectSpace(space);
     await route();
+    return;
+  }
+  if (element.matches("[data-member-role]")) {
+    await updateMemberRole(element.dataset.id, element.value);
     return;
   }
   if (element.matches("[data-filter]")) {
@@ -2792,6 +5004,14 @@ async function onChange(event) {
     }
     return;
   }
+  if (element.matches("[data-project-cred]")) {
+    syncProjectSourceFields();
+    return;
+  }
+  if (element.name === "default_branch") {
+    element.dataset.touched = "1";
+    return;
+  }
   if (element.matches("[data-project-source]")) {
     toggleBlocks("[data-source]", "source", element.value);
     return;
@@ -2808,6 +5028,10 @@ async function onChange(event) {
 }
 
 function onKeydown(event) {
+  if (event.key === "Tab") {
+    trapDialogFocus(event);
+    return;
+  }
   if (event.key !== "Escape") return;
   if ($("#modal-root").children.length) {
     closeModal();
@@ -2820,7 +5044,202 @@ function onKeydown(event) {
   closeNav();
 }
 
+// ---------- 邀请接受页 ----------
+function inviteSummary(data) {
+  return `<div class="summary-list">
+    <div class="summary-row"><b>空间</b><span>${esc(data.space ? data.space.name : "—")}</span></div>
+    <div class="summary-row"><b>角色</b><span><span class="badge outline">${esc(data.role)}</span></span></div>
+    <div class="summary-row"><b>邀请人</b><span>${esc(data.invited_by || "—")}</span></div>
+    <div class="summary-row"><b>被邀请邮箱</b><span class="mono">${esc(data.email_masked)}</span></div>
+    <div class="summary-row"><b>有效期至</b><span>${esc(fmtTime(data.expires_at))}</span></div>
+  </div>`;
+}
+
+function inviteLoginForm() {
+  return `<div class="form-section-title">已有账号：登录后接受</div>
+    <form data-form="invite-login" class="login-form">
+      <label class="field"><span class="label">邮箱</span><input name="email" type="email" autocomplete="username" placeholder="必须与邀请邮箱一致" required></label>
+      <label class="field"><span class="label">密码</span><input name="password" type="password" autocomplete="current-password" required></label>
+      <button class="btn primary block" type="submit">登录并继续</button>
+    </form>`;
+}
+
+function inviteRegisterForm() {
+  return `<div class="form-section-title">首次使用：用邀请邮箱注册</div>
+    <form data-form="invite-register" class="login-form">
+      <label class="field"><span class="label">邮箱</span><input name="email" type="email" autocomplete="username" placeholder="必须与邀请邮箱一致" required></label>
+      <label class="field"><span class="label">显示名称</span><input name="display_name" autocomplete="nickname" placeholder="可留空"></label>
+      <label class="field"><span class="label">设置密码</span><input name="password" type="password" autocomplete="new-password" minlength="8" placeholder="至少 8 个字符" required></label>
+      <button class="btn primary block" type="submit">注册并接受邀请</button>
+    </form>
+    <p class="hint">注册仅在有效邀请下开放，邮箱必须与邀请一致；不会创建未受邀账号。</p>`;
+}
+
+function renderInvite() {
+  const card = $("#invite-card");
+  if (!card || !state.invite) return;
+  const { data, error, user, acceptError } = state.invite;
+  if (error) {
+    card.innerHTML = `<span class="badge err">邀请不可用</span>
+      <h2>无法打开邀请</h2>
+      <p class="sub">${esc(error.message || "邀请链接无效。")}</p>
+      ${error.code ? `<p class="hint">错误码：<span class="mono">${esc(error.code)}</span></p>` : ""}
+      <div class="form-actions"><a class="btn" href="#/overview">返回登录</a></div>`;
+    return;
+  }
+  if (!data) {
+    card.innerHTML = `<span class="badge ai">成员邀请</span><h2>正在加载邀请…</h2><p class="sub">请稍候。</p>`;
+    return;
+  }
+  const status = data.status;
+  let body = "";
+  if (status === "pending") {
+    body = `${inviteSummary(data)}
+      ${user ? `<div class="divider"></div>
+        ${notice("info", `当前登录：<b>${esc(user.email)}</b>。接受前会校验邮箱与邀请一致。`)}
+        <div class="form-actions">
+          <button class="btn primary" type="button" data-action="invite-accept">接受邀请</button>
+          <button class="btn ghost" type="button" data-action="invite-switch-account">不是该邮箱？切换账号</button>
+        </div>` : `<div class="divider"></div>${inviteLoginForm()}<div class="divider"></div>${inviteRegisterForm()}`}`;
+  } else if (status === "accepted") {
+    body = `${inviteSummary(data)}
+      <div class="divider"></div>
+      ${notice("ok", "该邀请已被接受，不能重复使用。")}
+      <div class="form-actions"><button class="btn primary" type="button" data-action="invite-enter">进入控制台</button></div>
+      ${user ? "" : `<div class="divider"></div>${inviteLoginForm()}`}`;
+  } else if (status === "expired") {
+    body = `${inviteSummary(data)}
+      <div class="divider"></div>
+      ${notice("warn", "邀请已过期（72 小时有效）。请联系空间管理员重发邀请，旧链接无法恢复。")}
+      <div class="form-actions"><a class="btn" href="#/overview">返回登录</a></div>`;
+  } else {
+    body = `${inviteSummary(data)}
+      <div class="divider"></div>
+      ${notice("err", "邀请已被撤销。请联系空间管理员重新邀请。")}
+      <div class="form-actions"><a class="btn" href="#/overview">返回登录</a></div>`;
+  }
+  if (acceptError) {
+    const extra = acceptError.code === "INVITATION_EMAIL_MISMATCH"
+      ? `<div class="form-actions"><button class="btn" type="button" data-action="invite-switch-account">切换账号</button></div>`
+      : acceptError.code === "MEMBER_ALREADY_EXISTS"
+        ? `<div class="form-actions"><button class="btn primary" type="button" data-action="invite-enter">进入控制台</button></div>`
+        : `<div class="form-actions"><button class="btn" type="button" data-action="invite-refresh">刷新邀请状态</button></div>`;
+    body += `${notice("err", `${esc(acceptError.message)}${acceptError.code ? ` <span class="mono">(${esc(acceptError.code)})</span>` : ""}`)}${extra}`;
+  }
+  card.innerHTML = `<span class="badge ai">成员邀请</span>
+    <h2>${esc(data.space ? data.space.name : "加入空间")}</h2>
+    <p class="sub">你被邀请以 <b>${esc(data.role)}</b> 身份加入，接受后即可访问该空间。</p>
+    <div class="stack">${body}</div>`;
+}
+
+async function openInvite(token) {
+  if (!token) {
+    showLogin();
+    return;
+  }
+  cleanupView();
+  state.invite = { token, data: null, error: null, user: null, acceptError: null };
+  $("#login-panel").hidden = true;
+  $("#app-panel").hidden = true;
+  $("#invite-panel").hidden = false;
+  renderInvite();
+  try {
+    state.invite.data = await api(`/invitations/${encodeURIComponent(token)}`, { silentAuth: true });
+  } catch (err) {
+    state.invite.error = err;
+  }
+  try {
+    const me = await api("/me", { silentAuth: true });
+    state.invite.user = me.user;
+    state.user = me.user;
+    state.spaces = me.spaces || [];
+  } catch {
+    state.invite.user = null;
+    state.user = null;
+  }
+  renderInvite();
+}
+
+async function submitInviteLogin(form) {
+  const token = state.invite ? state.invite.token : "";
+  await api("/auth/login", { method: "POST", body: { email: form.email.value.trim(), password: form.password.value } });
+  toast("已登录", "ok");
+  await openInvite(token);
+}
+
+async function submitInviteRegister(form) {
+  const token = state.invite ? state.invite.token : "";
+  await api("/auth/register", {
+    method: "POST",
+    body: {
+      email: form.email.value.trim(),
+      password: form.password.value,
+      display_name: form.display_name.value.trim(),
+      invite_token: token,
+    },
+  });
+  toast("注册成功，邀请已接受", "ok");
+  await openInvite(token);
+}
+
+async function acceptInvitation() {
+  if (!state.invite) return;
+  const token = state.invite.token;
+  try {
+    const data = await api(`/invitations/${encodeURIComponent(token)}/accept`, { method: "POST", body: {}, silentAuth: true });
+    toast("已加入空间", "ok");
+    await enterConsole(data.invitation ? data.invitation.space_id : "");
+  } catch (err) {
+    if (["INVITATION_EXPIRED", "INVITATION_REVOKED", "INVITATION_ALREADY_ACCEPTED"].includes(err.code)) {
+      await openInvite(token);
+      state.invite.acceptError = err;
+      renderInvite();
+      return;
+    }
+    state.invite.acceptError = err;
+    if (err.code === "AUTH_REQUIRED") {
+      state.invite.user = null;
+      state.user = null;
+    }
+    renderInvite();
+  }
+}
+
+async function switchInviteAccount() {
+  const token = state.invite ? state.invite.token : "";
+  try {
+    await api("/auth/logout", { method: "POST", body: {}, silentAuth: true });
+  } catch { /* 清除本地状态即可重新登录 */ }
+  state.user = null;
+  state.spaces = [];
+  state.space = null;
+  await openInvite(token);
+}
+
+async function enterConsole(spaceID) {
+  $("#invite-panel").hidden = true;
+  showApp();
+  try {
+    await loadMe();
+  } catch {
+    showLogin();
+    return;
+  }
+  if (spaceID) {
+    const target = state.spaces.find((item) => item.id === spaceID);
+    if (target) await selectSpace(target);
+  }
+  if (location.hash.startsWith("#/invite/")) history.replaceState(null, "", landingHash());
+  await route();
+}
+
 // ---------- 登录 / 会话 ----------
+function landingHash() {
+  const ob = state.onboarding;
+  if (ob && !ob.completed && !ob.skipped_at) return "#/start";
+  return "#/overview";
+}
+
 async function submitLogin(event) {
   event.preventDefault();
   const form = event.target;
@@ -2835,7 +5254,9 @@ async function submitLogin(event) {
     });
     showApp();
     await loadMe();
-    if (!location.hash) history.replaceState(null, "", "#/overview");
+    if (!location.hash || location.hash === "#/overview") {
+      history.replaceState(null, "", landingHash());
+    }
     await route();
     toast("已登录", "ok");
   } catch (err) {
@@ -2857,7 +5278,9 @@ async function logout() {
   state.creds = [];
   state.targets = [];
   state.members = [];
+  state.invitations = [];
   state.audit = [];
+  state.invite = null;
   state.details = {};
   state.deps = {};
   state.buildData = null;
@@ -2890,16 +5313,29 @@ async function boot() {
   document.addEventListener("change", onChange);
   document.addEventListener("keydown", onKeydown);
   window.addEventListener("hashchange", () => {
+    const parsed = parseRoute();
+    if (parsed.name === "invite") {
+      openInvite(parsed.token);
+      return;
+    }
     if (state.user) route();
+    else showLogin();
   });
   window.addEventListener("resize", () => {
     if (window.innerWidth >= 900) closeNav();
   });
   checkHealth();
+  const initial = parseRoute();
+  if (initial.name === "invite") {
+    await openInvite(initial.token);
+    return;
+  }
   try {
     await loadMe();
     showApp();
-    if (!location.hash) history.replaceState(null, "", "#/overview");
+    if (!location.hash || location.hash === "#/overview") {
+      history.replaceState(null, "", landingHash());
+    }
     await route();
   } catch {
     showLogin();

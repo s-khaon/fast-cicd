@@ -79,11 +79,57 @@ if command -v helm >/dev/null 2>&1; then
   # P1-lite 渲染断言：关闭时零残留；开启时 upgrader SA 继承 imagePullSecrets；
   # namespace/deployment 只允许留空或等于实际值，其他值必须 fail。
   off_render="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0)"
+  # 镜像行取值：兼容带引号的 image: 行（只渲染控制面/Runner 模板，不含 postgres）。
+  images_of() { printf '%s\n' "$1" | awk '/^[[:space:]]*image:[[:space:]]/{gsub(/"/, "", $2); print $2}'; }
+
   # 默认镜像 tag 必须与 release 推送的 vX.Y.Z 一致（appVersion 本身不带 v 前缀）。
-  if [ "$(printf '%s' "${off_render}" | grep -c ":v${version}")" -ge 3 ]; then
-    info "默认镜像 tag 为 v${version}（与 release 推送一致）"
+  ctl_images="$(images_of "$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd \
+    --kube-version 1.30.0 --show-only templates/deployment.yaml)")"
+  if [ -n "${ctl_images}" ] && [ -z "$(printf '%s\n' "${ctl_images}" | grep -v ":v${version}\$" || true)" ]; then
+    info "默认控制面镜像以 :v${version} 结尾"
   else
-    err "默认镜像 tag 不是 v${version}"
+    err "默认控制面镜像未以 :v${version} 结尾：$(printf '%s' "${ctl_images}" | tr '\n' ' ')"
+  fi
+  if [ -n "${ctl_images}" ] && [ -z "$(printf '%s\n' "${ctl_images}" | grep -v '^ghcr\.io/s-khaon/fast-cicd:' || true)" ]; then
+    info "默认控制面镜像来自公开 GHCR"
+  else
+    err "默认控制面镜像不是 ghcr.io/s-khaon/fast-cicd：$(printf '%s' "${ctl_images}" | tr '\n' ' ')"
+  fi
+  runner_images="$(images_of "$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd \
+    --kube-version 1.30.0 --show-only templates/runner.yaml)")"
+  if [ -n "${runner_images}" ] && [ -z "$(printf '%s\n' "${runner_images}" | grep -v ":v${version}\$" || true)" ]; then
+    info "默认 Runner 镜像以 :v${version} 结尾"
+  else
+    err "默认 Runner 镜像未以 :v${version} 结尾：$(printf '%s' "${runner_images}" | tr '\n' ' ')"
+  fi
+  if [ -n "${runner_images}" ] && [ -z "$(printf '%s\n' "${runner_images}" | grep -v '^ghcr\.io/s-khaon/fast-cicd-runner:' || true)" ]; then
+    info "默认 Runner 镜像来自公开 GHCR"
+  else
+    err "默认 Runner 镜像不是 ghcr.io/s-khaon/fast-cicd-runner：$(printf '%s' "${runner_images}" | tr '\n' ' ')"
+  fi
+
+  # 显式 image.tag / runner.image.tag 仍然优先于默认值。
+  override_ctl="$(images_of "$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd \
+    --kube-version 1.30.0 --show-only templates/deployment.yaml --set image.tag=custom)")"
+  if [ -n "${override_ctl}" ] && [ -z "$(printf '%s\n' "${override_ctl}" | grep -v ':custom$' || true)" ]; then
+    info "显式 image.tag=custom 覆盖默认控制面 tag"
+  else
+    err "显式 image.tag=custom 未生效：$(printf '%s' "${override_ctl}" | tr '\n' ' ')"
+  fi
+  override_runner="$(images_of "$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd \
+    --kube-version 1.30.0 --show-only templates/runner.yaml --set runner.image.tag=custom)")"
+  if [ -n "${override_runner}" ] && [ -z "$(printf '%s\n' "${override_runner}" | grep -v ':custom$' || true)" ]; then
+    info "显式 runner.image.tag=custom 覆盖默认 Runner tag"
+  else
+    err "显式 runner.image.tag=custom 未生效：$(printf '%s' "${override_runner}" | tr '\n' ' ')"
+  fi
+  # 显式写成带 v 的 tag（vX.Y.Z）时不得重复加 v。
+  explicit_v="$(images_of "$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd \
+    --kube-version 1.30.0 --show-only templates/deployment.yaml --set image.tag=v${version})")"
+  if [ -n "${explicit_v}" ] && [ -z "$(printf '%s\n' "${explicit_v}" | grep -v ":v${version}\$" || true)" ]; then
+    info "显式 image.tag=v${version} 不重复加 v 前缀"
+  else
+    err "显式 image.tag=v${version} 渲染异常：$(printf '%s' "${explicit_v}" | tr '\n' ' ')"
   fi
   if printf '%s' "${off_render}" | grep -q 'self-dispatch\|self-upgrader'; then
     err "selfManagement.lite=false 仍渲染了自升级对象"
@@ -166,6 +212,39 @@ if command -v helm >/dev/null 2>&1; then
     err "不含 selfManagement 的旧 values 文件渲染失败"
   fi
   rm -f "${legacy_values}"
+
+  # 数据备份：默认零对象；开启时创建独立 PVC+CronJob；preUpgrade 复用同一脚本并渲染 hook Job。
+  backup_off="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0)"
+  if printf '%s' "${backup_off}" | grep -q 'app.kubernetes.io/component: backup'; then
+    err "backup 默认关闭时仍渲染了备份对象"
+  else
+    info "backup 默认关闭时无备份对象"
+  fi
+  backup_on="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0 \
+    --set backup.enabled=true)"
+  if printf '%s' "${backup_on}" | grep -q 'kind: CronJob' \
+    && printf '%s' "${backup_on}" | grep -q 'kind: PersistentVolumeClaim' \
+    && printf '%s' "${backup_on}" | grep -q 'pg_restore --list'; then
+    info "backup.enabled=true 渲染 PVC/CronJob 且包含可恢复性校验"
+  else
+    err "backup.enabled=true 渲染不完整"
+  fi
+  backup_pre="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0 \
+    --set backup.enabled=true --set backup.preUpgrade.enabled=true)"
+  if printf '%s' "${backup_pre}" | grep -q '"helm.sh/hook": pre-upgrade' \
+    && printf '%s' "${backup_pre}" | grep -q 'name: fast-cicd-pre-upgrade'; then
+    info "backup.preUpgrade.enabled=true 渲染 pre-upgrade hook Job"
+  else
+    err "backup.preUpgrade.enabled=true 缺少 hook Job"
+  fi
+  backup_pre_only="$(helm template fast-cicd deploy/helm/fast-cicd --namespace fast-cicd --kube-version 1.30.0 \
+    --set backup.preUpgrade.enabled=true)"
+  if printf '%s' "${backup_pre_only}" | grep -q 'kind: PersistentVolumeClaim' \
+    && printf '%s' "${backup_pre_only}" | grep -q '"helm.sh/hook": pre-upgrade'; then
+    info "仅开启 preUpgrade 时仍创建 PVC 与 hook Job"
+  else
+    err "仅开启 preUpgrade 时缺少 PVC 或 hook Job"
+  fi
 else
   warn "未安装 helm，跳过 chart 校验"
 fi
@@ -201,6 +280,99 @@ if [ "$(grep -c 'VERSION=${{ steps.meta.outputs.version }}' "${release_yml}")" -
   info "两个镜像都注入同一 VERSION，Runner 二进制版本随 tag"
 else
   err "Runner 镜像未注入 VERSION 或 Dockerfile.runner 未写入版本"
+fi
+# tag 规则必须仍是 vX.Y.Z：tag 触发 + 镜像直接使用 GITHUB_REF_NAME，
+# 与 chart 默认的 v<appVersion>（当前 v${version}）保持一致。
+app_version="$(awk -F'"' '/^appVersion:/{print $2}' deploy/helm/fast-cicd/Chart.yaml)"
+if grep -qE '^[[:space:]]+-[[:space:]]+"v\*"$' "${release_yml}" \
+  && grep -q 'IMAGE_REPO}:${GITHUB_REF_NAME}' "${release_yml}" \
+  && grep -q 'RUNNER_IMAGE_REPO}:${GITHUB_REF_NAME}' "${release_yml}" \
+  && [ "v${app_version}" = "v${version}" ]; then
+  info "release.yml tag 规则为 vX.Y.Z，与 chart 默认 v${app_version} 一致"
+else
+  err "release.yml tag 规则与 chart 默认（v${app_version}）不一致"
+fi
+
+# 6.1 默认安装链路防漂移：chart/kustomize/文档/发布流水线必须指向公开 GHCR，同时保留 CCR 覆盖能力。
+chart_values="deploy/helm/fast-cicd/values.yaml"
+if grep -q '^  repository: ghcr\.io/s-khaon/fast-cicd$' "${chart_values}" \
+  && grep -q '^    repository: ghcr\.io/s-khaon/fast-cicd-runner$' "${chart_values}"; then
+  info "chart 默认控制面/Runner 镜像指向公开 GHCR"
+else
+  err "chart 默认镜像不是 ghcr.io/s-khaon/{fast-cicd,fast-cicd-runner}"
+fi
+if grep -q '^  cookieSecure: true$' "${chart_values}"; then
+  info "config.cookieSecure 默认保持 true"
+else
+  err "config.cookieSecure 默认必须是 true（HTTP 调试用 --set config.cookieSecure=false 覆盖）"
+fi
+if grep -q 'name: ghcr\.io/s-khaon/fast-cicd$' deploy/kustomize/kustomization.yaml \
+  && grep -q 'name: ghcr\.io/s-khaon/fast-cicd-runner$' deploy/kustomize/kustomization.yaml \
+  && grep -q 'image: ghcr\.io/s-khaon/fast-cicd:v' deploy/kustomize/deployment.yaml \
+  && grep -q 'image: ghcr\.io/s-khaon/fast-cicd-runner:v' deploy/kustomize/runner.yaml; then
+  info "kustomize 默认镜像指向公开 GHCR"
+else
+  err "kustomize 默认镜像未指向 ghcr.io/s-khaon"
+fi
+chart_oci='oci://ghcr.io/s-khaon/charts/fast-cicd'
+for doc in README.md docs/quickstart.md docs/demo.md docs/development.md docs/release-checklist.md .goreleaser.yaml; do
+  if grep -qF "${chart_oci}" "${doc}"; then
+    info "${doc} 使用实际 chart OCI 路径"
+  else
+    err "${doc} 缺少 ${chart_oci}"
+  fi
+done
+if grep -rn 'ghcr\.io/fast-cicd/' --include='*.md' --include='*.yaml' --include='*.yml' \
+  --include='*.toml' . 2>/dev/null | grep -v '^./bin/' >/dev/null; then
+  err "存在不存在的 ghcr.io/fast-cicd/* 路径（应为 ghcr.io/s-khaon/*）"
+else
+  info "未发现不存在的 ghcr.io/fast-cicd/* 路径"
+fi
+if grep -qF -- '--set config.cookieSecure=false' README.md \
+  && grep -qF -- '--set config.cookieSecure=false' docs/quickstart.md; then
+  info "README/quickstart 写明本地 HTTP 调试需关闭 cookieSecure"
+else
+  err "README/quickstart 缺少 --set config.cookieSecure=false 的调试路径"
+fi
+if grep -qE '^  verify:' "${release_yml}" \
+  && [ "$(grep -cE '^    needs: .*verify' "${release_yml}")" -ge 4 ]; then
+  info "release.yml 有 verify 门禁，所有发布 job 均 needs verify"
+else
+  err "release.yml 缺少 verify 门禁或发布 job 未 needs verify"
+fi
+if grep -q 'name: login ghcr' "${release_yml}" \
+  && grep -qF 'GHCR_IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/fast-cicd' "${release_yml}" \
+  && grep -qF 'GHCR_RUNNER_IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/fast-cicd-runner' "${release_yml}" \
+  && grep -qF '${GHCR_IMAGE_REPO}:${GITHUB_REF_NAME}' "${release_yml}" \
+  && grep -qF '${GHCR_RUNNER_IMAGE_REPO}:${GITHUB_REF_NAME}' "${release_yml}"; then
+  info "release.yml 推送控制面与 Runner 到 GHCR"
+else
+  err "release.yml 未同时推送控制面与 Runner 到 GHCR"
+fi
+if grep -qE '^  IMAGE_REPO: ccr\.ccs\.tencentyun\.com/skhaon/fast-cicd$' "${release_yml}" \
+  && grep -qE '^  RUNNER_IMAGE_REPO: ccr\.ccs\.tencentyun\.com/skhaon/fast-cicd-runner$' "${release_yml}"; then
+  info "release.yml 保留 CCR 推送"
+else
+  err "release.yml 丢失 CCR 推送（自建仓库覆盖能力不得删除）"
+fi
+if grep -qF 'oci://ghcr.io/${{ github.repository_owner }}/charts' "${release_yml}" \
+  && grep -qE '^  packages: write$' "${release_yml}"; then
+  info "release.yml 推送 chart 到 ghcr.io/<owner>/charts 且具备 packages: write"
+else
+  err "release.yml chart OCI 路径或 packages: write 缺失"
+fi
+if grep -q 'gitleaks detect' "${release_yml}" \
+  && grep -q 'scripts/release-check.sh' "${release_yml}" \
+  && grep -q 'node --check' "${release_yml}" \
+  && grep -q 'helm lint' "${release_yml}"; then
+  info "verify 门禁包含 gitleaks/helm lint/node --check/release-check"
+else
+  err "verify 门禁缺少必要检查"
+fi
+if grep -q 'branches: \[main, feature\]' .github/workflows/ci.yml; then
+  info "ci.yml 覆盖 main 与 feature push"
+else
+  err "ci.yml 未覆盖 feature push"
 fi
 
 # 7. SPDX 与密钥扫描

@@ -74,6 +74,41 @@ func TestLoadRejectsPartialBootstrap(t *testing.T) {
 	}
 }
 
+func TestLoadInvitationMailDefaultsAndValidation(t *testing.T) {
+	cfg, err := load(validEnv())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SMTPPort != 587 || !cfg.SMTPTLS || cfg.PublicURL != "" {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+
+	env := validEnv()
+	env["FAST_CICD_PUBLIC_URL"] = "https://fast-cicd.example.com/"
+	env["FAST_CICD_SMTP_HOST"] = "smtp.example.com"
+	env["FAST_CICD_SMTP_FROM"] = "noreply@example.com"
+	env["FAST_CICD_SMTP_PORT"] = "465"
+	env["FAST_CICD_SMTP_TLS"] = "false"
+	cfg, err = load(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PublicURL != "https://fast-cicd.example.com" || cfg.SMTPPort != 465 || cfg.SMTPTLS {
+		t.Fatalf("unexpected config: %+v", cfg)
+	}
+
+	env = validEnv()
+	env["FAST_CICD_SMTP_HOST"] = "smtp.example.com"
+	if _, err := load(env); err == nil {
+		t.Fatal("host without from must fail")
+	}
+	env = validEnv()
+	env["FAST_CICD_SMTP_USERNAME"] = "user"
+	if _, err := load(env); err == nil {
+		t.Fatal("username without password must fail")
+	}
+}
+
 func TestLoadM1Defaults(t *testing.T) {
 	cfg, err := load(validEnv())
 	if err != nil {

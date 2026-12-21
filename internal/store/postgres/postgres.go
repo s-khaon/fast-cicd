@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -125,7 +126,59 @@ func (p *Postgres) CreateSpaceWithOwner(ctx context.Context, name, slug, spaceTy
 		return model.Space{}, mapErr(err)
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO membership (space_id, user_id, role) VALUES ($1, $2, 'owner')`, s.ID, ownerID); err != nil {
+		INSERT INTO membership (space_id, user_id, role, role_id)
+		VALUES ($1, $2, 'owner', (SELECT id FROM role WHERE space_id IS NULL AND name = 'owner'))`, s.ID, ownerID); err != nil {
+		return model.Space{}, mapErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.Space{}, err
+	}
+	return s, nil
+}
+
+func (p *Postgres) TransferSpaceOwner(ctx context.Context, spaceID, newOwnerID uuid.UUID) (model.Space, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return model.Space{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var currentOwner uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT owner_user_id FROM space WHERE id = $1 FOR UPDATE`, spaceID).Scan(&currentOwner); err != nil {
+		return model.Space{}, mapErr(err)
+	}
+	if currentOwner == newOwnerID {
+		return p.GetSpace(ctx, spaceID)
+	}
+	// 新 owner 必须是空间成员；先校验再调整角色，避免部分变更。
+	var newMemberExists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT true FROM membership WHERE space_id = $1 AND user_id = $2 FOR UPDATE`,
+		spaceID, newOwnerID).Scan(&newMemberExists); err != nil {
+		return model.Space{}, mapErr(err)
+	}
+	// 顺序必须是「先降旧 owner、再升新 owner」：
+	// membership_one_owner 是 (space_id) WHERE role_id = owner 的唯一部分索引，
+	// 先升新 owner 会在同一空间出现两个 owner 而违反唯一键。
+	if _, err := tx.Exec(ctx, `
+		UPDATE membership m
+		SET role = 'admin', role_id = (SELECT id FROM role WHERE space_id IS NULL AND name = 'admin')
+		WHERE m.space_id = $1 AND m.user_id = $2`, spaceID, currentOwner); err != nil {
+		return model.Space{}, mapErr(err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE membership m
+		SET role = 'owner', role_id = (SELECT id FROM role WHERE space_id IS NULL AND name = 'owner')
+		WHERE m.space_id = $1 AND m.user_id = $2`, spaceID, newOwnerID); err != nil {
+		return model.Space{}, mapErr(err)
+	}
+	var s model.Space
+	err = tx.QueryRow(ctx, `
+		UPDATE space SET owner_user_id = $2, updated_at = now()
+		WHERE id = $1
+		RETURNING id, type, name, slug, owner_user_id, created_at, updated_at`, spaceID, newOwnerID).
+		Scan(&s.ID, &s.Type, &s.Name, &s.Slug, &s.OwnerUserID, &s.CreatedAt, &s.UpdatedAt)
+	if err != nil {
 		return model.Space{}, mapErr(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -148,9 +201,11 @@ func (p *Postgres) GetSpace(ctx context.Context, id uuid.UUID) (model.Space, err
 
 func (p *Postgres) ListSpacesForUser(ctx context.Context, userID uuid.UUID) ([]model.SpaceWithRole, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT s.id, s.type, s.name, s.slug, s.owner_user_id, s.created_at, s.updated_at, m.role
+		SELECT s.id, s.type, s.name, s.slug, s.owner_user_id, s.created_at, s.updated_at,
+		       r.name, r.id, r.permissions
 		FROM space s
 		JOIN membership m ON m.space_id = s.id
+		JOIN role r ON r.id = COALESCE(m.role_id, (SELECT id FROM role WHERE space_id IS NULL AND name = m.role))
 		WHERE m.user_id = $1
 		ORDER BY s.created_at`, userID)
 	if err != nil {
@@ -161,8 +216,14 @@ func (p *Postgres) ListSpacesForUser(ctx context.Context, userID uuid.UUID) ([]m
 	out := []model.SpaceWithRole{}
 	for rows.Next() {
 		var s model.SpaceWithRole
-		if err := rows.Scan(&s.ID, &s.Type, &s.Name, &s.Slug, &s.OwnerUserID, &s.CreatedAt, &s.UpdatedAt, &s.Role); err != nil {
+		var perms []byte
+		if err := rows.Scan(&s.ID, &s.Type, &s.Name, &s.Slug, &s.OwnerUserID, &s.CreatedAt, &s.UpdatedAt,
+			&s.Role, &s.RoleID, &perms); err != nil {
 			return nil, err
+		}
+		_ = json.Unmarshal(perms, &s.Permissions)
+		if s.Permissions == nil {
+			s.Permissions = []string{}
 		}
 		out = append(out, s)
 	}
@@ -171,36 +232,103 @@ func (p *Postgres) ListSpacesForUser(ctx context.Context, userID uuid.UUID) ([]m
 
 func (p *Postgres) GetMembership(ctx context.Context, spaceID, userID uuid.UUID) (model.Membership, error) {
 	var m model.Membership
+	var perms []byte
 	err := p.pool.QueryRow(ctx, `
-		SELECT id, space_id, user_id, role, created_at
-		FROM membership WHERE space_id = $1 AND user_id = $2`, spaceID, userID).
-		Scan(&m.ID, &m.SpaceID, &m.UserID, &m.Role, &m.CreatedAt)
+		SELECT m.id, m.space_id, m.user_id, r.name, r.id, m.created_at, r.permissions
+		FROM membership m
+		JOIN role r ON r.id = COALESCE(m.role_id, (SELECT id FROM role WHERE space_id IS NULL AND name = m.role))
+		WHERE m.space_id = $1 AND m.user_id = $2`, spaceID, userID).
+		Scan(&m.ID, &m.SpaceID, &m.UserID, &m.Role, &m.RoleID, &m.CreatedAt, &perms)
 	if err != nil {
 		return model.Membership{}, mapErr(err)
+	}
+	_ = json.Unmarshal(perms, &m.Permissions)
+	if m.Permissions == nil {
+		m.Permissions = []string{}
 	}
 	return m, nil
 }
 
 func (p *Postgres) AddMember(ctx context.Context, spaceID, userID uuid.UUID, role string) (model.Member, error) {
-	var m model.Member
-	err := p.pool.QueryRow(ctx, `
-		INSERT INTO membership (space_id, user_id, role) VALUES ($1, $2, $3)
-		RETURNING user_id, role, created_at`, spaceID, userID, role).
-		Scan(&m.UserID, &m.Role, &m.CreatedAt)
+	roleRow, err := p.GetSystemRole(ctx, role)
 	if err != nil {
+		return model.Member{}, store.ErrRoleNotFound
+	}
+	return p.AddMemberWithRole(ctx, spaceID, userID, roleRow.ID)
+}
+
+func (p *Postgres) AddMemberWithRole(ctx context.Context, spaceID, userID, roleID uuid.UUID) (model.Member, error) {
+	var member model.Member
+	err := p.pool.QueryRow(ctx, `
+		INSERT INTO membership (space_id, user_id, role, role_id)
+		SELECT $1, $2,
+		       CASE WHEN r.name IN ('owner', 'admin', 'viewer') THEN r.name ELSE 'member' END,
+		       r.id
+		FROM role r
+		WHERE r.id = $3 AND (r.space_id = $1 OR r.space_id IS NULL)
+		RETURNING user_id, role, role_id, created_at`, spaceID, userID, roleID).
+		Scan(&member.UserID, &member.Role, &member.RoleID, &member.CreatedAt)
+	if err != nil {
+		if errors.Is(mapErr(err), store.ErrNotFound) {
+			return model.Member{}, store.ErrRoleNotFound
+		}
 		return model.Member{}, mapErr(err)
 	}
 	if err := p.pool.QueryRow(ctx, `SELECT email, display_name FROM "user" WHERE id = $1`, userID).
-		Scan(&m.Email, &m.DisplayName); err != nil {
+		Scan(&member.Email, &member.DisplayName); err != nil {
 		return model.Member{}, mapErr(err)
 	}
-	return m, nil
+	roleRow, err := p.GetRole(ctx, spaceID, roleID)
+	if err == nil {
+		member.Permissions = roleRow.Permissions
+	}
+	return member, nil
+}
+
+func (p *Postgres) UpdateMemberRole(ctx context.Context, spaceID, userID, roleID uuid.UUID) (model.Member, error) {
+	var member model.Member
+	err := p.pool.QueryRow(ctx, `
+		UPDATE membership m
+		SET role = CASE WHEN r.name IN ('owner', 'admin', 'viewer') THEN r.name ELSE 'member' END,
+		    role_id = r.id
+		FROM role r
+		WHERE m.space_id = $1 AND m.user_id = $2 AND r.id = $3
+		  AND (r.space_id = $1 OR r.space_id IS NULL)
+		RETURNING m.user_id, m.role, m.role_id, m.created_at`, spaceID, userID, roleID).
+		Scan(&member.UserID, &member.Role, &member.RoleID, &member.CreatedAt)
+	if err != nil {
+		if errors.Is(mapErr(err), store.ErrNotFound) {
+			return model.Member{}, store.ErrNotFound
+		}
+		return model.Member{}, mapErr(err)
+	}
+	if err := p.pool.QueryRow(ctx, `SELECT email, display_name FROM "user" WHERE id = $1`, userID).
+		Scan(&member.Email, &member.DisplayName); err != nil {
+		return model.Member{}, mapErr(err)
+	}
+	if roleRow, err := p.GetRole(ctx, spaceID, roleID); err == nil {
+		member.Permissions = roleRow.Permissions
+	}
+	return member, nil
+}
+
+func (p *Postgres) RemoveMember(ctx context.Context, spaceID, userID uuid.UUID) error {
+	tag, err := p.pool.Exec(ctx, `DELETE FROM membership WHERE space_id = $1 AND user_id = $2 AND role <> 'owner'`, spaceID, userID)
+	if err != nil {
+		return mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
 }
 
 func (p *Postgres) ListMembers(ctx context.Context, spaceID uuid.UUID) ([]model.Member, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT u.id, u.email, u.display_name, m.role, m.created_at
-		FROM membership m JOIN "user" u ON u.id = m.user_id
+		SELECT u.id, u.email, u.display_name, r.name, r.id, r.permissions, m.created_at
+		FROM membership m
+		JOIN "user" u ON u.id = m.user_id
+		JOIN role r ON r.id = COALESCE(m.role_id, (SELECT id FROM role WHERE space_id IS NULL AND name = m.role))
 		WHERE m.space_id = $1
 		ORDER BY m.created_at`, spaceID)
 	if err != nil {
@@ -211,12 +339,303 @@ func (p *Postgres) ListMembers(ctx context.Context, spaceID uuid.UUID) ([]model.
 	out := []model.Member{}
 	for rows.Next() {
 		var m model.Member
-		if err := rows.Scan(&m.UserID, &m.Email, &m.DisplayName, &m.Role, &m.CreatedAt); err != nil {
+		var perms []byte
+		if err := rows.Scan(&m.UserID, &m.Email, &m.DisplayName, &m.Role, &m.RoleID, &perms, &m.CreatedAt); err != nil {
 			return nil, err
+		}
+		_ = json.Unmarshal(perms, &m.Permissions)
+		if m.Permissions == nil {
+			m.Permissions = []string{}
 		}
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+const invitationSelect = `
+	SELECT i.id, i.space_id, i.email, i.role,
+	       COALESCE(i.role_id, (SELECT id FROM role WHERE space_id IS NULL AND name = i.role)),
+	       i.token_hash, i.invited_by,
+	       COALESCE(u.display_name, ''), i.expires_at, i.accepted_at, i.revoked_at,
+	       i.created_at, i.last_sent_at,
+	       CASE
+	           WHEN i.accepted_at IS NOT NULL THEN 'accepted'
+	           WHEN i.revoked_at IS NOT NULL THEN 'revoked'
+	           WHEN i.expires_at <= now() THEN 'expired'
+	           ELSE 'pending'
+	       END
+	FROM invitation i
+	JOIN "user" u ON u.id = i.invited_by`
+
+func scanInvitation(row pgx.Row) (model.Invitation, error) {
+	var inv model.Invitation
+	err := row.Scan(&inv.ID, &inv.SpaceID, &inv.Email, &inv.Role, &inv.RoleID, &inv.TokenHash, &inv.InvitedBy,
+		&inv.InvitedByName, &inv.ExpiresAt, &inv.AcceptedAt, &inv.RevokedAt,
+		&inv.CreatedAt, &inv.LastSentAt, &inv.Status)
+	return inv, mapErr(err)
+}
+
+func (p *Postgres) getInvitation(ctx context.Context, id uuid.UUID) (model.Invitation, error) {
+	return scanInvitation(p.pool.QueryRow(ctx, invitationSelect+` WHERE i.id = $1`, id))
+}
+
+func (p *Postgres) CreateInvitation(ctx context.Context, inv model.Invitation) (model.Invitation, error) {
+	if inv.ID == uuid.Nil {
+		inv.ID = uuid.New()
+	}
+	if inv.RoleID == uuid.Nil {
+		role, err := p.GetSystemRole(ctx, inv.Role)
+		if err != nil {
+			return model.Invitation{}, store.ErrRoleNotFound
+		}
+		inv.RoleID = role.ID
+	}
+	var id uuid.UUID
+	err := p.pool.QueryRow(ctx, `
+		INSERT INTO invitation (id, space_id, email, role, role_id, token_hash, invited_by, expires_at, last_sent_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+		RETURNING id`,
+		inv.ID, inv.SpaceID, inv.Email, inv.Role, inv.RoleID, inv.TokenHash, inv.InvitedBy, inv.ExpiresAt).Scan(&id)
+	if err != nil {
+		if errors.Is(mapErr(err), store.ErrConflict) {
+			return model.Invitation{}, store.ErrInvitationAlreadyExists
+		}
+		return model.Invitation{}, mapErr(err)
+	}
+	return p.getInvitation(ctx, id)
+}
+
+func (p *Postgres) ListInvitations(ctx context.Context, spaceID uuid.UUID) ([]model.Invitation, error) {
+	rows, err := p.pool.Query(ctx, invitationSelect+`
+		WHERE i.space_id = $1
+		ORDER BY i.created_at DESC`, spaceID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+
+	out := []model.Invitation{}
+	for rows.Next() {
+		inv, err := scanInvitation(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, inv)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) GetInvitationByTokenHash(ctx context.Context, tokenHash string) (model.Invitation, error) {
+	return scanInvitation(p.pool.QueryRow(ctx, invitationSelect+` WHERE i.token_hash = $1`, tokenHash))
+}
+
+func (p *Postgres) RevokeInvitation(ctx context.Context, spaceID, id uuid.UUID) (model.Invitation, error) {
+	var updated uuid.UUID
+	err := p.pool.QueryRow(ctx, `
+		UPDATE invitation SET revoked_at = now()
+		WHERE id = $1 AND space_id = $2 AND accepted_at IS NULL AND revoked_at IS NULL
+		RETURNING id`, id, spaceID).Scan(&updated)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			var exists bool
+			if qerr := p.pool.QueryRow(ctx, `SELECT true FROM invitation WHERE id = $1 AND space_id = $2`, id, spaceID).Scan(&exists); qerr != nil {
+				return model.Invitation{}, mapErr(qerr)
+			}
+			return model.Invitation{}, store.ErrInvitationNotPending
+		}
+		return model.Invitation{}, mapErr(err)
+	}
+	return p.getInvitation(ctx, updated)
+}
+
+func (p *Postgres) ResendInvitation(ctx context.Context, spaceID, id uuid.UUID, tokenHash string, expiresAt time.Time) (model.Invitation, error) {
+	var updated uuid.UUID
+	err := p.pool.QueryRow(ctx, `
+		UPDATE invitation
+		SET token_hash = $3, expires_at = $4, last_sent_at = now()
+		WHERE id = $1 AND space_id = $2 AND accepted_at IS NULL AND revoked_at IS NULL
+		RETURNING id`, id, spaceID, tokenHash, expiresAt).Scan(&updated)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			var exists bool
+			if qerr := p.pool.QueryRow(ctx, `SELECT true FROM invitation WHERE id = $1 AND space_id = $2`, id, spaceID).Scan(&exists); qerr != nil {
+				return model.Invitation{}, mapErr(qerr)
+			}
+			return model.Invitation{}, store.ErrInvitationNotPending
+		}
+		return model.Invitation{}, mapErr(err)
+	}
+	return p.getInvitation(ctx, updated)
+}
+
+// lockInvitation 在事务内锁定邀请并做状态/邮箱校验。
+func lockInvitation(ctx context.Context, tx pgx.Tx, tokenHash, email string) (model.Invitation, error) {
+	var inv model.Invitation
+	err := tx.QueryRow(ctx, `
+		SELECT id, space_id, email, role,
+		       COALESCE(role_id, (SELECT id FROM role WHERE space_id IS NULL AND name = invitation.role)),
+		       token_hash, invited_by, expires_at, accepted_at, revoked_at, created_at, last_sent_at
+		FROM invitation WHERE token_hash = $1 FOR UPDATE`, tokenHash).
+		Scan(&inv.ID, &inv.SpaceID, &inv.Email, &inv.Role, &inv.RoleID, &inv.TokenHash, &inv.InvitedBy,
+			&inv.ExpiresAt, &inv.AcceptedAt, &inv.RevokedAt, &inv.CreatedAt, &inv.LastSentAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.Invitation{}, store.ErrInvitationInvalid
+		}
+		return model.Invitation{}, mapErr(err)
+	}
+	switch {
+	case inv.AcceptedAt != nil:
+		return model.Invitation{}, store.ErrInvitationAccepted
+	case inv.RevokedAt != nil:
+		return model.Invitation{}, store.ErrInvitationRevoked
+	case !inv.ExpiresAt.After(time.Now()):
+		return model.Invitation{}, store.ErrInvitationExpired
+	case !strings.EqualFold(inv.Email, strings.TrimSpace(email)):
+		return model.Invitation{}, store.ErrInvitationEmailMismatch
+	}
+	return inv, nil
+}
+
+func insertTxAudit(ctx context.Context, tx pgx.Tx, e model.AuditEvent) error {
+	_, err := tx.Exec(ctx, `
+		INSERT INTO audit_event (space_id, actor_id, action, resource_type, resource_id, result, request_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		e.SpaceID, e.ActorID, e.Action, e.ResourceType, e.ResourceID, e.Result, e.RequestID)
+	return err
+}
+
+// addMemberTx 插入 membership 并返回成员视图；已是成员时返回 ErrInvitationAlreadyMember。
+func addMemberTx(ctx context.Context, tx pgx.Tx, spaceID, userID, roleID uuid.UUID) (model.Member, model.User, error) {
+	var user model.User
+	err := tx.QueryRow(ctx, `
+		SELECT id, email, password_hash, display_name, status, is_platform_admin, created_at, updated_at
+		FROM "user" WHERE id = $1`, userID).
+		Scan(&user.ID, &user.Email, &user.PasswordHash, &user.DisplayName, &user.Status, &user.IsPlatformAdmin, &user.CreatedAt, &user.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.Member{}, model.User{}, store.ErrInvitationUserUnavailable
+		}
+		return model.Member{}, model.User{}, mapErr(err)
+	}
+	var member model.Member
+	err = tx.QueryRow(ctx, `
+		INSERT INTO membership (space_id, user_id, role, role_id)
+		SELECT $1, $2,
+		       CASE WHEN r.name IN ('owner', 'admin', 'viewer') THEN r.name ELSE 'member' END,
+		       r.id
+		FROM role r
+		WHERE r.id = $3 AND (r.space_id = $1 OR r.space_id IS NULL)
+		RETURNING user_id, role, role_id, created_at`, spaceID, userID, roleID).
+		Scan(&member.UserID, &member.Role, &member.RoleID, &member.CreatedAt)
+	if err != nil {
+		if errors.Is(mapErr(err), store.ErrConflict) {
+			return model.Member{}, model.User{}, store.ErrInvitationAlreadyMember
+		}
+		if errors.Is(mapErr(err), store.ErrNotFound) {
+			return model.Member{}, model.User{}, store.ErrRoleNotFound
+		}
+		return model.Member{}, model.User{}, mapErr(err)
+	}
+	member.Email = user.Email
+	member.DisplayName = user.DisplayName
+	return member, user, nil
+}
+
+func (p *Postgres) AcceptInvitation(ctx context.Context, in store.AcceptInvitationParams) (model.Invitation, model.Member, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return model.Invitation{}, model.Member{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	inv, err := lockInvitation(ctx, tx, in.TokenHash, in.Email)
+	if err != nil {
+		return model.Invitation{}, model.Member{}, err
+	}
+	member, _, err := addMemberTx(ctx, tx, inv.SpaceID, in.UserID, inv.RoleID)
+	if err != nil {
+		return model.Invitation{}, model.Member{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE invitation SET accepted_at = now() WHERE id = $1`, inv.ID); err != nil {
+		return model.Invitation{}, model.Member{}, err
+	}
+	now := time.Now()
+	inv.AcceptedAt = &now
+	inv.Status = model.InvitationAccepted
+	spaceID := inv.SpaceID
+	actor := in.UserID
+	events := []model.AuditEvent{
+		{SpaceID: &spaceID, ActorID: &actor, Action: "invitation.accepted", ResourceType: "invitation", ResourceID: inv.ID.String(), Result: "SUCCESS", RequestID: in.RequestID},
+		{SpaceID: &spaceID, ActorID: &actor, Action: "member.added", ResourceType: "membership", ResourceID: in.UserID.String(), Result: "SUCCESS", RequestID: in.RequestID},
+	}
+	for _, e := range events {
+		if err := insertTxAudit(ctx, tx, e); err != nil {
+			return model.Invitation{}, model.Member{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.Invitation{}, model.Member{}, err
+	}
+	return inv, member, nil
+}
+
+func (p *Postgres) RegisterWithInvitation(ctx context.Context, in store.RegisterWithInvitationParams) (model.User, model.Invitation, model.Member, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return model.User{}, model.Invitation{}, model.Member{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	inv, err := lockInvitation(ctx, tx, in.TokenHash, in.Email)
+	if err != nil {
+		return model.User{}, model.Invitation{}, model.Member{}, err
+	}
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT true FROM "user" WHERE email = $1`, strings.ToLower(strings.TrimSpace(in.Email))).Scan(&exists); err == nil {
+		return model.User{}, model.Invitation{}, model.Member{}, store.ErrInvitationUserAlready
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return model.User{}, model.Invitation{}, model.Member{}, mapErr(err)
+	}
+
+	var user model.User
+	err = tx.QueryRow(ctx, `
+		INSERT INTO "user" (email, password_hash, display_name)
+		VALUES ($1, $2, $3)
+		RETURNING id, email, password_hash, display_name, status, is_platform_admin, created_at, updated_at`,
+		strings.ToLower(strings.TrimSpace(in.Email)), in.PasswordHash, in.DisplayName).
+		Scan(&user.ID, &user.Email, &user.PasswordHash, &user.DisplayName, &user.Status, &user.IsPlatformAdmin, &user.CreatedAt, &user.UpdatedAt)
+	if err != nil {
+		if errors.Is(mapErr(err), store.ErrConflict) {
+			return model.User{}, model.Invitation{}, model.Member{}, store.ErrInvitationUserAlready
+		}
+		return model.User{}, model.Invitation{}, model.Member{}, mapErr(err)
+	}
+	member, _, err := addMemberTx(ctx, tx, inv.SpaceID, user.ID, inv.RoleID)
+	if err != nil {
+		return model.User{}, model.Invitation{}, model.Member{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE invitation SET accepted_at = now() WHERE id = $1`, inv.ID); err != nil {
+		return model.User{}, model.Invitation{}, model.Member{}, err
+	}
+	now := time.Now()
+	inv.AcceptedAt = &now
+	inv.Status = model.InvitationAccepted
+	spaceID := inv.SpaceID
+	actor := user.ID
+	events := []model.AuditEvent{
+		{SpaceID: &spaceID, ActorID: &actor, Action: "invitation.accepted", ResourceType: "invitation", ResourceID: inv.ID.String(), Result: "SUCCESS", RequestID: in.RequestID},
+		{SpaceID: &spaceID, ActorID: &actor, Action: "member.added", ResourceType: "membership", ResourceID: user.ID.String(), Result: "SUCCESS", RequestID: in.RequestID},
+	}
+	for _, e := range events {
+		if err := insertTxAudit(ctx, tx, e); err != nil {
+			return model.User{}, model.Invitation{}, model.Member{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.User{}, model.Invitation{}, model.Member{}, err
+	}
+	return user, inv, member, nil
 }
 
 func (p *Postgres) CreateCredential(ctx context.Context, c model.Credential) (model.Credential, error) {
@@ -226,17 +645,28 @@ func (p *Postgres) CreateCredential(ctx context.Context, c model.Credential) (mo
 	var out model.Credential
 	out.ID = c.ID
 	err := p.pool.QueryRow(ctx, `
-		INSERT INTO credential (id, space_id, owner_user_id, visibility, type, allowed_uses, payload_enc, fingerprint)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		RETURNING space_id, owner_user_id, visibility, type, allowed_uses, fingerprint, revoked_at, created_at, updated_at`,
-		c.ID, c.SpaceID, c.OwnerUserID, c.Visibility, c.Type, c.AllowedUses, c.PayloadEnc, c.Fingerprint).
-		Scan(&out.SpaceID, &out.OwnerUserID, &out.Visibility, &out.Type, &out.AllowedUses, &out.Fingerprint, &out.RevokedAt, &out.CreatedAt, &out.UpdatedAt)
+		INSERT INTO credential (id, space_id, owner_user_id, visibility, type, base_url, allowed_uses, payload_enc, fingerprint)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING space_id, owner_user_id, visibility, type, base_url, allowed_uses, fingerprint, revoked_at, created_at, updated_at`,
+		c.ID, c.SpaceID, c.OwnerUserID, c.Visibility, c.Type, c.BaseURL, c.AllowedUses, c.PayloadEnc, c.Fingerprint).
+		Scan(&out.SpaceID, &out.OwnerUserID, &out.Visibility, &out.Type, &out.BaseURL, &out.AllowedUses, &out.Fingerprint, &out.RevokedAt, &out.CreatedAt, &out.UpdatedAt)
+	return out, mapErr(err)
+}
+
+func (p *Postgres) UpdateCredentialPayload(ctx context.Context, spaceID, credentialID uuid.UUID, payloadEnc string, fingerprint string) (model.Credential, error) {
+	var out model.Credential
+	err := p.pool.QueryRow(ctx, `
+		UPDATE credential SET payload_enc=$3, fingerprint=$4, updated_at=now()
+		WHERE space_id=$1 AND id=$2 AND revoked_at IS NULL
+		RETURNING id, space_id, owner_user_id, visibility, type, base_url, allowed_uses, fingerprint, revoked_at, created_at, updated_at`,
+		spaceID, credentialID, payloadEnc, fingerprint).
+		Scan(&out.ID, &out.SpaceID, &out.OwnerUserID, &out.Visibility, &out.Type, &out.BaseURL, &out.AllowedUses, &out.Fingerprint, &out.RevokedAt, &out.CreatedAt, &out.UpdatedAt)
 	return out, mapErr(err)
 }
 
 func (p *Postgres) ListCredentials(ctx context.Context, spaceID uuid.UUID) ([]model.Credential, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT id, space_id, owner_user_id, visibility, type, allowed_uses, fingerprint, revoked_at, created_at, updated_at
+		SELECT id, space_id, owner_user_id, visibility, type, base_url, allowed_uses, fingerprint, revoked_at, created_at, updated_at
 		FROM credential WHERE space_id = $1 ORDER BY created_at DESC`, spaceID)
 	if err != nil {
 		return nil, mapErr(err)
@@ -246,7 +676,7 @@ func (p *Postgres) ListCredentials(ctx context.Context, spaceID uuid.UUID) ([]mo
 	out := []model.Credential{}
 	for rows.Next() {
 		var c model.Credential
-		if err := rows.Scan(&c.ID, &c.SpaceID, &c.OwnerUserID, &c.Visibility, &c.Type, &c.AllowedUses, &c.Fingerprint, &c.RevokedAt, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		if err := rows.Scan(&c.ID, &c.SpaceID, &c.OwnerUserID, &c.Visibility, &c.Type, &c.BaseURL, &c.AllowedUses, &c.Fingerprint, &c.RevokedAt, &c.CreatedAt, &c.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -257,9 +687,9 @@ func (p *Postgres) ListCredentials(ctx context.Context, spaceID uuid.UUID) ([]mo
 func (p *Postgres) GetCredential(ctx context.Context, spaceID, credentialID uuid.UUID) (model.Credential, error) {
 	var c model.Credential
 	err := p.pool.QueryRow(ctx, `
-		SELECT id, space_id, owner_user_id, visibility, type, allowed_uses, payload_enc, fingerprint, revoked_at, created_at, updated_at
+		SELECT id, space_id, owner_user_id, visibility, type, base_url, allowed_uses, payload_enc, fingerprint, revoked_at, created_at, updated_at
 		FROM credential WHERE space_id = $1 AND id = $2 AND revoked_at IS NULL`, spaceID, credentialID).
-		Scan(&c.ID, &c.SpaceID, &c.OwnerUserID, &c.Visibility, &c.Type, &c.AllowedUses, &c.PayloadEnc, &c.Fingerprint, &c.RevokedAt, &c.CreatedAt, &c.UpdatedAt)
+		Scan(&c.ID, &c.SpaceID, &c.OwnerUserID, &c.Visibility, &c.Type, &c.BaseURL, &c.AllowedUses, &c.PayloadEnc, &c.Fingerprint, &c.RevokedAt, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		return model.Credential{}, mapErr(err)
 	}
@@ -316,9 +746,9 @@ func (p *Postgres) CreateTargetWithCredential(ctx context.Context, t model.Targe
 		c.AllowedUses = []string{}
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO credential (id, space_id, owner_user_id, visibility, type, allowed_uses, payload_enc, fingerprint)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-		c.ID, c.SpaceID, c.OwnerUserID, c.Visibility, c.Type, c.AllowedUses, c.PayloadEnc, c.Fingerprint); err != nil {
+		INSERT INTO credential (id, space_id, owner_user_id, visibility, type, base_url, allowed_uses, payload_enc, fingerprint)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		c.ID, c.SpaceID, c.OwnerUserID, c.Visibility, c.Type, c.BaseURL, c.AllowedUses, c.PayloadEnc, c.Fingerprint); err != nil {
 		return model.Target{}, mapErr(err)
 	}
 
@@ -427,6 +857,161 @@ func (p *Postgres) ListAuditEvents(ctx context.Context, spaceID uuid.UUID, limit
 	return out, rows.Err()
 }
 
+func (p *Postgres) ListAuditEventsForExport(ctx context.Context, spaceID uuid.UUID, from, to time.Time, limit int) ([]model.AuditEvent, error) {
+	if limit <= 0 || limit > 50000 {
+		limit = 10000
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, space_id, actor_id, action, resource_type, resource_id, result, request_id, created_at
+		FROM audit_event
+		WHERE space_id = $1 AND created_at >= $2 AND created_at < $3
+		ORDER BY created_at ASC, id ASC
+		LIMIT $4`, spaceID, from, to, limit)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+
+	out := []model.AuditEvent{}
+	for rows.Next() {
+		var e model.AuditEvent
+		if err := rows.Scan(&e.ID, &e.SpaceID, &e.ActorID, &e.Action, &e.ResourceType, &e.ResourceID, &e.Result, &e.RequestID, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) CountAuditEventsBefore(ctx context.Context, before time.Time) (int64, error) {
+	var n int64
+	err := p.pool.QueryRow(ctx, `SELECT count(*) FROM audit_event WHERE created_at < $1`, before).Scan(&n)
+	return n, mapErr(err)
+}
+
+func (p *Postgres) CountBuildLogsBefore(ctx context.Context, before time.Time) (int64, error) {
+	var n int64
+	err := p.pool.QueryRow(ctx, `SELECT count(*) FROM build_log WHERE created_at < $1`, before).Scan(&n)
+	return n, mapErr(err)
+}
+
+// PurgeAuditEventsBefore 删除早于 before 的审计事件，并在同一事务内写入 summary 生成的留痕事件。
+// audit_event 的 append-only 触发器只对本维护事务临时关闭；删除或留痕任一失败都会回滚，
+// 因此不会出现“已删除但没有审计记录”的静默清理。
+func (p *Postgres) PurgeAuditEventsBefore(ctx context.Context, before time.Time, summary func(store.PurgeStats) model.AuditEvent) (store.PurgeStats, error) {
+	if summary == nil {
+		return store.PurgeStats{}, fmt.Errorf("审计清理必须提供留痕事件")
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return store.PurgeStats{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('fast_cicd_retention'))`); err != nil {
+		return store.PurgeStats{}, err
+	}
+	var stats store.PurgeStats
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*), COALESCE(min(created_at), 'epoch'::timestamptz), COALESCE(max(created_at), 'epoch'::timestamptz)
+		FROM audit_event WHERE created_at < $1`, before).Scan(&stats.Deleted, &stats.Oldest, &stats.Newest); err != nil {
+		return store.PurgeStats{}, mapErr(err)
+	}
+	if stats.Deleted == 0 {
+		stats.Oldest = time.Time{}
+		stats.Newest = time.Time{}
+		return stats, tx.Commit(ctx)
+	}
+
+	if _, err := tx.Exec(ctx, `ALTER TABLE audit_event DISABLE TRIGGER trg_audit_event_immutable`); err != nil {
+		return store.PurgeStats{}, fmt.Errorf("临时关闭审计触发器失败: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM audit_event WHERE created_at < $1`, before); err != nil {
+		return store.PurgeStats{}, mapErr(err)
+	}
+	if _, err := tx.Exec(ctx, `ALTER TABLE audit_event ENABLE TRIGGER trg_audit_event_immutable`); err != nil {
+		return store.PurgeStats{}, fmt.Errorf("恢复审计触发器失败: %w", err)
+	}
+	event := summary(stats)
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO audit_event (space_id, actor_id, action, resource_type, resource_id, result, request_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		event.SpaceID, event.ActorID, event.Action, event.ResourceType, event.ResourceID, event.Result, event.RequestID); err != nil {
+		return store.PurgeStats{}, mapErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return store.PurgeStats{}, err
+	}
+	return stats, nil
+}
+
+// PurgeBuildLogsBefore 删除早于 before 的构建日志行，返回时间范围与实际删除数。
+func (p *Postgres) PurgeBuildLogsBefore(ctx context.Context, before time.Time) (store.PurgeStats, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return store.PurgeStats{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('fast_cicd_retention'))`); err != nil {
+		return store.PurgeStats{}, err
+	}
+	var stats store.PurgeStats
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*), COALESCE(min(created_at), 'epoch'::timestamptz), COALESCE(max(created_at), 'epoch'::timestamptz)
+		FROM build_log WHERE created_at < $1`, before).Scan(&stats.Deleted, &stats.Oldest, &stats.Newest); err != nil {
+		return store.PurgeStats{}, mapErr(err)
+	}
+	if stats.Deleted == 0 {
+		stats.Oldest = time.Time{}
+		stats.Newest = time.Time{}
+		return stats, tx.Commit(ctx)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM build_log WHERE created_at < $1`, before); err != nil {
+		return store.PurgeStats{}, mapErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return store.PurgeStats{}, err
+	}
+	return stats, nil
+}
+
+func (p *Postgres) ListSystemSettings(ctx context.Context) ([]model.SystemSetting, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT key, value, is_secret, updated_by, updated_at, version
+		FROM system_setting ORDER BY key`)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.SystemSetting{}
+	for rows.Next() {
+		var s model.SystemSetting
+		if err := rows.Scan(&s.Key, &s.Value, &s.IsSecret, &s.UpdatedBy, &s.UpdatedAt, &s.Version); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) UpsertSystemSetting(ctx context.Context, s model.SystemSetting) (model.SystemSetting, error) {
+	var out model.SystemSetting
+	err := p.pool.QueryRow(ctx, `
+		INSERT INTO system_setting (key, value, is_secret, updated_by)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (key) DO UPDATE
+		SET value = EXCLUDED.value,
+		    is_secret = EXCLUDED.is_secret,
+		    updated_by = EXCLUDED.updated_by,
+		    updated_at = now(),
+		    version = system_setting.version + 1
+		RETURNING key, value, is_secret, updated_by, updated_at, version`,
+		s.Key, s.Value, s.IsSecret, s.UpdatedBy).
+		Scan(&out.Key, &out.Value, &out.IsSecret, &out.UpdatedBy, &out.UpdatedAt, &out.Version)
+	return out, mapErr(err)
+}
+
 func (p *Postgres) InsertStateTransition(ctx context.Context, t model.StateTransition) error {
 	_, err := p.pool.Exec(ctx, `
 		INSERT INTO state_transition (space_id, resource_type, resource_id, from_state, to_state, actor_id)
@@ -455,12 +1040,12 @@ func (p *Postgres) ListStateTransitions(ctx context.Context, resourceType string
 	return out, rows.Err()
 }
 
-const projectColumns = `id, space_id, name, source_kind, repo_ref, dockerfile_path, target_id,
+const projectColumns = `id, space_id, name, app_name, source_kind, repo_ref, dockerfile_path, target_id,
 	source_credential_id, registry_credential_id, image_repository, status, created_at, updated_at`
 
 func scanProject(row pgx.Row) (model.Project, error) {
 	var p model.Project
-	err := row.Scan(&p.ID, &p.SpaceID, &p.Name, &p.SourceKind, &p.RepoRef, &p.DockerfilePath,
+	err := row.Scan(&p.ID, &p.SpaceID, &p.Name, &p.AppName, &p.SourceKind, &p.RepoRef, &p.DockerfilePath,
 		&p.TargetID, &p.SourceCredentialID, &p.RegistryCredentialID, &p.ImageRepository,
 		&p.Status, &p.CreatedAt, &p.UpdatedAt)
 	return p, mapErr(err)
@@ -474,11 +1059,11 @@ func (p *Postgres) CreateProject(ctx context.Context, project model.Project, sc 
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	row := tx.QueryRow(ctx, `
-		INSERT INTO project (id, space_id, name, source_kind, repo_ref, dockerfile_path, target_id,
+		INSERT INTO project (id, space_id, name, app_name, source_kind, repo_ref, dockerfile_path, target_id,
 			source_credential_id, registry_credential_id, image_repository, status)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 		RETURNING `+projectColumns,
-		project.ID, project.SpaceID, project.Name, project.SourceKind, project.RepoRef,
+		project.ID, project.SpaceID, project.Name, project.AppName, project.SourceKind, project.RepoRef,
 		project.DockerfilePath, project.TargetID, project.SourceCredentialID,
 		project.RegistryCredentialID, project.ImageRepository, project.Status)
 	created, err := scanProject(row)
@@ -541,6 +1126,77 @@ func (p *Postgres) GetSourceConnection(ctx context.Context, projectID uuid.UUID)
 		FROM source_connection WHERE project_id=$1 ORDER BY created_at LIMIT 1`, projectID).
 		Scan(&sc.ID, &sc.ProjectID, &sc.Kind, &sc.Endpoint, &sc.Path, &sc.DefaultBranch, &sc.LastValidatedAt, &sc.CreatedAt, &sc.UpdatedAt)
 	return sc, mapErr(err)
+}
+
+func (p *Postgres) GetOnboardingState(ctx context.Context, spaceID, userID uuid.UUID) (model.OnboardingState, error) {
+	var state model.OnboardingState
+	err := p.pool.QueryRow(ctx, `
+		SELECT space_id, user_id, skipped_at, completed_at, updated_at
+		FROM onboarding_state WHERE space_id=$1 AND user_id=$2`, spaceID, userID).
+		Scan(&state.SpaceID, &state.UserID, &state.SkippedAt, &state.CompletedAt, &state.UpdatedAt)
+	return state, mapErr(err)
+}
+
+func (p *Postgres) UpsertOnboardingState(ctx context.Context, state model.OnboardingState) (model.OnboardingState, error) {
+	var out model.OnboardingState
+	err := p.pool.QueryRow(ctx, `
+		INSERT INTO onboarding_state (space_id, user_id, skipped_at, completed_at, updated_at)
+		VALUES ($1,$2,$3,$4,now())
+		ON CONFLICT (space_id, user_id) DO UPDATE
+		SET skipped_at=EXCLUDED.skipped_at, completed_at=EXCLUDED.completed_at, updated_at=now()
+		RETURNING space_id, user_id, skipped_at, completed_at, updated_at`,
+		state.SpaceID, state.UserID, state.SkippedAt, state.CompletedAt).
+		Scan(&out.SpaceID, &out.UserID, &out.SkippedAt, &out.CompletedAt, &out.UpdatedAt)
+	return out, mapErr(err)
+}
+
+// purgeDemoResources 删除示例项目产生的部署、计划、规格与构建，保留项目本身。
+func (p *Postgres) purgeDemoResources(ctx context.Context, tx pgx.Tx, spaceID, projectID uuid.UUID) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM deployment WHERE space_id=$1 AND project_id=$2`, spaceID, projectID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM deploy_plan
+		WHERE space_id=$1 AND spec_id IN (SELECT id FROM deployment_spec WHERE project_id=$2)`,
+		spaceID, projectID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM deployment_spec WHERE space_id=$1 AND project_id=$2`, spaceID, projectID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM build WHERE space_id=$1 AND project_id=$2`, spaceID, projectID)
+	return err
+}
+
+func (p *Postgres) ResetDemoProject(ctx context.Context, spaceID, projectID uuid.UUID) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := p.purgeDemoResources(ctx, tx, spaceID, projectID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (p *Postgres) DeleteDemoProject(ctx context.Context, spaceID, projectID uuid.UUID) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := p.purgeDemoResources(ctx, tx, spaceID, projectID); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM project WHERE space_id=$1 AND id=$2`, spaceID, projectID)
+	if err != nil {
+		return mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return tx.Commit(ctx)
 }
 
 const buildColumns = `id, space_id, project_id, commit_sha, snapshot_hash, ref, idempotency_key,
@@ -621,14 +1277,35 @@ func (p *Postgres) ListBuildsByProject(ctx context.Context, projectID uuid.UUID,
 	return out, rows.Err()
 }
 
+// maxBuildClaimAttempts 是同一构建被 Runner 领取的上限；连续租约过期说明 Runner
+// 无法稳定执行该任务，收敛为失败而不是无限重领。
+const maxBuildClaimAttempts = 3
+
+// ClaimBuild 领取 QUEUED，或重新领取租约已过期的 BUILDING/PUSHING（Runner 崩溃）。
+// 过期且超过重试上限的构建先收敛为 BUILD_LEASE_EXPIRED。
 func (p *Postgres) ClaimBuild(ctx context.Context, runnerID string, lease time.Duration) (model.Build, bool, error) {
+	if _, err := p.pool.Exec(ctx, `
+		UPDATE build
+		SET status='FAILED', error_code='BUILD_LEASE_EXPIRED',
+			error_detail='Runner 租约连续过期，构建已回收为失败，请重新触发',
+			finished_at=now(), lease_expires_at=NULL, updated_at=now()
+		WHERE status IN ('BUILDING', 'PUSHING')
+		  AND lease_expires_at IS NOT NULL AND lease_expires_at < now()
+		  AND claim_count >= $1`, maxBuildClaimAttempts); err != nil {
+		return model.Build{}, false, mapErr(err)
+	}
+
 	row := p.pool.QueryRow(ctx, `
 		UPDATE build
 		SET status='BUILDING', runner_id=$1, lease_expires_at=now() + make_interval(secs => $2),
+			claim_count=claim_count + 1,
 			started_at=COALESCE(started_at, now()), updated_at=now()
 		WHERE id = (
-			SELECT id FROM build WHERE status='QUEUED'
-			ORDER BY created_at
+			SELECT id FROM build
+			WHERE status='QUEUED'
+			   OR (status IN ('BUILDING', 'PUSHING')
+			       AND lease_expires_at IS NOT NULL AND lease_expires_at < now())
+			ORDER BY (status <> 'QUEUED'), created_at
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
 		)
@@ -766,6 +1443,37 @@ func (p *Postgres) ListArtifactsByBuild(ctx context.Context, buildID uuid.UUID) 
 			return nil, err
 		}
 		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// MetricsCounts 聚合 /metrics 所需的数据库计数（跨副本一致）。
+// 错误码只统计最近 24 小时，避免标签随时间无限增长。
+func (p *Postgres) MetricsCounts(ctx context.Context) (map[string]int64, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT 'build.status.' || status, count(*) FROM build GROUP BY status
+		UNION ALL
+		SELECT 'deployment.status.' || status, count(*) FROM deployment GROUP BY status
+		UNION ALL
+		SELECT 'build.error.' || error_code, count(*) FROM build
+		WHERE error_code <> '' AND finished_at > now() - interval '24 hours'
+		GROUP BY error_code
+		UNION ALL
+		SELECT 'deployment.error.' || error_code, count(*) FROM deployment
+		WHERE error_code <> '' AND finished_at > now() - interval '24 hours'
+		GROUP BY error_code`)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var key string
+		var value int64
+		if err := rows.Scan(&key, &value); err != nil {
+			return nil, err
+		}
+		out[key] = value
 	}
 	return out, rows.Err()
 }
@@ -1007,6 +1715,99 @@ func (p *Postgres) GetDeployment(ctx context.Context, deploymentID uuid.UUID) (m
 	return scanDeployment(row)
 }
 
+// deployActiveWindow 内 QUEUED/DEPLOYING 的部署视为进行中；更早的残留记录不再阻塞新部署。
+const deployActiveWindow = 30 * time.Minute
+
+func deployLockKey(targetID uuid.UUID, namespace string) string {
+	return "fast-cicd:deploy:" + targetID.String() + ":" + namespace
+}
+
+// CreateDeploymentFromPlan 在 (target_id, namespace) 的 advisory lock 内原子完成：
+// 占用 deploy_plan、校验无进行中的部署、计算 revision、写入 deployment。
+// 并发部署时返回 ErrDeployLocked / ErrDeployInProgress，由 API 映射为 409，避免 500。
+func (p *Postgres) CreateDeploymentFromPlan(ctx context.Context, d model.Deployment) (model.Deployment, error) {
+	if len(d.AppSpecJSON) == 0 {
+		d.AppSpecJSON = json.RawMessage(`{}`)
+	}
+	if len(d.HealthResult) == 0 {
+		d.HealthResult = json.RawMessage(`{}`)
+	}
+
+	conn, err := p.pool.Acquire(ctx)
+	if err != nil {
+		return model.Deployment{}, err
+	}
+	defer conn.Release()
+
+	key := deployLockKey(d.TargetID, d.Namespace)
+	var locked bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, key).Scan(&locked); err != nil {
+		return model.Deployment{}, fmt.Errorf("获取部署锁: %w", err)
+	}
+	if !locked {
+		return model.Deployment{}, store.ErrDeployLocked
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, key)
+	}()
+
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return model.Deployment{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE deploy_plan SET used_at = now()
+		WHERE id = $1 AND used_at IS NULL AND invalidated_at IS NULL`, d.PlanID)
+	if err != nil {
+		return model.Deployment{}, mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return model.Deployment{}, store.ErrPlanAlreadyUsed
+	}
+
+	var active int
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*) FROM deployment
+		WHERE target_id = $1 AND namespace = $2 AND app_name = $3
+		  AND status IN ('QUEUED', 'DEPLOYING')
+		  AND updated_at > now() - make_interval(secs => $4)`,
+		d.TargetID, d.Namespace, d.AppName, int(deployActiveWindow.Seconds())).Scan(&active); err != nil {
+		return model.Deployment{}, mapErr(err)
+	}
+	if active > 0 {
+		return model.Deployment{}, store.ErrDeployInProgress
+	}
+
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(MAX(revision), 0) + 1 FROM deployment
+		WHERE target_id = $1 AND namespace = $2 AND app_name = $3`,
+		d.TargetID, d.Namespace, d.AppName).Scan(&d.Revision); err != nil {
+		return model.Deployment{}, mapErr(err)
+	}
+
+	row := tx.QueryRow(ctx, `
+		INSERT INTO deployment (space_id, project_id, spec_id, plan_id, plan_hash, target_id,
+			namespace, app_name, revision, image_digest, status, error_code, error_detail,
+			app_spec_json, manifest_yaml, health_result, log_ref, rollback_of)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+		RETURNING `+deploymentColumns,
+		d.SpaceID, d.ProjectID, d.SpecID, d.PlanID, d.PlanHash, d.TargetID, d.Namespace, d.AppName,
+		d.Revision, d.ImageDigest, d.Status, d.ErrorCode, d.ErrorDetail, d.AppSpecJSON, d.ManifestYAML,
+		d.HealthResult, d.LogRef, d.RollbackOf)
+	created, err := scanDeployment(row)
+	if err != nil {
+		return model.Deployment{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.Deployment{}, err
+	}
+	return created, nil
+}
+
 func (p *Postgres) ListDeploymentsByProject(ctx context.Context, projectID uuid.UUID, limit int) ([]model.Deployment, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
@@ -1045,11 +1846,51 @@ func (p *Postgres) UpdateDeploymentStatus(ctx context.Context, deploymentID uuid
 			health_result = COALESCE($6, health_result),
 			started_at = CASE WHEN $7 THEN now() ELSE started_at END,
 			finished_at = CASE WHEN $8 THEN now() ELSE finished_at END,
+			lease_expires_at = CASE WHEN $8 THEN NULL ELSE lease_expires_at END,
 			updated_at = now()
 		WHERE id = $1 AND status = $2
 		RETURNING `+deploymentColumns,
 		deploymentID, from, to, errorCode, errorDetail, health, started, finished)
 	return scanDeployment(row)
+}
+
+// StartDeploymentLease 标记当前控制面实例持有部署执行权；进程崩溃后租约自然过期。
+func (p *Postgres) StartDeploymentLease(ctx context.Context, deploymentID uuid.UUID, owner string, lease time.Duration) error {
+	_, err := p.pool.Exec(ctx, `
+		UPDATE deployment
+		SET owner_id=$2, lease_expires_at=now() + make_interval(secs => $3), updated_at=now()
+		WHERE id=$1 AND status='DEPLOYING'`, deploymentID, owner, int(lease.Seconds()))
+	return mapErr(err)
+}
+
+// RenewDeploymentLease 续约；返回 false 表示执行权已丢失（被回收或改派）。
+func (p *Postgres) RenewDeploymentLease(ctx context.Context, deploymentID uuid.UUID, owner string, lease time.Duration) (bool, error) {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE deployment
+		SET lease_expires_at=now() + make_interval(secs => $3), updated_at=now()
+		WHERE id=$1 AND owner_id=$2 AND status='DEPLOYING'`,
+		deploymentID, owner, int(lease.Seconds()))
+	if err != nil {
+		return false, mapErr(err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// RecoverExpiredDeployments 把租约过期的 DEPLOYING 收敛为可重试失败。
+// 0012 会为升级前的 DEPLOYING 回填 2 分钟租约，因此空租约等同于“无人持有”，
+// 可以立即回收；仍在执行的旧实例最多获得迁移时的短暂宽限。
+func (p *Postgres) RecoverExpiredDeployments(ctx context.Context) (int64, error) {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE deployment
+		SET status='FAILED', error_code='DEPLOY_INTERRUPTED',
+			error_detail='部署执行租约已过期（控制面重启或实例失联），请重新部署',
+			finished_at=now(), lease_expires_at=NULL, owner_id='', updated_at=now()
+		WHERE status='DEPLOYING'
+		  AND (lease_expires_at IS NULL OR lease_expires_at < now())`)
+	if err != nil {
+		return 0, mapErr(err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 func (p *Postgres) LatestSuccessfulDeployment(ctx context.Context, targetID uuid.UUID, namespace, appName string, beforeRevision int) (model.Deployment, error) {

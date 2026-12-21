@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-# fast-cicd v0.1.7 默认 values。所有密钥为空时由 Helm 首次安装生成并复用。
+# fast-cicd v0.1.9 默认 values。所有密钥为空时由 Helm 首次安装生成并复用。
 
 image:
-  repository: ghcr.io/fast-cicd/fast-cicd
-  # 留空时使用 v<appVersion>（release 流水线推送的镜像 tag 为 vX.Y.Z）。
+  # 公开 GHCR 默认值，安装与拉取无需凭证；包必须为 public（见 docs/release-checklist.md）。
+  # 自建镜像仓库（如腾讯云 CCR）显式覆盖：--set image.repository=<registry>/<repo>。
+  repository: ghcr.io/s-khaon/fast-cicd
+  # 留空时默认 v<appVersion>（当前为 v0.1.9，与 release 流水线推送的 vX.Y.Z 一致）；
+  # 使用自建仓库或指定版本时显式覆盖：repository=<registry>/<repo>、tag=<version>。
   tag: ""
   pullPolicy: IfNotPresent
 
@@ -11,7 +14,18 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
+# 生产建议 2 副本：会话为无状态签名 Cookie，限流为进程内（总量随副本数放大），
+# 部署执行由 DB 租约收敛；详见 docs/operations.md。
 replicaCount: 1
+
+# 2 副本及以上时自动渲染 PDB，保证滚动/节点维护至少保留 1 个可用副本。
+# 单副本默认不渲染，避免 drain 被永久阻塞。
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# 显式覆盖拓扑打散；留空时 2 副本及以上自动使用 hostname 软打散。
+topologySpreadConstraints: []
 
 config:
   addr: ":8080"
@@ -26,7 +40,8 @@ config:
   # Runner 心跳租约；超时后可被重新领取。
   runnerLease: 10m
   # AI 网关：默认留空 = 内置规则 Provider（无外网也可运行）。
-  # 配置 endpoint 后使用 OpenAI 兼容接口，API Key 只从 Secret 注入。
+  # 配置后也可在「系统配置」页面修改 endpoint/model/key/timeout；页面值优先。
+  # API Key 只从 Secret 注入，页面保存后加密写入数据库。
   aiEndpoint: ""
   aiModel: ""
   aiTimeout: 20s
@@ -38,10 +53,34 @@ config:
   deployPoll: 2s
   # M3 部署：dry-run 不访问集群，直接标记成功，只用于演示或缺少集群的环境。
   deployDryRun: false
+  # 对外访问地址。仅作为「系统配置」页面未保存时的种子/兜底；
+  # 平台管理员在 #/settings/system 保存后以数据库值为准，不需要再改 Helm。
+  publicURL: ""
+  # 成员邀请邮件（可选）。以下字段仅作为首次安装种子/兜底；
+  # 页面保存后以数据库为准。host/from 都为空表示不启用 SMTP，只返回邀请链接。
+  smtp:
+    enabled: true
+    host: ""
+    port: 587
+    username: ""
+    from: ""
+    # true 时使用 STARTTLS（465 端口使用隐式 TLS）。
+    tls: true
+  # 安全：出站白名单（host:port 或 CIDR:port，逗号分隔）。
+  # 为空时只允许公网 HTTPS 默认端口；自建 GitLab/SSH 必须在此或「系统配置 → 安全」页面加入，
+  # 例如 gitlab.internal.example.com:443。仅作为首次安装种子，页面保存后以数据库为准。
+  allowedOutboundHosts: ""
+  # 只有 RemoteAddr 命中这些 IP/CIDR 时才解析 X-Forwarded-For；默认不信任任何代理。
+  # Traefik/集群示例见 docs/security.md；不要配置 0.0.0.0/0。
+  trustedProxies: ""
+  # 登录失败计数与锁定；页面「系统配置 → 安全」保存后优先于这里。
+  loginMaxFailures: 5
+  loginWindow: 1m
+  loginLockout: 15m
 
 secrets:
   # 使用已有 Secret 时，需包含 key：master-key、session-secret、bootstrap-password、runner-token、database-url；
-  # 如启用云端 AI，可选包含 ai-api-key。
+  # 如启用云端 AI，可选包含 ai-api-key；如启用 SMTP，可选包含 smtp-password。
   existingSecret: ""
   # 32 字节主密钥的 base64；留空自动生成
   masterKey: ""
@@ -53,6 +92,8 @@ secrets:
   runnerToken: ""
   # 云端 AI 网关密钥；留空表示不注入，禁止写入 values 提交到仓库。
   aiApiKey: ""
+  # SMTP 密码；留空表示不注入（无认证或使用已有 Secret）。禁止提交真实密码。
+  smtpPassword: ""
 
 postgres:
   enabled: true
@@ -72,6 +113,44 @@ postgres:
       cpu: "1"
       memory: 1Gi
 
+# 数据备份（可选，默认关闭）：pg_dump 到独立 PVC，文件名带 UTC 时间戳并生成 sha256，
+# 用 pg_restore --list 校验可恢复性。内置 PG 与 externalDatabase.url 共用 database-url Secret。
+# 生产建议同时开启 backup.enabled 与 backup.preUpgrade.enabled（见 docs/upgrade-rollback.md）。
+backup:
+  enabled: false
+  image: postgres:16-alpine
+  # UTC cron（5 段）；默认每天 02:00。
+  schedule: "0 2 * * *"
+  suspend: false
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  backoffLimit: 1
+  activeDeadlineSeconds: 3600
+  # 保留最近 N 天的 dump 与 checksum；0 表示不自动清理。
+  retentionDays: 7
+  storage:
+    # 默认只创建 5Gi 独立 PVC；不要与业务数据共用。
+    size: 5Gi
+    storageClassName: ""
+    accessMode: ReadWriteOnce
+    # 使用已存在的 PVC（external PG / RWX / 由备份系统管理）时填写；填写后不再创建 PVC。
+    existingClaim: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  # Helm pre-upgrade hook：升级前先备份；Job 失败会阻断本次 helm upgrade。
+  # 默认关闭；生产建议开启。首次启用时的 PVC 创建顺序见 docs/upgrade-rollback.md。
+  preUpgrade:
+    enabled: false
+    backoffLimit: 0
+    activeDeadlineSeconds: 900
+
 externalDatabase:
   # 例：postgres://user:pass@pg.example.com:5432/fastcicd?sslmode=require
   url: ""
@@ -88,6 +167,24 @@ ingress:
 service:
   type: ClusterIP
   port: 80
+
+# Prometheus /metrics：控制面在同一 HTTP 端口暴露文本指标。
+# 默认只增加一个 Service 端口，不安装 Prometheus Operator；serviceMonitor 需集群已有 CRD。
+metrics:
+  enabled: true
+  # Service 上的 metrics 端口（targetPort 仍为 http）。
+  port: 9090
+  # 追加到 Pod 的抓取注解（使用 annotation 抓取方案时填写，例如 prometheus.io/scrape）。
+  annotations: {}
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    path: /metrics
+    # 与 Prometheus 选择器匹配的额外标签。
+    additionalLabels: {}
+    # 留空时与 chart 安装 namespace 一致。
+    namespace: ""
 
 resources:
   requests:
@@ -116,14 +213,25 @@ nodeSelector: {}
 tolerations: []
 affinity: {}
 
+# 控制面出网代理：只影响控制面访问 GitHub/GitLab/AI/SMTP，与 runner.env 的
+# 构建/拉取代理完全分离。noProxy 留空时自动覆盖集群内 Service、PostgreSQL、
+# K8s API 与回环地址，避免把内部流量送进代理。
+# 代理 URL 会进入渲染后的 ConfigMap；如含凭证，请限制 ConfigMap 读权限，
+# 或用同名 env 从 Secret 覆盖，且不要把凭证提交到 values/镜像层/日志。
+proxy:
+  httpProxy: ""
+  httpsProxy: ""
+  noProxy: ""
+
 # 构建 Runner：rootless BuildKit，不挂 docker.sock，源码只经内部流式快照传输。
 # mode=internal 时由本 chart 部署 Runner；external 表示使用集群外自建 Runner（相同镜像与令牌）；
 # disabled 表示不部署 Runner，构建任务会停留在 QUEUED。
 runner:
   mode: internal
   image:
-    repository: ghcr.io/fast-cicd/fast-cicd-runner
-    # 留空时与 image.tag 一致：v<appVersion>。
+    # 与控制面同一公开 GHCR 命名空间；自建仓库用 --set runner.image.repository=<registry>/<repo> 覆盖。
+    repository: ghcr.io/s-khaon/fast-cicd-runner
+    # 留空时与 image.tag 一致：v<appVersion>（当前 v0.1.9）；自定义仓库/tag 时显式覆盖。
     tag: ""
     pullPolicy: IfNotPresent
   replicas: 1

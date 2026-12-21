@@ -4,14 +4,18 @@ package api
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
 
+	"github.com/fast-cicd/fast-cicd/internal/authz"
 	"github.com/fast-cicd/fast-cicd/internal/crypto"
 	"github.com/fast-cicd/fast-cicd/internal/kube"
 	"github.com/fast-cicd/fast-cicd/internal/model"
+	"github.com/fast-cicd/fast-cicd/internal/netguard"
 )
 
 type createCredentialRequest struct {
@@ -29,6 +33,17 @@ var allowedCredentialTypes = map[string]bool{
 	model.CredentialSSH:         true,
 	model.CredentialRegistry:    true,
 	model.CredentialBuildSecret: true,
+}
+
+// credentialTypeAlias 接受 v3 凭证向导的 provider 类型，落库仍使用稳定类型。
+var credentialTypeAlias = map[string]string{
+	"github_pat":            model.CredentialGit,
+	"github_app":            model.CredentialGit,
+	"gitlab_project_token":  model.CredentialGitLab,
+	"gitlab_group_token":    model.CredentialGitLab,
+	"gitlab_personal_token": model.CredentialGitLab,
+	"ssh_key":               model.CredentialSSH,
+	"ssh_private_key":       model.CredentialSSH,
 }
 
 var credentialDefaultUses = map[string][]string{
@@ -62,6 +77,15 @@ func credentialAAD(spaceID, credentialID uuid.UUID) string {
 	return spaceID.String() + ":" + credentialID.String()
 }
 
+// writeOutboundValidationError 把统一出站校验失败映射为 400，文案可操作且不泄露内部地址。
+func writeOutboundValidationError(w http.ResponseWriter, r *http.Request, err error) {
+	message := "出站目标不在允许范围；如为自建 GitLab/SSH，请让平台管理员在「系统配置 → 安全」把 host:port 加入 security.allowed_outbound_hosts"
+	if ng, ok := netguard.AsError(err); ok && ng.Message != "" {
+		message = ng.Message
+	}
+	writeError(w, r, http.StatusBadRequest, CodeValidation, message)
+}
+
 func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) {
 	sid, ok := pathUUID(w, r, "sid", "资源不存在")
 	if !ok {
@@ -77,6 +101,9 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 	}
 
 	credType := strings.TrimSpace(req.Type)
+	if mapped, ok := credentialTypeAlias[credType]; ok {
+		credType = mapped
+	}
 	if credType == model.CredentialKubeconfig || credType == model.CredentialSAToken || credType == "" {
 		payload, err := kube.ParseAuthPayload(req.Payload)
 		if err != nil {
@@ -96,11 +123,32 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	visibility := req.Visibility
-	if visibility == "" {
+	if visibility == "shared" {
 		visibility = "space"
 	}
+	user := userFrom(r.Context())
+	role := roleFrom(r.Context())
+	if visibility == "" {
+		// admin/owner 保持历史默认 shared；普通成员默认 private。
+		if role != nil && authz.Has(*role, authz.CredentialCreateShared) {
+			visibility = "space"
+		} else {
+			visibility = "private"
+		}
+	}
 	if visibility != "space" && visibility != "private" {
-		writeError(w, r, http.StatusBadRequest, CodeValidation, "visibility 必须是 space 或 private")
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "visibility 必须是 shared 或 private")
+		return
+	}
+	if visibility == "space" {
+		if role == nil || !authz.Has(*role, authz.CredentialCreateShared) {
+			writePermissionForbidden(w, r, "credential.create", []string{authz.CredentialCreateShared},
+				"共享凭证需要 credential.create_shared；member 可以创建 private 凭证")
+			return
+		}
+	} else if role == nil || !authz.Has(*role, authz.CredentialCreatePrivate) {
+		writePermissionForbidden(w, r, "credential.create", []string{authz.CredentialCreatePrivate},
+			"创建 private 凭证需要 credential.create_private")
 		return
 	}
 	allowedUses := req.AllowedUses
@@ -123,8 +171,27 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	if credType == model.CredentialGit || credType == model.CredentialGitLab {
+		var p struct {
+			Token string `json:"token"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil || strings.TrimSpace(p.Token) == "" {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "代码源凭证 payload 需要非空 token")
+			return
+		}
+	}
+	if credType == model.CredentialSSH {
+		var p struct {
+			Username   string `json:"username"`
+			PrivateKey string `json:"private_key"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil ||
+			strings.TrimSpace(p.Username) == "" || strings.TrimSpace(p.PrivateKey) == "" {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "SSH 凭证 payload 需要 username 与 private_key")
+			return
+		}
+	}
 
-	user := userFrom(r.Context())
 	credID := uuid.New()
 	enc, err := s.enc.Encrypt(req.Payload, credentialAAD(sid, credID))
 	if err != nil {
@@ -133,12 +200,41 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	var payloadMeta struct {
+		BaseURL string `json:"base_url"`
+		Host    string `json:"host"`
+	}
+	_ = json.Unmarshal(req.Payload, &payloadMeta)
+	storedBase := strings.TrimRight(strings.TrimSpace(payloadMeta.BaseURL), "/")
+	switch credType {
+	case model.CredentialGitLab:
+		// GitLab 地址在保存前就做统一出站校验，避免把凭证存成内网探测跳板。
+		if storedBase != "" {
+			target, err := s.outboundValidator(r.Context()).CheckURL(r.Context(), storedBase)
+			if err != nil {
+				writeOutboundValidationError(w, r, err)
+				return
+			}
+			storedBase = strings.TrimRight(target.URL.String(), "/")
+		}
+	case model.CredentialSSH:
+		// SSH 的 host 用于兜底“测试已保存凭证”；未填写时仍可保存，但测试会要求补充。
+		if host := strings.TrimSpace(payloadMeta.Host); host != "" {
+			hostName, port, _, err := s.outboundValidator(r.Context()).CheckHostPort(r.Context(), host)
+			if err != nil {
+				writeOutboundValidationError(w, r, err)
+				return
+			}
+			storedBase = net.JoinHostPort(hostName, strconv.Itoa(port))
+		}
+	}
 	cred, err := s.store.CreateCredential(r.Context(), model.Credential{
 		ID:          credID,
 		SpaceID:     sid,
 		OwnerUserID: user.ID,
 		Visibility:  visibility,
 		Type:        credType,
+		BaseURL:     storedBase,
 		AllowedUses: allowedUses,
 		PayloadEnc:  enc,
 		Fingerprint: crypto.Fingerprint(req.Payload),
@@ -173,6 +269,90 @@ func (s *Server) handleListCredentials(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": filtered})
 }
 
+// authorizeCredentialManage 统一校验凭证管理权限：
+// private 仅创建者本人；shared(space) 仅空间 owner。
+// 返回 false 时已写入 HTTP 响应。
+func (s *Server) authorizeCredentialManage(w http.ResponseWriter, r *http.Request, cred model.Credential, ownPerm, sharedPerm, action, sharedMessage string) bool {
+	user := userFrom(r.Context())
+	role := roleFrom(r.Context())
+	perm := sharedPerm
+	if cred.Visibility == "private" {
+		if user == nil || cred.OwnerUserID != user.ID {
+			// 不泄露私有凭证是否存在。
+			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+			return false
+		}
+		perm = ownPerm
+	}
+	if role == nil || !authz.Has(*role, perm) {
+		if sharedMessage == "" {
+			sharedMessage = "当前角色无权管理该凭证"
+		}
+		writePermissionForbidden(w, r, action, []string{perm}, sharedMessage)
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleUpdateCredential(w http.ResponseWriter, r *http.Request) {
+	sid, ok := pathUUID(w, r, "sid", "资源不存在")
+	if !ok {
+		return
+	}
+	cid, ok := pathUUID(w, r, "cid", "资源不存在")
+	if !ok {
+		return
+	}
+	var req struct {
+		KnownHosts string `json:"known_hosts"`
+		Username   string `json:"username"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	cred, err := s.store.GetCredential(r.Context(), sid, cid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	if !s.authorizeCredentialManage(w, r, cred, authz.CredentialUpdateOwn, authz.CredentialUpdateShared, "credential.update", "共享凭证只能由空间 owner 补写 known_hosts") {
+		return
+	}
+	if cred.Type != model.CredentialSSH {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "只有 SSH 凭证支持补写 known_hosts")
+		return
+	}
+	plaintext, err := s.enc.Decrypt(cred.PayloadEnc, credentialAAD(cred.SpaceID, cred.ID))
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, CodeInternal, "凭证解密失败")
+		return
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(plaintext, &payload); err != nil {
+		writeError(w, r, http.StatusInternalServerError, CodeInternal, "凭证内容损坏")
+		return
+	}
+	if strings.TrimSpace(req.KnownHosts) != "" {
+		payload["known_hosts"] = strings.TrimSpace(req.KnownHosts)
+	}
+	if strings.TrimSpace(req.Username) != "" {
+		payload["username"] = strings.TrimSpace(req.Username)
+	}
+	updated, _ := json.Marshal(payload)
+	enc, err := s.enc.Encrypt(updated, credentialAAD(sid, cid))
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, CodeInternal, "凭证加密失败")
+		return
+	}
+	out, err := s.store.UpdateCredentialPayload(r.Context(), sid, cid, enc, crypto.Fingerprint(updated))
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	s.audit(r, &sid, "credential.ssh.update_host_key", "credential", cid.String(), "SUCCESS")
+	writeJSON(w, http.StatusOK, map[string]any{"credential": out})
+}
+
 func (s *Server) handleRevokeCredential(w http.ResponseWriter, r *http.Request) {
 	sid, ok := pathUUID(w, r, "sid", "资源不存在")
 	if !ok {
@@ -180,6 +360,14 @@ func (s *Server) handleRevokeCredential(w http.ResponseWriter, r *http.Request) 
 	}
 	cid, ok := pathUUID(w, r, "cid", "资源不存在")
 	if !ok {
+		return
+	}
+	cred, err := s.store.GetCredential(r.Context(), sid, cid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	if !s.authorizeCredentialManage(w, r, cred, authz.CredentialDeleteOwn, authz.CredentialDeleteShared, "credential.revoke", "共享凭证只能由空间 owner 撤销") {
 		return
 	}
 	if err := s.store.RevokeCredential(r.Context(), sid, cid); err != nil {

@@ -18,7 +18,7 @@ import (
 )
 
 var (
-	version = "0.1.7"
+	version = "0.1.9"
 	commit  = "dev"
 )
 
@@ -41,6 +41,7 @@ func main() {
 		BuildkitConfig:   strings.TrimSpace(os.Getenv("FAST_CICD_BUILDKIT_CONFIG")),
 		RegistryInsecure: envBool("FAST_CICD_REGISTRY_INSECURE"),
 		RegistryMirrors:  parseMirrors(os.Getenv("FAST_CICD_REGISTRY_MIRRORS")),
+		HealthAddr:       envOr("FAST_CICD_RUNNER_HEALTH_ADDR", ":8081"),
 	}
 	if v := strings.TrimSpace(os.Getenv("FAST_CICD_MAX_SNAPSHOT_BYTES")); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)

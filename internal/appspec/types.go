@@ -51,10 +51,13 @@ type AppSpec struct {
 	Replicas      int       `json:"replicas" yaml:"replicas"`
 	Ports         []Port    `json:"ports" yaml:"ports"`
 	Env           []EnvVar  `json:"env,omitempty" yaml:"env,omitempty"`
-	Resources     Resources `json:"resources" yaml:"resources"`
-	Probes        Probes    `json:"probes" yaml:"probes"`
-	Ingress       Ingress   `json:"ingress" yaml:"ingress"`
-	Strategy      Strategy  `json:"strategy" yaml:"strategy"`
+	// Volumes 只引用目标 namespace 中已存在的 PVC；平台不创建、不删除 PVC。
+	Volumes      []Volume      `json:"volumes,omitempty" yaml:"volumes,omitempty"`
+	VolumeMounts []VolumeMount `json:"volume_mounts,omitempty" yaml:"volume_mounts,omitempty"`
+	Resources    Resources     `json:"resources" yaml:"resources"`
+	Probes       Probes        `json:"probes" yaml:"probes"`
+	Ingress      Ingress       `json:"ingress" yaml:"ingress"`
+	Strategy     Strategy      `json:"strategy" yaml:"strategy"`
 }
 
 // AppInfo 是与命名相关的元信息。
@@ -89,6 +92,26 @@ type EnvVar struct {
 type SecretRef struct {
 	Name string `json:"name" yaml:"name"`
 	Key  string `json:"key" yaml:"key"`
+}
+
+// Volume 引用目标 namespace 中已存在的 PVC；唯一支持的卷来源是 PVC。
+type Volume struct {
+	Name                  string                `json:"name" yaml:"name"`
+	PersistentVolumeClaim PersistentVolumeClaim `json:"persistent_volume_claim" yaml:"persistent_volume_claim"`
+}
+
+// PersistentVolumeClaim 是已有的 PVC 引用，claim_name 必须存在于目标 namespace。
+type PersistentVolumeClaim struct {
+	ClaimName string `json:"claim_name" yaml:"claim_name"`
+	ReadOnly  bool   `json:"read_only,omitempty" yaml:"read_only,omitempty"`
+}
+
+// VolumeMount 把本 AppSpec 的某个 volume 挂载到容器路径。
+type VolumeMount struct {
+	Name      string `json:"name" yaml:"name"`
+	MountPath string `json:"mount_path" yaml:"mount_path"`
+	SubPath   string `json:"sub_path,omitempty" yaml:"sub_path,omitempty"`
+	ReadOnly  bool   `json:"read_only,omitempty" yaml:"read_only,omitempty"`
 }
 
 // Resources 对应 Pod 的 requests/limits。

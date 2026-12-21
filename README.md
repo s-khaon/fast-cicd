@@ -3,7 +3,7 @@
 给「已经有 Dockerfile 和 K3s、发布还在手写 YAML」的小团队，一条 15 分钟跑通的路径：
 **接仓库 → 构建镜像 → AI 补全 AppSpec → 人工确认 → 部署到指定 namespace → 一键回滚。**
 
-当前版本 **0.1.7**（首个开源 MVP）· Apache-2.0 · Go 1.25 · K3s ≥ v1.27
+当前版本 **0.1.9**（首个开源 MVP）· Apache-2.0 · Go 1.25 · K3s ≥ v1.27
 
 ![架构](docs/assets/architecture.svg)
 
@@ -72,28 +72,57 @@ fast-cicd 把这条链路收进一个自托管平台：**平台不安装/不升�
 
 ```bash
 # 1. 安装（首次安装会生成主密钥、会话密钥、数据库密码、Runner 令牌与管理员初始密码）
-helm install fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
-  --version 0.1.7 \
+helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
+  --version 0.1.9 \
   --namespace fast-cicd --create-namespace \
   --set ingress.host=fast-cicd.example.com
 
-# 2. 打开控制台（配置 DNS 或端口转发）
-#    http://fast-cicd.example.com
-kubectl -n fast-cicd port-forward svc/fast-cicd 8080:80
-
-# 3. 读取初始管理员密码并登录（默认邮箱 admin@example.com）
+# 2. 读取初始管理员密码（默认邮箱 admin@example.com）
 kubectl -n fast-cicd get secret fast-cicd-app \
   -o jsonpath='{.data.bootstrap-password}' | base64 -d; echo
+
+# 3. 验证登录（生产走 Ingress/TLS；本地 HTTP 调试见下方说明）
+EMAIL=admin@example.com PASSWORD='<初始密码>' \
+  BASE_URL=https://fast-cicd.example.com bash scripts/smoke.sh
+```
+
+镜像与 chart 都在公开 GHCR：`ghcr.io/s-khaon/fast-cicd`、`ghcr.io/s-khaon/fast-cicd-runner`、
+`oci://ghcr.io/s-khaon/charts/fast-cicd`。仓库 owner 首次发布后必须把这三个 package 设为 **public**，
+否则匿名 `helm pull` / 节点拉镜像会 401（验证方法见 [docs/release-checklist.md](docs/release-checklist.md)）。
+
+**首次登录与 Cookie（默认 `config.cookieSecure=true`）**：
+
+- **生产**：给 Ingress 配置 TLS（`ingress.tls.enabled=true` + `ingress.tls.secretName`），用 `https://` 访问并登录。
+- **本地 HTTP 调试（仅调试，禁止用于生产）**：必须显式 `--set config.cookieSecure=false`，否则登录成功后
+  浏览器不会回传会话 Cookie，表现为“登录后仍是未认证”。
+
+```bash
+helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd --version 0.1.9 \
+  -n fast-cicd --create-namespace --set ingress.host=fast-cicd.example.com \
+  --set config.cookieSecure=false   # 仅本地 HTTP 调试
+kubectl -n fast-cicd port-forward svc/fast-cicd 8080:80
+# 浏览器打开 http://127.0.0.1:8080
+```
+
+默认镜像 tag 为 `v0.1.9`：`image.tag` / `runner.image.tag` 留空时 chart 取 `v<appVersion>`，与 release 流水线推送的 `vX.Y.Z` 一致（不会回退到 `latest`）。使用自建仓库（如腾讯云 CCR）或自定义版本时显式覆盖：
+
+```bash
+helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
+  --version 0.1.9 -n fast-cicd --create-namespace \
+  --set image.repository=ccr.ccs.tencentyun.com/<namespace>/fast-cicd \
+  --set image.tag=v0.1.9 \
+  --set runner.image.repository=ccr.ccs.tencentyun.com/<namespace>/fast-cicd-runner \
+  --set runner.image.tag=v0.1.9
 ```
 
 ### 方式 B：本地 Helm chart（当前仓库）
 
 ```bash
 # 1. 构建并推送两个镜像（只有这一步需要 Docker/BuildKit）
-docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.7 .
-docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:v0.1.7 .
-docker push registry.example.com/fast-cicd/fast-cicd:v0.1.7
-docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.7
+docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.9 .
+docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:v0.1.9 .
+docker push registry.example.com/fast-cicd/fast-cicd:v0.1.9
+docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.9
 
 # 2. 安装（示例 values 只使用保留域名，按需替换）
 helm install fast-cicd ./deploy/helm/fast-cicd \
@@ -101,6 +130,8 @@ helm install fast-cicd ./deploy/helm/fast-cicd \
   -f examples/helm/values-quickstart.yaml \
   --set ingress.host=fast-cicd.example.com
 ```
+
+本地 chart 同样默认取 `v0.1.9`；自建仓库构建的镜像需与默认 tag 一致，或用 `--set image.repository=... --set image.tag=v0.1.9 --set runner.image.repository=... --set runner.image.tag=v0.1.9` 覆盖。
 
 ### 方式 C：kustomize 离线
 
@@ -121,24 +152,26 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 ### 升级
 
 ```bash
-helm upgrade fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
-  --version 0.1.7 -n fast-cicd --reuse-values
+helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
+  --version 0.1.9 -n fast-cicd --reuse-values
 # 或：helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd -f <values> --reuse-values
 ```
 
 - 数据库迁移由控制面 Deployment 的 initContainer 自动执行。
 - 升级通过 `lookup` 复用已有 Secret，不会轮换主密钥、会话密钥或数据库密码。
-- `--reuse-values` 不会合并 chart 新增的默认值；当前 chart 已为 `selfManagement.*` 提供分层默认值，
-  旧 release 缺少该 key 也能正常升级（详见 [docs/quickstart.md](docs/quickstart.md#升级)）。
-- 升级前建议备份 PostgreSQL 与 `fast-cicd-app` Secret。
+- `--reuse-values` 不会合并 chart 新增的默认值；当前 chart 已为 `selfManagement.*` 与 `backup.*` 提供分层默认值，
+  旧 release 缺少这些 key 也能正常升级（详见 [docs/quickstart.md](docs/quickstart.md#升级)）。
+- **升级前必须备份并校验**。chart 提供可选备份 CronJob 与 `pre-upgrade` 备份 hook（默认关闭），
+  完整步骤、owner/0011 数据修复检查与失败恢复见 [docs/upgrade-rollback.md](docs/upgrade-rollback.md)。
+  Helm 回滚不会回滚数据库，数据库只能从备份恢复。
 
 ### 平台镜像自升级（P1-lite，可选）
 
 P1-lite 只替换控制面 Deployment 中 `migrate` 与 `control-plane` 两个 image，不改副本/资源/Env/探针/Ingress，也不改 Service/ConfigMap/SA/RBAC/Secret/PG。
 
 ```bash
-helm upgrade fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
-  --version 0.1.7 -n fast-cicd --reuse-values \
+helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
+  --version 0.1.9 -n fast-cicd --reuse-values \
   --set selfManagement.lite.enabled=true
   # 可选：--set selfManagement.lite.repository=<registry>/<repo>
 ```
@@ -147,7 +180,7 @@ helm upgrade fast-cicd oci://ghcr.io/fast-cicd/charts/fast-cicd \
 - 私有仓库请配置 `imagePullSecrets`；chart 会把 `.Values.imagePullSecrets` 同时挂到控制面与 upgrader SA，Job 也会复制当前 Deployment 的 pull secrets。
 - 启用后控制面使用 dispatcher SA 创建 Job；Job 内 upgrader SA 只能 patch 指定 Deployment 的两个 image。
 - 平台管理员在控制台“设置与审计 → 平台升级”输入 `repo@sha256:<64hex>`，确认后 Job 执行并轮询 rollout/`readyz`；失败自动把镜像换回旧值。
-- **0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.7。0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。
+- **0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.9。0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。
 - **Helm 升级会覆盖镜像**：每次 `helm upgrade` 都会把 image 重置为 chart values；升级后需在页面重新应用期望 digest，或直接把 chart `image.tag` 设为期望版本。
 - 关闭 `selfManagement.lite.enabled` 时渲染结果与 v0.1.2 字节级一致，API 返回 `SELF_UPGRADE_DISABLED`。
 
@@ -163,6 +196,8 @@ kubectl -n fast-cicd delete pvc -l app.kubernetes.io/name=fast-cicd
 `kubectl delete -k deploy/kustomize` 用于离线安装；Secret 与 PVC 同样需要手动清理。卸载不会删除你部署到应用 namespace 的资源。
 
 ## 配置
+
+`publicURL`、SMTP、AI 与运行限制可在平台管理员「系统配置」页面（`#/settings/system`）修改，保存后立即生效，不需要重启或 `helm upgrade`。环境变量与 Helm values 仅作为首次安装种子与兜底，读取顺序为 **数据库 > 环境变量/Helm > 默认值**。详见 [docs/system-settings.md](docs/system-settings.md)。
 
 | 环境变量 | 必填 | 默认 | 说明 |
 |---|---|---|---|
@@ -181,12 +216,20 @@ kubectl -n fast-cicd delete pvc -l app.kubernetes.io/name=fast-cicd
 | `FAST_CICD_RUNNER_LEASE` | 否 | `10m` | Runner 心跳租约（1m–1h） |
 | `FAST_CICD_AI_ENDPOINT` | 否 | - | OpenAI 兼容 AI 网关地址；留空使用内置规则 Provider，不发起外网请求 |
 | `FAST_CICD_AI_MODEL` | 条件 | - | 配置 endpoint 时必填 |
-| `FAST_CICD_AI_API_KEY` | 否 | - | 云端 AI 密钥；只能由 Secret/环境注入，禁止写入代码与 values |
+| `FAST_CICD_AI_API_KEY` | 否 | - | 云端 AI 密钥；可由 Secret/环境种子注入，页面保存后加密入库，不写日志、不回显 |
 | `FAST_CICD_AI_TIMEOUT` | 否 | `20s` | AI 补全超时（5s–2m） |
 | `FAST_CICD_PLAN_TTL` | 否 | `30m` | DeployPlan 有效期（5m–24h） |
 | `FAST_CICD_DEPLOY_TIMEOUT` | 否 | `5m` | 部署 rollout/readiness 等待上限（30s–15m） |
 | `FAST_CICD_DEPLOY_POLL` | 否 | `2s` | rollout 轮询间隔（500ms–30s） |
 | `FAST_CICD_DEPLOY_DRY_RUN` | 否 | `false` | 为 `true` 时不访问集群，直接标记部署成功（仅演示/无集群环境） |
+| `FAST_CICD_PUBLIC_URL` | 否 | - | 对外访问地址，用于生成邀请链接；页面值优先，留空按请求 Host/协议推导 |
+| `FAST_CICD_SMTP_ENABLED` | 否 | `true` | 邮件总开关（页面值优先） |
+| `FAST_CICD_SMTP_HOST` | 否 | - | SMTP 主机；与 `FAST_CICD_SMTP_FROM` 同时配置才启用邀请邮件 |
+| `FAST_CICD_SMTP_PORT` | 否 | `587` | SMTP 端口；465 使用隐式 TLS，其余端口按需 STARTTLS |
+| `FAST_CICD_SMTP_USERNAME` | 否 | - | SMTP 用户名；与密码同时配置 |
+| `FAST_CICD_SMTP_PASSWORD` | 否 | - | SMTP 密码；只能由 Secret/环境或系统配置页面写入，不写日志、不回显、不返回接口 |
+| `FAST_CICD_SMTP_FROM` | 否 | - | 邀请邮件发件人地址 |
+| `FAST_CICD_SMTP_TLS` | 否 | `true` | 是否使用 STARTTLS/隐式 TLS |
 
 Runner 进程（`cmd/runner`）额外配置：
 
@@ -241,6 +284,8 @@ Helm 安装时上述密钥均由 chart 生成并存入 Secret；升级通过 `lo
 5. 「确认并生成 DeployPlan」：服务端再次执行语义校验与渲染，返回不可变 plan、清单预览与与上一版的 diff。
 6. `GET /plans/{plan_hash}/manifest` 可获取最终渲染清单；确认 plan 后在「部署与回滚」区块执行 apply。
 
+> 有状态应用请先建 PVC：在目标 namespace `kubectl apply` PVC 并确认 `Bound`，再在部署向导「网络与存储 → 存储卷」引用；平台只引用、不创建/删除 PVC。详见 [存储卷](docs/storage.md)。
+
 AI 默认使用内置规则 Provider。启用云端网关时：
 
 ```bash
@@ -287,11 +332,17 @@ cluster-admin、具备节点权限或 namespace 写权限的凭证会被拒绝�
 |---|---|---|
 | GET | `/healthz`、`/readyz`、`/api/v1/version` | 匿名 |
 | POST | `/api/v1/auth/login` | 匿名 |
+| POST | `/api/v1/auth/register` | 匿名（必须携带有效邀请 token） |
 | POST | `/api/v1/auth/logout` | 登录用户 |
 | GET | `/api/v1/me` | 登录用户 |
 | GET/POST | `/api/v1/spaces` | 登录用户 |
 | GET | `/api/v1/spaces/{sid}/members` | viewer |
-| POST | `/api/v1/spaces/{sid}/members` | owner |
+| POST | `/api/v1/spaces/{sid}/members` | owner（已注册直加；未注册创建邀请） |
+| GET | `/api/v1/spaces/{sid}/invitations` | owner |
+| DELETE | `/api/v1/spaces/{sid}/invitations/{id}` | owner |
+| POST | `/api/v1/spaces/{sid}/invitations/{id}/resend` | owner |
+| GET | `/api/v1/invitations/{token}` | 匿名（仅最小信息 + 掩码邮箱） |
+| POST | `/api/v1/invitations/{token}/accept` | 登录用户（邮箱必须匹配） |
 | GET | `/api/v1/spaces/{sid}/credentials` | member |
 | POST | `/api/v1/spaces/{sid}/credentials` | owner |
 | DELETE | `/api/v1/spaces/{sid}/credentials/{cid}` | owner |
@@ -320,6 +371,7 @@ cluster-admin、具备节点权限或 namespace 写权限的凭证会被拒绝�
 | POST | `/api/v1/deployments/{did}/rollback` | member |
 | GET | `/api/v1/spaces/{sid}/projects/{pid}/deployments` | viewer |
 | GET | `/api/v1/spaces/{sid}/audit-events` | owner |
+| GET | `/api/v1/spaces/{sid}/audit/export`（CSV，`from`/`to`/`limit`） | `audit.read` |
 
 Runner 内部 API（`X-Runner-Token`，与控制面 `FAST_CICD_RUNNER_TOKEN` 比较）：
 
@@ -356,13 +408,13 @@ Runner 内部 API（`X-Runner-Token`，与控制面 `FAST_CICD_RUNNER_TOKEN` 比
 - 回滚使用历史 AppSpec + 历史 digest 重新渲染；期间配额/host 变化可能导致回滚预检失败。
 - 资源配额校验使用实时 `ResourceQuota` 与同名 Deployment 旧占用，不覆盖 LimitRange 自动注入。
 - 部署为异步执行，进程重启后停留在 `DEPLOYING` 的记录不会自动恢复。
-- 没有注册、改密、邀请 API；初始管理员由 bootstrap 创建，成员需已存在账号。
+- 注册仅在有效空间邀请下开放（必须携带 invite token 且邮箱匹配）；没有改密 API。成员邀请流程见 [docs/members.md](docs/members.md)。
 - 会话为无状态签名 Cookie，退出仅清除客户端 Cookie；轮换 `FAST_CICD_SESSION_SECRET` 可使全部会话失效。
 - 构建为手动触发，未实现 Webhook 自动触发与分支过滤。
 - Runner 每个任务启动独立 `buildkitd`，不复用跨任务构建缓存；高并发建议横向扩容副本。
 - Runner 崩溃后构建会停留在 BUILDING，直到租约到期；未实现自动回收。
 - 未内置限流与账号锁定；生产建议在 Ingress/网关层限制登录频率。
-- 内置 PostgreSQL 适合试用；生产建议外部托管 PG 并配置备份。
+- 内置 PostgreSQL 适合试用；生产建议外部托管 PG，并开启 chart 备份（`backup.enabled`/`backup.preUpgrade.enabled`）或使用托管备份/PITR。
 - 审计写入失败只记录错误日志，不阻断主流程。
 
 ## FAQ
@@ -386,7 +438,8 @@ A：可以。默认内置规则 Provider 完全离线；只有显式配置 `FAST
 A：可以。`config.deployDryRun=true` 会跳过集群访问，仍能看到 revision、状态与回滚流程。
 
 **Q：升级会轮换密钥或丢数据吗？**
-A：不会。Helm 通过 `lookup` 复用已有 Secret；升级前仍建议备份数据库与 Secret。
+A：不会。Helm 通过 `lookup` 复用已有 Secret；但迁移与数据修复不可逆，升级前仍必须备份并按
+[升级与回滚 runbook](docs/upgrade-rollback.md) 校验恢复路径。
 
 **Q：回滚会重新构建镜像吗？**
 A：不会。回滚使用上一成功 revision 的历史 digest 重新渲染并 apply。
@@ -403,9 +456,13 @@ A：不会。回滚使用上一成功 revision 的历史 digest 重新渲染并 
 - [Quickstart](docs/quickstart.md)
 - [15 分钟演示](docs/demo.md)
 - [K3s 安装说明](docs/install-k3s.md)
+- [升级与回滚 runbook（备份/恢复/0011 数据修复）](docs/upgrade-rollback.md)
 - [开发说明](docs/development.md)
 - [AppSpec 与确认闸门](docs/ai-spec.md)
 - [部署与回滚](docs/deploy.md)
+- [存储卷（引用已有 PVC）](docs/storage.md)
+- [系统配置（SMTP / publicURL / AI）](docs/system-settings.md)
+- [成员邀请](docs/members.md)
 - [安全模型与最小权限](docs/security.md)
 - [验收对照（M0–M4）](docs/acceptance.md)
 - [发布前检查清单](docs/release-checklist.md)

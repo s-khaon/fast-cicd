@@ -64,11 +64,17 @@ func newGitHub(cfg Config) (Provider, error) {
 			return nil, NewError(CodeInvalidConfig, "GitHub endpoint 只能是 https://api.github.com")
 		}
 	}
+	guard := cfg.guard()
+	checkCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := guard.CheckURL(checkCtx, apiBase); err != nil {
+		return nil, guardError(err)
+	}
 	return &githubProvider{
 		apiBase: apiBase,
 		repo:    repo,
 		payload: p,
-		client:  &http.Client{Timeout: 90 * time.Second},
+		client:  guard.NewHTTPClient(90 * time.Second),
 	}, nil
 }
 
@@ -155,7 +161,7 @@ func (g *githubProvider) do(ctx context.Context, path string, accept string) (*h
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	resp, err := g.client.Do(req)
 	if err != nil {
-		return nil, NewError(CodeUnreachable, "GitHub API 不可达: "+err.Error())
+		return nil, transportError(err, CodeUnreachable, "GitHub API 不可达: "+err.Error())
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return resp, nil
@@ -173,6 +179,21 @@ func githubStatusError(status int, action string) error {
 	default:
 		return NewError(CodeUnreachable, fmt.Sprintf("%s失败：HTTP %d", action, status))
 	}
+}
+
+func (g *githubProvider) DefaultBranch(ctx context.Context) (string, error) {
+	resp, err := g.do(ctx, "/repos/"+g.repo, "application/vnd.github+json")
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var info struct {
+		DefaultBranch string `json:"default_branch"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return "", NewError(CodeUnreachable, "解析 GitHub 仓库信息失败")
+	}
+	return info.DefaultBranch, nil
 }
 
 func (g *githubProvider) ListRefs(ctx context.Context) ([]string, error) {
@@ -222,6 +243,16 @@ func (g *githubProvider) DetectDockerfile(ctx context.Context, ref, dockerfilePa
 	return true, nil
 }
 
+func (g *githubProvider) ReadFile(ctx context.Context, ref, filePath string) ([]byte, error) {
+	path := "/repos/" + g.repo + "/contents/" + escapeRepoPath(filePath) + "?ref=" + url.QueryEscape(ref)
+	resp, err := g.do(ctx, path, "application/vnd.github.raw+json")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+}
+
 func (g *githubProvider) OpenSnapshot(ctx context.Context, commit string) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		g.apiBase+"/repos/"+g.repo+"/tarball/"+url.PathEscape(commit), nil)
@@ -236,7 +267,7 @@ func (g *githubProvider) OpenSnapshot(ctx context.Context, commit string) (io.Re
 	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := g.client.Do(req)
 	if err != nil {
-		return nil, NewError(CodeUnreachable, "下载 GitHub 快照失败: "+err.Error())
+		return nil, transportError(err, CodeUnreachable, "下载 GitHub 快照失败: "+err.Error())
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		resp.Body.Close()
