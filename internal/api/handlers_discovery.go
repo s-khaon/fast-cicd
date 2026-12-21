@@ -43,6 +43,51 @@ func repoBaseName(repo string) string {
 	return slugify(repo)
 }
 
+func (s *Server) handleProjectDockerfiles(w http.ResponseWriter, r *http.Request) {
+	sid, ok := pathUUID(w, r, "sid", "资源不存在")
+	if !ok {
+		return
+	}
+	pid, ok := pathUUID(w, r, "pid", "资源不存在")
+	if !ok {
+		return
+	}
+	project, err := s.store.GetProject(r.Context(), sid, pid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	sc, err := s.store.GetSourceConnection(r.Context(), pid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	ref := strings.TrimSpace(r.URL.Query().Get("ref"))
+	if ref == "" {
+		ref = sc.DefaultBranch
+	}
+	if ref == "" {
+		ref = "main"
+	}
+	provider, err := s.projectSource(r.Context(), project, sc, userFrom(r.Context()))
+	if err != nil {
+		s.writeKubeError(w, r, err)
+		return
+	}
+	defer provider.Close()
+	items := []string{}
+	if lister, ok := provider.(source.DockerfileLister); ok {
+		items, err = lister.ListDockerfiles(r.Context(), ref)
+		if err != nil {
+			s.writeSourceError(w, r, err)
+			return
+		}
+	} else if project.DockerfilePath != "" {
+		items = []string{project.DockerfilePath}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "ref": ref, "current": project.DockerfilePath})
+}
+
 func (s *Server) handleDetectProject(w http.ResponseWriter, r *http.Request) {
 	sid, ok := pathUUID(w, r, "sid", "资源不存在")
 	if !ok {

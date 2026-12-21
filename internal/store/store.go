@@ -120,6 +120,7 @@ type Store interface {
 	ListCredentials(ctx context.Context, spaceID uuid.UUID) ([]model.Credential, error)
 	GetCredential(ctx context.Context, spaceID, credentialID uuid.UUID) (model.Credential, error)
 	UpdateCredentialPayload(ctx context.Context, spaceID, credentialID uuid.UUID, payloadEnc string, fingerprint string) (model.Credential, error)
+	RotateCredential(ctx context.Context, spaceID, credentialID uuid.UUID, payloadEnc, fingerprint, baseURL string) (model.Credential, error)
 	RevokeCredential(ctx context.Context, spaceID, credentialID uuid.UUID) error
 
 	CreateTarget(ctx context.Context, t model.Target) (model.Target, error)
@@ -150,6 +151,7 @@ type Store interface {
 	GetProject(ctx context.Context, spaceID, projectID uuid.UUID) (model.Project, error)
 	ListProjects(ctx context.Context, spaceID uuid.UUID) ([]model.Project, error)
 	UpdateProjectValidated(ctx context.Context, projectID uuid.UUID, status string, validatedAt time.Time) (model.Project, error)
+	UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, defaultBranch string, status string, validatedAt *time.Time) (model.Project, error)
 	GetSourceConnection(ctx context.Context, projectID uuid.UUID) (model.SourceConnection, error)
 
 	// v3 引导层：跳过/完成状态与内置示例项目清理。
@@ -173,6 +175,7 @@ type Store interface {
 	InsertImageArtifact(ctx context.Context, a model.ImageArtifact) (model.ImageArtifact, error)
 	ListArtifactsByBuild(ctx context.Context, buildID uuid.UUID) ([]model.ImageArtifact, error)
 	GetImageArtifact(ctx context.Context, artifactID uuid.UUID) (model.ImageArtifact, error)
+	ListProjectImages(ctx context.Context, projectID uuid.UUID) ([]model.ProjectImage, error)
 	LatestSucceededBuild(ctx context.Context, projectID uuid.UUID) (model.Build, error)
 
 	CreateDeploymentSpec(ctx context.Context, spec model.DeploymentSpec) (model.DeploymentSpec, error)

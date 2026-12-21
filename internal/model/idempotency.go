@@ -22,6 +22,8 @@ type BuildKeyInput struct {
 	RegistryCredentialID string   `json:"registry_credential_id"`
 	BuildArgsHash        string   `json:"build_args_hash"`
 	SecretIDs            []string `json:"secret_ids"`
+	// Targets 仅在多 Dockerfile 构建时写入，保持单目标幂等键与历史一致。
+	Targets []string `json:"targets,omitempty"`
 }
 
 // BuildArgsHash 返回 build_args 的稳定 hash（键排序由 encoding/json 保证）。

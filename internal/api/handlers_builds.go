@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -24,9 +25,48 @@ type createBuildRequest struct {
 	Ref                  string                 `json:"ref"`
 	RegistryCredentialID string                 `json:"registry_credential_id"`
 	ImageRepository      string                 `json:"image_repository"`
+	DockerfilePaths      []string               `json:"dockerfile_paths"`
 	BuildArgs            map[string]string      `json:"build_args"`
 	Secrets              []model.BuildSecretRef `json:"secrets"`
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
+}
+
+const maxBuildTargets = 10
+
+// dockerfileTargetSuffix 根据 Dockerfile 路径生成镜像仓库后缀，例如 services/api/Dockerfile → services-api。
+func dockerfileTargetSuffix(dockerfilePath string) string {
+	dir := path.Dir(dockerfilePath)
+	base := path.Base(dockerfilePath)
+	parts := []string{}
+	if dir != "." && dir != "/" && dir != "" {
+		parts = append(parts, strings.Split(dir, "/")...)
+	}
+	switch {
+	case base == "Dockerfile":
+	case strings.HasPrefix(base, "Dockerfile."):
+		parts = append(parts, strings.TrimPrefix(base, "Dockerfile."))
+	case strings.HasSuffix(base, ".Dockerfile"):
+		parts = append(parts, strings.TrimSuffix(base, ".Dockerfile"))
+	default:
+		parts = append(parts, base)
+	}
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(strings.Join(parts, "-")) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_':
+			b.WriteRune(r)
+			prevDash = false
+		case !prevDash && b.Len() > 0:
+			b.WriteRune('-')
+			prevDash = true
+		}
+	}
+	suffix := strings.Trim(b.String(), "-.")
+	if suffix == "" {
+		return "image"
+	}
+	return suffix
 }
 
 var buildArgKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
@@ -202,6 +242,55 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	requestedPaths := req.DockerfilePaths
+	if len(requestedPaths) == 0 {
+		requestedPaths = []string{project.DockerfilePath}
+	}
+	if len(requestedPaths) > maxBuildTargets {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, fmt.Sprintf("一次最多构建 %d 个 Dockerfile", maxBuildTargets))
+		return
+	}
+	seenPath := map[string]bool{}
+	targets := make([]model.BuildTarget, 0, len(requestedPaths))
+	for _, raw := range requestedPaths {
+		p, ok := safeDockerfilePath(raw)
+		if !ok {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "dockerfile_paths 必须是仓库内相对路径")
+			return
+		}
+		if seenPath[p] {
+			continue
+		}
+		seenPath[p] = true
+		targets = append(targets, model.BuildTarget{DockerfilePath: p})
+	}
+	if len(targets) == 0 {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "至少选择一个 Dockerfile")
+		return
+	}
+	usedRepos := map[string]bool{}
+	for i := range targets {
+		exists, err := provider.DetectDockerfile(r.Context(), ref, targets[i].DockerfilePath)
+		if err != nil {
+			s.writeSourceError(w, r, err)
+			return
+		}
+		if !exists {
+			writeError(w, r, http.StatusUnprocessableEntity, CodeValidation, "Dockerfile 不存在: "+targets[i].DockerfilePath)
+			return
+		}
+		repo := imageRepo
+		if i > 0 {
+			repo = imageRepo + "-" + dockerfileTargetSuffix(targets[i].DockerfilePath)
+			base := repo
+			for n := 2; usedRepos[repo] || !validImageRepository(repo); n++ {
+				repo = base + "-" + strconv.Itoa(n)
+			}
+		}
+		usedRepos[repo] = true
+		targets[i].ImageRepository = repo
+	}
+
 	timeoutSeconds := req.TimeoutSeconds
 	if timeoutSeconds == 0 {
 		timeoutSeconds = int(s.buildTimeoutFor(r.Context()).Seconds())
@@ -218,13 +307,14 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 		Path:                 sc.Path,
 		Ref:                  ref,
 		CommitSHA:            commit,
-		DockerfilePath:       project.DockerfilePath,
+		DockerfilePath:       targets[0].DockerfilePath,
 		SourceCredentialID:   uuid.Nil,
 		RegistryCredentialID: regCredID,
-		ImageRepository:      imageRepo,
+		ImageRepository:      targets[0].ImageRepository,
 		BuildArgs:            req.BuildArgs,
 		Secrets:              req.Secrets,
 		TimeoutSeconds:       timeoutSeconds,
+		Targets:              targets,
 	}
 	if project.SourceCredentialID != nil {
 		config.SourceCredentialID = *project.SourceCredentialID
@@ -237,18 +327,25 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 	for _, ref := range req.Secrets {
 		secretIDs = append(secretIDs, ref.ID)
 	}
-	idempotencyKey := model.BuildIdempotencyKey(model.BuildKeyInput{
+	keyInput := model.BuildKeyInput{
 		SpaceID:              sid.String(),
 		ProjectID:            pid.String(),
 		CommitSHA:            commit,
 		Ref:                  ref,
-		DockerfilePath:       project.DockerfilePath,
+		DockerfilePath:       targets[0].DockerfilePath,
 		ImageRegistry:        reg.Registry,
-		ImageRepository:      imageRepo,
+		ImageRepository:      targets[0].ImageRepository,
 		RegistryCredentialID: regCredID.String(),
 		BuildArgsHash:        model.BuildArgsHash(req.BuildArgs),
 		SecretIDs:            secretIDs,
-	})
+	}
+	if len(targets) > 1 {
+		keyInput.Targets = make([]string, 0, len(targets))
+		for _, t := range targets {
+			keyInput.Targets = append(keyInput.Targets, t.DockerfilePath+"="+t.ImageRepository)
+		}
+	}
+	idempotencyKey := model.BuildIdempotencyKey(keyInput)
 
 	build := model.Build{
 		ID:             uuid.New(),
@@ -273,6 +370,27 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 	s.transition(r, sid, "build", created.ID, "", model.BuildQueued)
 	s.audit(r, &sid, "build.create", "build", created.ID.String(), "SUCCESS")
 	writeJSON(w, http.StatusCreated, map[string]any{"build": created, "deduplicated": false})
+}
+
+func (s *Server) handleListProjectImages(w http.ResponseWriter, r *http.Request) {
+	sid, ok := pathUUID(w, r, "sid", "资源不存在")
+	if !ok {
+		return
+	}
+	pid, ok := pathUUID(w, r, "pid", "资源不存在")
+	if !ok {
+		return
+	}
+	if _, err := s.store.GetProject(r.Context(), sid, pid); err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	images, err := s.store.ListProjectImages(r.Context(), pid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": images})
 }
 
 func (s *Server) handleGetBuild(w http.ResponseWriter, r *http.Request) {

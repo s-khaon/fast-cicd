@@ -230,6 +230,34 @@ func (g *githubProvider) ResolveRef(ctx context.Context, ref string) (string, er
 	return commit.SHA, nil
 }
 
+func (g *githubProvider) ListDockerfiles(ctx context.Context, ref string) ([]string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		ref = "HEAD"
+	}
+	resp, err := g.do(ctx, "/repos/"+g.repo+"/git/trees/"+url.PathEscape(ref)+"?recursive=1", "application/vnd.github+json")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var tree struct {
+		Tree []struct {
+			Path string `json:"path"`
+			Type string `json:"type"`
+		} `json:"tree"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&tree); err != nil {
+		return nil, NewError(CodeUnreachable, "解析 GitHub 仓库树失败")
+	}
+	paths := make([]string, 0, len(tree.Tree))
+	for _, item := range tree.Tree {
+		if item.Type == "blob" {
+			paths = append(paths, item.Path)
+		}
+	}
+	return filterDockerfiles(paths), nil
+}
+
 func (g *githubProvider) DetectDockerfile(ctx context.Context, ref, dockerfilePath string) (bool, error) {
 	path := "/repos/" + g.repo + "/contents/" + escapeRepoPath(dockerfilePath) + "?ref=" + url.QueryEscape(ref)
 	resp, err := g.do(ctx, path, "application/vnd.github+json")

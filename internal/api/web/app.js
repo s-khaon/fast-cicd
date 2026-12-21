@@ -346,6 +346,8 @@ const state = {
   errors: {},
   details: {},
   deps: {},
+  projectImages: {},
+  dockerScan: null,
   loadedAt: { details: {}, deps: {} },
   route: { name: "overview" },
   seq: 0,
@@ -1048,7 +1050,7 @@ async function loadRouteData(route) {
   if (route.name === "overview") { await loadRecent(); return; }
   if (route.name === "project") {
     await loadProjectDetail(route.id);
-    await loadProjectDeps(route.id);
+    await Promise.all([loadProjectDeps(route.id), loadProjectImages(route.id)]);
     return;
   }
   if (route.name === "builds") { await loadAllBuilds(); return; }
@@ -1110,6 +1112,26 @@ async function loadProjectDetail(id, force = false) {
   } catch (err) {
     state.errors[`project:${id}`] = err.message;
     throw err;
+  }
+}
+
+function projectImagesOf(id) {
+  const entry = state.projectImages[id];
+  return (entry && entry.items) || [];
+}
+
+async function loadProjectImages(id, force = false) {
+  const entry = state.projectImages[id];
+  if (!force && entry && Date.now() - entry.at < 8000) return entry;
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/${id}/images`);
+    const next = { items: data.items || [], at: Date.now() };
+    state.projectImages[id] = next;
+    return next;
+  } catch (err) {
+    const next = { items: [], at: Date.now(), error: err.message };
+    state.projectImages[id] = next;
+    return next;
   }
 }
 
@@ -1325,15 +1347,15 @@ function renderProject(route) {
     ${projectTab(route.id, "settings", "设置", tab)}
   </div>`;
   let body = "";
-  if (tab === "builds") body = projectBuildsTab(route.id, builds);
+  if (tab === "builds") body = projectBuildsTab(route.id, builds, project, detail);
   else if (tab === "deployments") body = projectDepsTab(route.id, deps);
-  else if (tab === "settings") body = projectSettingsTab(project);
+  else if (tab === "settings") body = projectSettingsTab(project, route.id, detail);
   else body = projectOverviewTab(project, detail, builds, deps);
 
   return `${pageHead(esc(project.name), `${esc(sourceLabel(project.source_kind))} · <span class="mono">${esc(project.image_repository || "未设置镜像仓库")}</span>`, `
       <span class="badge ${statusTone(project.status)}">${esc(project.status)}</span>
       <button class="btn" type="button" data-action="refresh">刷新</button>
-      <button class="btn primary" type="button" data-action="deploy-new" ${disabledAttr(can("deployment.create"), "deployment.create")}>新建部署</button>
+      <button class="btn primary" type="button" data-action="deploy-new" data-project="${project.id}" ${disabledAttr(can("deployment.create"), "deployment.create")}>新建部署</button>
     `)}
     ${tabs}
     <div class="stack" data-tab-panel>${body}</div>`;
@@ -1355,6 +1377,14 @@ function projectOverviewTab(project, detail, builds, deps) {
     td(badge(dep.status)),
     td(esc(fmtTime(dep.created_at)), "col-optional"),
   ]);
+  const images = projectImagesOf(project.id);
+  const imageRows = images.map((img) => [
+    td(`<span class="cell-title mono">${esc(img.repository || "—")}</span><div class="cell-sub">Dockerfile ${esc(img.dockerfile_path || project.dockerfile_path || "—")}</div>`),
+    td(`<span class="mono">${esc(shortDigest(img.digest, 22))}</span>`),
+    td(esc((img.commit_sha || "").slice(0, 8) || "—"), "col-optional"),
+    td(esc(fmtTime(img.build_created_at || img.created_at)), "col-optional"),
+    td(`<div class="actions"><a class="btn sm primary" href="#/deploy?project=${project.id}&build=${img.build_id}&artifact=${img.id}">部署此镜像</a></div>`, "right"),
+  ]);
   return `<div class="card">
       <div class="card-head"><div><div class="card-title">项目信息</div><div class="card-sub">创建于 ${esc(fmtTime(project.created_at))}</div></div><div class="right"><span class="badge outline">${esc(project.id)}</span></div></div>
       <div class="card-body">
@@ -1370,6 +1400,10 @@ function projectOverviewTab(project, detail, builds, deps) {
         </div>
       </div>
     </div>
+    <div class="card">
+      <div class="card-head"><div><div class="card-title">项目镜像</div><div class="card-sub">每个仓库 / Dockerfile 组合最近一次成功构建；部署时可直接按镜像选择</div></div><div class="right"><span class="badge outline">${images.length} 个</span></div></div>
+      <div class="card-body tight">${table([th("仓库 / Dockerfile"), th("Digest"), th("Commit", "col-optional"), th("构建时间", "col-optional"), th("", "right")], imageRows, "暂无成功构建的镜像。")}</div>
+    </div>
     <div class="grid g2">
       <div class="card">
         <div class="card-head"><div class="card-title">最近构建</div><div class="right"><a class="btn sm" href="#/projects/${project.id}/builds">全部构建</a></div></div>
@@ -1382,7 +1416,60 @@ function projectOverviewTab(project, detail, builds, deps) {
     </div>`;
 }
 
-function projectBuildsTab(projectId, builds) {
+function dockerfileTargetSuffix(dockerfilePath) {
+  const parts = String(dockerfilePath || "").split("/").filter(Boolean);
+  const base = parts.pop() || "";
+  let leaf = "";
+  if (base === "Dockerfile") leaf = "";
+  else if (base.startsWith("Dockerfile.")) leaf = base.slice("Dockerfile.".length);
+  else if (base.endsWith(".Dockerfile")) leaf = base.slice(0, -".Dockerfile".length);
+  else leaf = base;
+  const raw = [...parts, leaf].filter(Boolean).join("-").toLowerCase();
+  let out = "";
+  let prevDash = false;
+  for (const ch of raw) {
+    if ((ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") || ch === "." || ch === "_") {
+      out += ch;
+      prevDash = false;
+    } else if (!prevDash && out.length) {
+      out += "-";
+      prevDash = true;
+    }
+  }
+  return out.replace(/^[-.]+|[-.]+$/g, "") || "image";
+}
+
+function buildTargetRepos(base, paths) {
+  const root = String(base || "").replace(/\/+$/, "") || "image";
+  const used = new Set();
+  return paths.map((dockerfilePath, index) => {
+    let repo = index === 0 ? root : `${root}-${dockerfileTargetSuffix(dockerfilePath)}`;
+    if (used.has(repo)) {
+      let n = 2;
+      while (used.has(`${repo}-${n}`)) n += 1;
+      repo = `${repo}-${n}`;
+    }
+    used.add(repo);
+    return repo;
+  });
+}
+
+function dockerScanHTML(projectId, project) {
+  const scan = state.dockerScan;
+  if (!scan || scan.projectId !== projectId) return "";
+  if (scan.error) return `<div class="notice err" style="margin-top:12px">${esc(scan.error)}</div>`;
+  const selected = scan.items.filter((item) => scan.selected.includes(item));
+  const preview = buildTargetRepos(project && project.image_repository, selected);
+  const rows = scan.items.map((item) => {
+    const idx = selected.indexOf(item);
+    const repo = idx >= 0 ? preview[idx] : "";
+    return `<label class="check-field"><input type="checkbox" data-dockerfile-pick value="${esc(item)}" ${idx >= 0 ? "checked" : ""}><span class="mono">${esc(item)}</span>${item === scan.current ? ` <span class="badge outline">项目默认</span>` : ""}${idx >= 0 ? ` <span class="cell-sub">→ ${esc(repo)}</span>` : ""}</label>`;
+  }).join("");
+  return `<div class="notice info" style="margin-top:12px">分支 <span class="mono">${esc(scan.ref || "默认分支")}</span> 扫描到 ${scan.items.length} 个 Dockerfile；未勾选时按项目默认 Dockerfile 构建。</div>
+    <div class="stack" style="margin-top:8px;gap:8px">${rows || `<p class="hint">未找到 Dockerfile。</p>`}</div>`;
+}
+
+function projectBuildsTab(projectId, builds, project, detail) {
   const ls = listState(`pbuilds:${projectId}`);
   const { rows, total, ls: current } = paginate(builds, `pbuilds:${projectId}`);
   const body = rows.map((build) => [
@@ -1394,13 +1481,15 @@ function projectBuildsTab(projectId, builds) {
     td(`<div class="actions"><a class="btn sm" href="#/builds/${build.id}">日志</a></div>`, "right"),
   ]);
   return `<div class="card">
-      <div class="card-head"><div><div class="card-title">触发构建</div><div class="card-sub">rootless BuildKit；构建参数逗号分隔 KEY=VALUE</div></div></div>
+      <div class="card-head"><div><div class="card-title">触发构建</div><div class="card-sub">rootless BuildKit；可扫描多个 Dockerfile 并多选构建；构建参数逗号分隔 KEY=VALUE</div></div></div>
       <div class="card-body">
         <form class="inline-form" data-form="build" data-project="${projectId}">
-          <label class="field grow">分支<input name="ref" class="input" placeholder="留空使用默认分支"></label>
+          <label class="field grow">分支<input name="ref" class="input" placeholder="${esc((detail && detail.source_connection && detail.source_connection.default_branch) || "留空使用默认分支")}"></label>
           <label class="field grow">构建参数<input name="args" class="input" placeholder="VERSION=1.0.0,DEBUG=false"></label>
+          <button class="btn" type="button" data-action="scan-dockerfiles" data-project="${projectId}" ${disabledAttr(can("project.read"), "project.read")}>扫描 Dockerfile</button>
           <button class="btn primary" type="submit" ${disabledAttr(can("build.trigger"), "build.trigger")}>开始构建</button>
         </form>
+        <div id="build-dockerfiles" data-project="${projectId}">${dockerScanHTML(projectId, project)}</div>
       </div>
     </div>
     <div class="card">
@@ -1427,22 +1516,41 @@ function projectDepsTab(projectId, deps) {
     </div>`;
 }
 
-function projectSettingsTab(project) {
+function projectSettingsTab(project, projectId, detail) {
+  const sc = (detail && detail.source_connection) || {};
+  const editable = can("project.update");
+  const targets = state.targets || [];
+  const targetOptions = `<option value="">不绑定</option>` + targets.map((target) => `<option value="${target.id}" ${project.target_id === target.id ? "selected" : ""}>${esc(target.name)} · ${esc(target.namespace)}</option>`).join("");
+  const registryOptions = `<option value="">不绑定（构建时选择）</option>` + registryCredentials().map((cred) => `<option value="${cred.id}" ${project.registry_credential_id === cred.id ? "selected" : ""}>${esc(credentialProviderLabel(cred))} · ${esc(cred.fingerprint.slice(0, 10))}</option>`).join("");
+  const targetField = can("target.read")
+    ? `<label class="field">绑定目标<select name="target_id">${targetOptions}</select></label>`
+    : `<div class="field">绑定目标<div class="input">${esc(project.target_id || "未绑定")}</div></div>`;
+  const registryField = can("credential.read")
+    ? `<label class="field">镜像仓库凭证<select name="registry_credential_id">${registryOptions}</select></label>`
+    : `<div class="field">镜像仓库凭证<div class="input">${esc(project.registry_credential_id || "未绑定")}</div></div>`;
   return `<div class="card">
-      <div class="card-head"><div><div class="card-title">项目设置</div><div class="card-sub">当前版本仅支持只读查看</div></div><div class="right"><span class="badge warn">编辑未开放</span></div></div>
+      <div class="card-head"><div><div class="card-title">项目设置</div><div class="card-sub">修改基础字段；变更分支或 Dockerfile 会重新校验仓库</div></div><div class="right"><span class="badge outline">${editable ? "可编辑" : "只读"}</span></div></div>
       <div class="card-body">
-        <div class="summary-list">
-          <div class="summary-row"><b>项目名称</b><span>${esc(project.name)}</span></div>
-          <div class="summary-row"><b>来源类型</b><span>${esc(sourceLabel(project.source_kind))}</span></div>
-          <div class="summary-row"><b>仓库 / 路径</b><span>${esc(project.repo_ref || "—")}</span></div>
-          <div class="summary-row"><b>Dockerfile</b><span>${esc(project.dockerfile_path)}</span></div>
-          <div class="summary-row"><b>镜像仓库</b><span>${esc(project.image_repository || "—")}</span></div>
-          <div class="summary-row"><b>绑定目标</b><span>${esc(project.target_id || "未绑定")}</span></div>
-        </div>
-        <div class="form-actions">
-          <button class="btn" type="button" disabled title="${esc(can("project.update") ? "项目编辑 API 尚未开放" : permissionTip("project.update"))}">编辑项目（未开放）</button>
-          <button class="btn danger" type="button" disabled title="${esc(can("project.delete") ? "项目删除 API 尚未开放" : permissionTip("project.delete"))}">删除项目（未开放）</button>
-        </div>
+        ${editable ? "" : notice("warn", esc(permissionTip("project.update")))}
+        <form data-form="project-edit" data-project="${project.id}" class="stack-form">
+          <div class="form-grid">
+            <label class="field">项目名称<input name="name" value="${esc(project.name)}" required></label>
+            <label class="field">默认分支<input name="default_branch" value="${esc(sc.default_branch || "")}" placeholder="main"></label>
+            <label class="field">Dockerfile 路径<input name="dockerfile_path" value="${esc(project.dockerfile_path || "Dockerfile")}" placeholder="Dockerfile"></label>
+            <label class="field">镜像仓库<input name="image_repository" value="${esc(project.image_repository || "")}" placeholder="namespace/app"></label>
+            ${targetField}
+            ${registryField}
+          </div>
+          <div class="summary-list">
+            <div class="summary-row"><b>来源类型</b><span>${esc(sourceLabel(project.source_kind))}</span></div>
+            <div class="summary-row"><b>仓库 / 路径</b><span>${esc(project.repo_ref || "—")}</span></div>
+            <div class="summary-row"><b>最近校验</b><span>${esc(fmtTime(sc.last_validated_at))}</span></div>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" type="submit" ${editable ? "" : `disabled title="${esc(permissionTip("project.update"))}"`}>保存修改</button>
+            <button class="btn danger" type="button" disabled title="${esc(can("project.delete") ? "项目删除 API 尚未开放" : permissionTip("project.delete"))}">删除项目（未开放）</button>
+          </div>
+        </form>
       </div>
     </div>`;
 }
@@ -1510,6 +1618,7 @@ function renderBuild(route) {
     td(`<span class="mono">${esc(shortDigest(artifact.digest, 28))}</span>`),
     td(esc(artifact.registry || "—"), "col-optional"),
     td(`<span class="mono">${esc(artifact.repository || "—")}</span>`, "col-optional"),
+    td(esc(artifact.dockerfile_path || "—"), "col-optional"),
     td(esc((artifact.tags || []).join(", ") || artifact.tag || "—"), "col-optional"),
     td(esc(fmtBytes(artifact.size)), "col-optional"),
   ]);
@@ -1555,7 +1664,7 @@ function renderBuild(route) {
 
       <div class="card">
         <div class="card-head"><div class="card-title">镜像产物</div><div class="right"><span class="badge outline">digest 为准</span></div></div>
-        <div class="card-body tight">${table([th("Digest"), th("Registry", "col-optional"), th("Repository", "col-optional"), th("Tags", "col-optional"), th("大小", "col-optional")], artifactRows, "暂无镜像产物。")}</div>
+        <div class="card-body tight">${table([th("Digest"), th("Registry", "col-optional"), th("Repository", "col-optional"), th("Dockerfile", "col-optional"), th("Tags", "col-optional"), th("大小", "col-optional")], artifactRows, "暂无镜像产物。")}</div>
       </div>
 
       <div class="card">
@@ -1684,12 +1793,14 @@ function renderDeployment(route) {
 async function initWizard(query) {
   const requested = query.get("project") || "";
   const buildId = query.get("build") || "";
+  const artifactId = query.get("artifact") || "";
   const previous = state.wizard;
   const projectId = requested || (previous && previous.projectId) || (state.projects[0] && state.projects[0].id) || "";
   if (!previous || previous.projectId !== projectId) {
     state.wizard = {
       projectId,
       buildId,
+      artifactId,
       step: 1,
       raw: null,
       specId: null,
@@ -1702,13 +1813,23 @@ async function initWizard(query) {
       error: "",
       volumeRowsExtra: 0,
     };
-  } else if (buildId) {
-    state.wizard.buildId = buildId;
+  } else {
+    if (buildId) state.wizard.buildId = buildId;
+    if (artifactId) state.wizard.artifactId = artifactId;
   }
   if (projectId) {
-    await loadProjectDetail(projectId);
+    await Promise.all([loadProjectDetail(projectId), loadProjectImages(projectId)]);
     const detail = detailOf(projectId);
     const builds = ((detail && detail.builds) || []).filter((build) => build.status === "SUCCEEDED");
+    const images = projectImagesOf(projectId);
+    const chosen = images.find((img) => img.id === state.wizard.artifactId && (!buildId || img.build_id === buildId));
+    if (chosen) {
+      state.wizard.buildId = chosen.build_id;
+    } else if (images.length) {
+      const matched = images.find((img) => img.build_id === state.wizard.buildId) || images[0];
+      state.wizard.artifactId = matched.id;
+      if (!state.wizard.buildId) state.wizard.buildId = matched.build_id;
+    }
     if (!state.wizard.buildId && builds.length) state.wizard.buildId = builds[0].id;
   }
 }
@@ -1793,6 +1914,10 @@ function wizardStepBasic(wizard, project, builds) {
   const buildOptions = builds.length
     ? builds.map((build) => `<option value="${build.id}" ${build.id === wizard.buildId ? "selected" : ""}>${esc((build.commit_sha || build.id).slice(0, 8))} · ${esc(build.ref || "—")} · ${esc(fmtTime(build.created_at))}</option>`).join("")
     : `<option value="">暂无成功构建</option>`;
+  const images = projectImagesOf(wizard.projectId);
+  const imageOptions = images.length
+    ? images.map((img) => `<option value="${img.id}" ${img.id === wizard.artifactId ? "selected" : ""}>${esc(img.repository || "镜像")} · ${esc(img.dockerfile_path || "Dockerfile")} · ${esc(shortDigest(img.digest, 19))}${img.commit_sha ? ` · ${esc(img.commit_sha.slice(0, 8))}` : ""}</option>`).join("")
+    : `<option value="">暂无成功构建的镜像</option>`;
   const credKnown = can("credential.read");
   const registryReady = Boolean(project && project.registry_credential_id) || (credKnown && registryCredentials().length > 0);
   const registryBlocked = credKnown && !registryReady;
@@ -1808,6 +1933,7 @@ function wizardStepBasic(wizard, project, builds) {
       <div class="form-grid">
         <label class="field">项目<select name="project_id" data-wizard-project>${projectOptions}</select></label>
         <label class="field">成功构建<select name="build_id" data-wizard-build>${buildOptions}</select></label>
+        ${images.length ? `<label class="field">部署镜像<select name="artifact_id" data-wizard-artifact>${imageOptions}</select></label>` : ""}
       </div>
       <div class="form-actions">
         <button class="btn primary" type="button" data-action="wizard-generate" ${generateReason ? `disabled title="${esc(generateReason)}"` : ""}>生成 AppSpec</button>
@@ -2232,6 +2358,8 @@ function renderCredentials() {
     const privateCred = cred.visibility === "private";
     const canTest = privateCred ? (own && can("credential.test_own")) : can("credential.test_shared");
     const canDelete = privateCred ? (own && can("credential.delete_own")) : can("credential.delete_shared");
+    const canRotate = privateCred ? (own && can("credential.update_own")) : can("credential.update_shared");
+    const rotateTip = privateCred ? permissionTip("credential.update_own", "private 仅创建者可轮换") : permissionTip("credential.update_shared", "shared 由具备 shared 权限的角色轮换");
     const testableType = ["git", "gitlab"].includes(cred.type);
     const testTip = !testableType ? "该类凭证在连接向导或项目校验中测试" : privateCred ? permissionTip("credential.test_own", "private 仅创建者可测试") : permissionTip("credential.test_shared", "shared 由具备 shared 权限的角色测试");
     return [
@@ -2242,6 +2370,7 @@ function renderCredentials() {
       td(esc(fmtTime(cred.created_at)), "col-optional"),
       td(`<div class="actions">
         <button class="btn sm" type="button" data-action="test-credential" data-id="${cred.id}" ${(canTest && testableType) ? "" : `disabled title="${esc(testTip)}"`}>测试</button>
+        <button class="btn sm" type="button" data-action="rotate-credential" data-id="${cred.id}" ${canRotate ? "" : `disabled title="${esc(rotateTip)}"`}>轮换</button>
         <button class="btn sm danger" type="button" data-action="revoke-credential" data-id="${cred.id}" ${canDelete ? "" : disabledAttr(false, privateCred ? "credential.delete_own" : "credential.delete_shared", privateCred ? "private 仅创建者可撤销" : "shared 由具备 shared 权限的角色撤销")}>撤销</button>
       </div>`, "right"),
     ];
@@ -3522,6 +3651,52 @@ function openCredentialDrawer(type = "") {
     <button class="btn primary" type="submit" form="drawer-form">创建凭证</button>`);
 }
 
+function openCredentialRotate(id) {
+  const cred = state.creds.find((item) => item.id === id);
+  if (!cred) return;
+  const type = cred.type;
+  const labels = { git: "GitHub PAT", gitlab: "GitLab Access Token", registry: "镜像仓库凭证", ssh: "SSH 只读密钥", kubeconfig: "kubeconfig", sa_token: "ServiceAccount token", build_secret: "BuildKit secret" };
+  let fields = "";
+  if (type === "git") {
+    fields = `<label class="field">新的 GitHub Token<input name="token" type="password" autocomplete="off" placeholder="github_pat_••••" required></label>`;
+  } else if (type === "gitlab") {
+    fields = `<label class="field">GitLab 地址<input name="base_url" value="${esc(cred.base_url || "")}" placeholder="https://gitlab.example.com"></label>
+      <label class="field">新的 Access Token<input name="token" type="password" autocomplete="off" placeholder="glpat-••••" required></label>`;
+  } else if (type === "registry") {
+    fields = `<div class="form-grid">
+        <label class="field">Registry 主机<input name="registry" placeholder="harbor.example.com" required></label>
+        <label class="field">用户名<input name="registry_username" autocomplete="off"></label>
+        <label class="field wide">密码<input name="registry_password" type="password" autocomplete="new-password" required></label>
+      </div>`;
+  } else if (type === "ssh") {
+    fields = `<label class="field">用户名<input name="username" value="git" placeholder="git" required></label>
+      <label class="field">known_hosts<textarea name="known_hosts" rows="2" placeholder="git.example.com ssh-ed25519 AAAA..."></textarea></label>
+      <label class="field">新的私钥（只写不读）<textarea name="private_key" rows="6" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" required></textarea></label>`;
+  } else if (type === "kubeconfig") {
+    fields = `<label class="field">新的 kubeconfig<textarea name="kubeconfig" rows="8" required></textarea></label>`;
+  } else if (type === "sa_token") {
+    fields = `<div class="form-grid">
+        <label class="field wide">API Server<input name="api_server" placeholder="https://198.51.100.10:6443" required></label>
+        <label class="field wide">新的 Token<textarea name="sa_token" rows="4" required></textarea></label>
+        <label class="field wide">CA PEM<textarea name="ca_cert_pem" rows="4"></textarea></label>
+      </div>`;
+  } else if (type === "build_secret") {
+    fields = `<label class="field">新的 Secret 值<input name="secret_value" type="password" autocomplete="off" required></label>`;
+  } else {
+    fields = `<div class="notice warn">该凭证类型暂不支持在界面轮换。</div>`;
+  }
+  const body = `<div class="notice info">轮换会全量替换密钥内容并重新计算指纹，旧密钥立即失效；凭证 ID、可见性与已授权用途保持不变。</div>
+    <div class="summary-list">
+      <div class="summary-row"><b>凭证类型</b><span>${esc(labels[type] || type)}</span></div>
+      <div class="summary-row"><b>当前指纹</b><span class="mono">${esc(cred.fingerprint || "—")}</span></div>
+      <div class="summary-row"><b>可见性</b><span>${esc(cred.visibility)}</span></div>
+    </div>
+    <form id="drawer-form" data-form="credential-rotate" data-id="${cred.id}" data-type="${esc(type)}" class="stack-form">${fields}</form>`;
+  openDrawer("轮换凭证", `${credentialProviderLabel(cred)} · 只写不回读`, body, `
+    <button class="btn" type="button" data-action="close-drawer">取消</button>
+    <button class="btn primary" type="submit" form="drawer-form">确认轮换</button>`);
+}
+
 function openTargetDrawer(preset = "") {
   const namespace = preset || "demo-node";
   const name = preset || "dev";
@@ -3626,6 +3801,62 @@ async function submitCredential(form) {
   closeDrawer();
   toast("凭证已创建", "ok");
   await loadBase();
+  renderCurrent();
+}
+
+async function submitCredentialRotate(form) {
+  const id = form.dataset.id;
+  const type = form.dataset.type;
+  let payload = {};
+  if (type === "registry") {
+    payload = { registry: field(form, "registry").value.trim(), username: field(form, "registry_username").value.trim(), password: field(form, "registry_password").value };
+    if (!payload.registry || !payload.password) throw new Error("registry 需要主机、用户名与密码");
+  } else if (type === "git") {
+    payload = { token: field(form, "token").value.trim() };
+    if (!payload.token) throw new Error("GitHub token 不能为空");
+  } else if (type === "gitlab") {
+    payload = { token: field(form, "token").value.trim(), base_url: field(form, "base_url").value.trim() };
+    if (!payload.token) throw new Error("GitLab token 不能为空");
+  } else if (type === "ssh") {
+    payload = { username: field(form, "username").value.trim(), private_key: field(form, "private_key").value, known_hosts: field(form, "known_hosts").value.trim() };
+    if (!payload.username || !payload.private_key) throw new Error("SSH 需要用户名与私钥");
+  } else if (type === "kubeconfig") {
+    payload = { kubeconfig: field(form, "kubeconfig").value };
+    if (!payload.kubeconfig.trim()) throw new Error("kubeconfig 不能为空");
+  } else if (type === "sa_token") {
+    payload = { api_server: field(form, "api_server").value.trim(), token: field(form, "sa_token").value.trim(), ca_cert_pem: field(form, "ca_cert_pem").value.trim() };
+    if (!payload.api_server || !payload.token) throw new Error("SA token 需要 API Server 与 token");
+  } else if (type === "build_secret") {
+    payload = { value: field(form, "secret_value").value };
+    if (!payload.value) throw new Error("build_secret 值不能为空");
+  } else {
+    throw new Error("该凭证类型暂不支持轮换");
+  }
+  await api(`/spaces/${state.space.id}/credentials/${id}`, { method: "PATCH", body: { payload } });
+  closeDrawer();
+  toast("凭证已轮换，旧密钥已失效", "ok");
+  await loadBase();
+  renderCurrent();
+}
+
+async function submitProjectEdit(form) {
+  const projectId = form.dataset.project;
+  const body = {
+    name: field(form, "name").value.trim(),
+    default_branch: field(form, "default_branch").value.trim(),
+    dockerfile_path: field(form, "dockerfile_path").value.trim() || "Dockerfile",
+    image_repository: field(form, "image_repository").value.trim(),
+  };
+  const targetSelect = field(form, "target_id");
+  if (targetSelect) body.target_id = targetSelect.value;
+  const registrySelect = field(form, "registry_credential_id");
+  if (registrySelect) body.registry_credential_id = registrySelect.value;
+  if (!body.name) throw new Error("项目名称不能为空");
+  await api(`/spaces/${state.space.id}/projects/${projectId}`, { method: "PATCH", body });
+  toast("项目设置已更新", "ok");
+  state.loadedAt.details[projectId] = 0;
+  await loadBase();
+  await Promise.all([loadProjectDetail(projectId, true), loadProjectImages(projectId, true)]);
   renderCurrent();
 }
 
@@ -3992,10 +4223,42 @@ async function deleteDemo(id) {
 async function submitBuild(form) {
   const projectId = form.dataset.project;
   const body = { ref: form.ref.value.trim(), build_args: parseArgs(form.args.value) };
+  const scan = state.dockerScan && state.dockerScan.projectId === projectId ? state.dockerScan : null;
+  if (scan) {
+    const paths = scan.items.filter((item) => scan.selected.includes(item));
+    if (paths.length) body.dockerfile_paths = paths;
+  }
   const data = await api(`/spaces/${state.space.id}/projects/${projectId}/builds`, { method: "POST", body });
   toast(data.deduplicated ? "命中幂等键，复用已有构建" : "构建已触发", "ok");
+  state.dockerScan = null;
   state.loadedAt.details[projectId] = 0;
   navigate(`#/builds/${data.build.id}`);
+}
+
+async function scanDockerfiles(button) {
+  const projectId = button.dataset.project;
+  const form = button.closest('[data-form="build"]') || $('[data-form="build"]');
+  const refInput = form ? field(form, "ref") : null;
+  const ref = refInput ? refInput.value.trim() : "";
+  setBusy(button, true);
+  try {
+    const query = ref ? `?ref=${encodeURIComponent(ref)}` : "";
+    const data = await api(`/spaces/${state.space.id}/projects/${projectId}/dockerfiles${query}`);
+    const items = data.items || [];
+    const current = data.current || "";
+    const selected = items.includes(current) ? [current] : items.length ? [items[0]] : [];
+    state.dockerScan = { projectId, ref: data.ref || ref, items, current, selected, error: "" };
+    const slot = $("#build-dockerfiles");
+    if (slot) slot.innerHTML = dockerScanHTML(projectId, projectOf(projectId));
+    if (!items.length) toast("未扫描到 Dockerfile", "warn");
+  } catch (err) {
+    state.dockerScan = { projectId, ref, items: [], current: "", selected: [], error: err.message || "扫描失败" };
+    const slot = $("#build-dockerfiles");
+    if (slot) slot.innerHTML = dockerScanHTML(projectId, projectOf(projectId));
+    showApiError(err);
+  } finally {
+    setBusy(button, false);
+  }
 }
 
 function parseArgs(raw) {
@@ -4416,15 +4679,17 @@ async function wizardGenerate(button) {
   if (!wizard) return;
   const projectSelect = $("[data-wizard-project]");
   const buildSelect = $("[data-wizard-build]");
+  const artifactSelect = $("[data-wizard-artifact]");
   const projectId = projectSelect ? projectSelect.value : wizard.projectId;
   const buildId = buildSelect ? buildSelect.value : wizard.buildId;
-  if (!projectId || !buildId) {
+  const artifactId = artifactSelect ? artifactSelect.value : (wizard.artifactId || "");
+  if (!projectId || (!buildId && !artifactId)) {
     toast("请选择项目与成功构建", "warn");
     return;
   }
   setBusy(button, true);
   try {
-    await generateWizardSpec(projectId, buildId);
+    await generateWizardSpec(projectId, buildId, artifactId);
     toast(`AppSpec 已生成（填充率 ${Math.round((state.wizard.flowFillRate || 0) * 100)}%）`, "ok");
     renderCurrent();
   } catch (err) {
@@ -4436,14 +4701,18 @@ async function wizardGenerate(button) {
   }
 }
 
-async function generateWizardSpec(projectId, buildId) {
+async function generateWizardSpec(projectId, buildId, artifactId = "") {
+  const body = {};
+  if (buildId) body.build_id = buildId;
+  if (artifactId) body.artifact_id = artifactId;
   const data = await api(`/spaces/${state.space.id}/projects/${projectId}/specs/generate`, {
     method: "POST",
-    body: { build_id: buildId },
+    body,
   });
   Object.assign(state.wizard, {
     projectId,
     buildId,
+    artifactId,
     step: 1,
     raw: data.spec.app_spec,
     recommended: JSON.parse(JSON.stringify(data.spec.app_spec)),
@@ -4468,7 +4737,7 @@ async function autoDemoWizard() {
   const wizard = state.wizard;
   if (!wizard || !wizard.projectId || !wizard.buildId) return;
   try {
-    await generateWizardSpec(wizard.projectId, wizard.buildId);
+    await generateWizardSpec(wizard.projectId, wizard.buildId, wizard.artifactId || "");
     const data = await api(`/specs/${wizard.specId}/confirm`, { method: "POST", body: {} });
     wizard.plan = { ...data.plan, manifest: data.manifest, diff: data.diff };
     wizard.planState = data.state;
@@ -4588,6 +4857,7 @@ async function wizardChangeProject(projectId) {
   Object.assign(wizard, {
     projectId,
     buildId: "",
+    artifactId: "",
     raw: null,
     specId: null,
     evidence: null,
@@ -4600,13 +4870,19 @@ async function wizardChangeProject(projectId) {
     volumeRowsExtra: 0,
   });
   try {
-    await loadProjectDetail(projectId, true);
+    await Promise.all([loadProjectDetail(projectId, true), loadProjectImages(projectId, true)]);
   } catch (err) {
     toast(err.message, "err");
   }
   const detail = detailOf(projectId);
   const builds = ((detail && detail.builds) || []).filter((build) => build.status === "SUCCEEDED");
   if (builds.length) wizard.buildId = builds[0].id;
+  const images = projectImagesOf(projectId);
+  if (images.length) {
+    const matched = images.find((img) => img.build_id === wizard.buildId) || images[0];
+    wizard.artifactId = matched.id;
+    if (!wizard.buildId) wizard.buildId = matched.build_id;
+  }
   renderCurrent();
 }
 
@@ -4860,10 +5136,12 @@ async function handleAction(action, element) {
     case "project-detect": await detectProject(element); break;
     case "project-recommend": recommendProjectForm(); break;
     case "credential-drawer": openCredentialDrawer(element.dataset.type || ""); break;
+    case "rotate-credential": openCredentialRotate(element.dataset.id); break;
+    case "scan-dockerfiles": await scanDockerfiles(element); break;
     case "target-drawer": openTargetDrawer(element.dataset.preset || ""); break;
     case "close-drawer": closeDrawer(); break;
     case "close-modal": closeModal(); break;
-    case "deploy-new": navigate("#/deploy"); break;
+    case "deploy-new": navigate(element.dataset.project ? `#/deploy?project=${element.dataset.project}` : "#/deploy"); break;
     case "wizard-step": wizardGoto(Number(element.dataset.step)); break;
     case "wizard-next": wizardNext(); break;
     case "wizard-prev": wizardPrev(); break;
@@ -4930,7 +5208,9 @@ async function onSubmit(event) {
   setBusy(submit, true);
   try {
     if (kind === "project") await submitProject(form);
+    else if (kind === "project-edit") await submitProjectEdit(form);
     else if (kind === "credential") await submitCredential(form);
+    else if (kind === "credential-rotate") await submitCredentialRotate(form);
     else if (kind === "target") await submitTarget(form);
     else if (kind === "build") await submitBuild(form);
     else if (kind === "member") await submitMember(form);
@@ -4997,11 +5277,42 @@ async function onChange(event) {
     await wizardChangeProject(element.value);
     return;
   }
+  if (element.matches("[data-wizard-artifact]")) {
+    if (state.wizard) {
+      state.wizard.artifactId = element.value;
+      const img = projectImagesOf(state.wizard.projectId).find((item) => item.id === element.value);
+      if (img) {
+        state.wizard.buildId = img.build_id;
+        const buildSelect = $("[data-wizard-build]");
+        if (buildSelect) buildSelect.value = img.build_id;
+      }
+      state.wizard.dirty = true;
+    }
+    return;
+  }
   if (element.matches("[data-wizard-build]")) {
     if (state.wizard) {
       state.wizard.buildId = element.value;
+      const images = projectImagesOf(state.wizard.projectId);
+      const img = images.find((item) => item.id === state.wizard.artifactId && item.build_id === element.value) || images.find((item) => item.build_id === element.value);
+      if (img) state.wizard.artifactId = img.id;
+      const artifactSelect = $("[data-wizard-artifact]");
+      if (artifactSelect && img) artifactSelect.value = img.id;
       state.wizard.dirty = true;
     }
+    return;
+  }
+  if (element.matches("[data-dockerfile-pick]")) {
+    const scan = state.dockerScan;
+    if (!scan) return;
+    const path = element.value;
+    if (element.checked) {
+      if (!scan.selected.includes(path)) scan.selected.push(path);
+    } else {
+      scan.selected = scan.selected.filter((item) => item !== path);
+    }
+    const slot = $("#build-dockerfiles");
+    if (slot) slot.innerHTML = dockerScanHTML(scan.projectId, projectOf(scan.projectId));
     return;
   }
   if (element.matches("[data-project-cred]")) {
@@ -5283,6 +5594,8 @@ async function logout() {
   state.invite = null;
   state.details = {};
   state.deps = {};
+  state.projectImages = {};
+  state.dockerScan = null;
   state.buildData = null;
   state.deployment = null;
   showLogin();

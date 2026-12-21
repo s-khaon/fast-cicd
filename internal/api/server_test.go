@@ -520,6 +520,20 @@ func (f *fakeStore) UpdateCredentialPayload(_ context.Context, spaceID, id uuid.
 	return model.Credential{}, store.ErrNotFound
 }
 
+func (f *fakeStore) RotateCredential(_ context.Context, spaceID, id uuid.UUID, payloadEnc, fingerprint, baseURL string) (model.Credential, error) {
+	for i, c := range f.credentials {
+		if c.ID == id && c.SpaceID == spaceID && c.RevokedAt == nil {
+			c.PayloadEnc = payloadEnc
+			c.Fingerprint = fingerprint
+			c.BaseURL = baseURL
+			c.UpdatedAt = time.Unix(1000, 0)
+			f.credentials[i] = c
+			return c, nil
+		}
+	}
+	return model.Credential{}, store.ErrNotFound
+}
+
 func (f *fakeStore) RevokeCredential(_ context.Context, spaceID, id uuid.UUID) error {
 	for i, c := range f.credentials {
 		if c.ID == id && c.SpaceID == spaceID && c.RevokedAt == nil {

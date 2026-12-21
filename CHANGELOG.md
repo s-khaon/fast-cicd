@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- **凭证轮换与项目编辑**：新增 `PATCH /api/v1/spaces/{sid}/credentials/{cid}` 全量轮换凭证内容（重新加密、刷新指纹、写 `credential.rotate` 审计，shared 需 `credential.update_shared`，private 仅 owner 且需 `credential.update_own`）；新增 `PATCH /api/v1/spaces/{sid}/projects/{pid}` 编辑项目名称、Dockerfile 路径、镜像仓库、默认分支、target 与镜像仓库凭证，Dockerfile/分支变化会重新校验源码并更新就绪状态，校验失败返回 422 且不落库。
+- **Dockerfile 扫描与多选构建**：新增 `GET /api/v1/spaces/{sid}/projects/{pid}/dockerfiles?ref=` 列出仓库中的 Dockerfile；`POST .../builds` 支持 `dockerfile_paths` 一次构建最多 10 个 Dockerfile，首个使用项目基础镜像仓库，其余按路径派生仓库后缀；Runner 任务携带全部 `targets`，结果上报 `artifacts` 数组并分别落库 `dockerfile_path` 与仓库地址。
+- **项目镜像列表与部署按镜像选择**：新增 `GET /api/v1/spaces/{sid}/projects/{pid}/images` 返回项目下按仓库与 Dockerfile 归并的最新镜像；生成 AppSpec 时支持传 `artifact_id`，按所选镜像的 digest、仓库与 Dockerfile 证据生成规格，`artifact_id` 与 `build_id` 不匹配返回 422。
+- **控制台**：凭证页与项目页提供轮换/编辑入口；项目构建支持扫描并多选 Dockerfile；项目详情展示镜像列表，部署向导可按镜像选择并使用其 digest 生成 AppSpec。
+
 ## [0.1.10] - 2026-12-21
 
 把默认安装链路、数据完整性约束与运维加固带上发布版。

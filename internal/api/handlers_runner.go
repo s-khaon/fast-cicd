@@ -51,6 +51,12 @@ func parseRegistryCredential(raw []byte) (registryCredential, error) {
 	return p, nil
 }
 
+type runnerTarget struct {
+	DockerfilePath string   `json:"dockerfile_path"`
+	Repository     string   `json:"repository"`
+	Tags           []string `json:"tags"`
+}
+
 type runnerTask struct {
 	BuildID        string            `json:"build_id"`
 	ProjectID      string            `json:"project_id"`
@@ -63,6 +69,7 @@ type runnerTask struct {
 	Registry       string            `json:"registry"`
 	Repository     string            `json:"repository"`
 	Tags           []string          `json:"tags"`
+	Targets        []runnerTarget    `json:"targets,omitempty"`
 	Username       string            `json:"username"`
 	Password       string            `json:"password"`
 	BuildArgs      map[string]string `json:"build_args,omitempty"`
@@ -160,20 +167,52 @@ func (s *Server) runnerTask(ctx context.Context, build model.Build) (*runnerTask
 		secrets[ref.ID] = payload.Value
 	}
 
-	repository := strings.Trim(cfg.ImageRepository, "/")
-	repository = strings.TrimPrefix(repository, reg.Registry+"/")
-	if repository == "" {
+	buildCfgTargets := cfg.Targets
+	if len(buildCfgTargets) == 0 {
+		buildCfgTargets = []model.BuildTarget{{
+			DockerfilePath:  cfg.DockerfilePath,
+			ImageRepository: cfg.ImageRepository,
+		}}
+	}
+	fallbackRepo := ""
+	resolveRepo := func(raw string) (string, error) {
+		repository := strings.Trim(strings.TrimSpace(raw), "/")
+		repository = strings.TrimPrefix(repository, reg.Registry+"/")
+		if repository != "" {
+			return repository, nil
+		}
+		if fallbackRepo != "" {
+			return fallbackRepo, nil
+		}
 		project, err := s.store.GetProject(ctx, build.SpaceID, build.ProjectID)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		space, err := s.store.GetSpace(ctx, build.SpaceID)
 		if err != nil {
+			return "", err
+		}
+		fallbackRepo = space.Slug + "/" + slugify(project.Name)
+		return fallbackRepo, nil
+	}
+	tags := buildTags(build.Ref, build.CommitSHA)
+	targets := make([]runnerTarget, 0, len(buildCfgTargets))
+	for _, t := range buildCfgTargets {
+		repository, err := resolveRepo(t.ImageRepository)
+		if err != nil {
 			return nil, err
 		}
-		repository = space.Slug + "/" + slugify(project.Name)
+		dockerfilePath := strings.TrimSpace(t.DockerfilePath)
+		if dockerfilePath == "" {
+			dockerfilePath = cfg.DockerfilePath
+		}
+		targets = append(targets, runnerTarget{
+			DockerfilePath: dockerfilePath,
+			Repository:     repository,
+			Tags:           tags,
+		})
 	}
-
+	first := targets[0]
 	return &runnerTask{
 		BuildID:        build.ID.String(),
 		ProjectID:      build.ProjectID.String(),
@@ -181,11 +220,12 @@ func (s *Server) runnerTask(ctx context.Context, build model.Build) (*runnerTask
 		StripTopLevel:  cfg.SourceKind != model.SourceSSH,
 		Ref:            build.Ref,
 		CommitSHA:      build.CommitSHA,
-		DockerfilePath: cfg.DockerfilePath,
+		DockerfilePath: first.DockerfilePath,
 		SnapshotURL:    "/internal/v1/builds/" + build.ID.String() + "/snapshot",
 		Registry:       reg.Registry,
-		Repository:     repository,
-		Tags:           buildTags(build.Ref, build.CommitSHA),
+		Repository:     first.Repository,
+		Tags:           first.Tags,
+		Targets:        targets,
 		Username:       reg.Username,
 		Password:       reg.Password,
 		BuildArgs:      cfg.BuildArgs,
@@ -385,16 +425,26 @@ func (s *Server) handleRunnerHeartbeat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"cancel_requested": cancel})
 }
 
+type runnerArtifact struct {
+	Digest         string   `json:"digest"`
+	Size           int64    `json:"size"`
+	Tags           []string `json:"tags"`
+	Registry       string   `json:"registry"`
+	Repository     string   `json:"repository"`
+	DockerfilePath string   `json:"dockerfile_path"`
+}
+
 type runnerResult struct {
-	RunnerID    string   `json:"runner_id"`
-	Status      string   `json:"status"`
-	ErrorCode   string   `json:"error_code"`
-	ErrorDetail string   `json:"error_detail"`
-	Digest      string   `json:"digest"`
-	Size        int64    `json:"size"`
-	Tags        []string `json:"tags"`
-	Registry    string   `json:"registry"`
-	Repository  string   `json:"repository"`
+	RunnerID    string           `json:"runner_id"`
+	Status      string           `json:"status"`
+	ErrorCode   string           `json:"error_code"`
+	ErrorDetail string           `json:"error_detail"`
+	Digest      string           `json:"digest"`
+	Size        int64            `json:"size"`
+	Tags        []string         `json:"tags"`
+	Registry    string           `json:"registry"`
+	Repository  string           `json:"repository"`
+	Artifacts   []runnerArtifact `json:"artifacts,omitempty"`
 }
 
 var allowedBuildErrors = map[string]bool{
@@ -444,32 +494,68 @@ func (s *Server) handleRunnerResult(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Status == model.BuildSucceeded {
-		if !digestPattern.MatchString(req.Digest) {
-			writeError(w, r, http.StatusBadRequest, CodeValidation, "digest 必须是 sha256:<64 hex>")
-			return
+		items := req.Artifacts
+		if len(items) == 0 {
+			items = []runnerArtifact{{
+				Digest:     req.Digest,
+				Size:       req.Size,
+				Tags:       req.Tags,
+				Registry:   req.Registry,
+				Repository: req.Repository,
+			}}
 		}
-		registry := strings.TrimPrefix(strings.TrimPrefix(req.Registry, "https://"), "http://")
-		registry = strings.TrimRight(registry, "/")
-		repository := strings.Trim(req.Repository, "/")
-		repository = strings.TrimPrefix(repository, registry+"/")
-		if registry == "" || repository == "" || len(req.Tags) == 0 {
-			writeError(w, r, http.StatusBadRequest, CodeValidation, "registry/repository/tags 不能为空")
-			return
+		var cfg model.BuildConfig
+		_ = json.Unmarshal(build.ConfigJSON, &cfg)
+		pending := make([]model.ImageArtifact, 0, len(items))
+		for i, item := range items {
+			if !digestPattern.MatchString(item.Digest) {
+				writeError(w, r, http.StatusBadRequest, CodeValidation, "digest 必须是 sha256:<64 hex>")
+				return
+			}
+			registry := strings.TrimPrefix(strings.TrimPrefix(item.Registry, "https://"), "http://")
+			registry = strings.TrimRight(registry, "/")
+			rawRepo := item.Repository
+			if rawRepo == "" {
+				rawRepo = req.Repository
+			}
+			repository := strings.Trim(rawRepo, "/")
+			repository = strings.TrimPrefix(repository, registry+"/")
+			if registry == "" || repository == "" || len(item.Tags) == 0 {
+				writeError(w, r, http.StatusBadRequest, CodeValidation, "registry/repository/tags 不能为空")
+				return
+			}
+			dockerfilePath := strings.TrimSpace(item.DockerfilePath)
+			if dockerfilePath == "" {
+				if i < len(cfg.Targets) && cfg.Targets[i].DockerfilePath != "" {
+					dockerfilePath = cfg.Targets[i].DockerfilePath
+				} else {
+					dockerfilePath = cfg.DockerfilePath
+				}
+			}
+			if safe, ok := safeDockerfilePath(dockerfilePath); ok {
+				dockerfilePath = safe
+			} else {
+				dockerfilePath = ""
+			}
+			pending = append(pending, model.ImageArtifact{
+				BuildID:        build.ID,
+				Registry:       registry,
+				Repository:     repository,
+				Tag:            item.Tags[0],
+				Tags:           item.Tags,
+				DockerfilePath: dockerfilePath,
+				Digest:         item.Digest,
+				Size:           item.Size,
+			})
 		}
-		req.Registry = registry
-		req.Repository = repository
-		artifact, err := s.store.InsertImageArtifact(r.Context(), model.ImageArtifact{
-			BuildID:    build.ID,
-			Registry:   registry,
-			Repository: repository,
-			Tag:        req.Tags[0],
-			Tags:       req.Tags,
-			Digest:     req.Digest,
-			Size:       req.Size,
-		})
-		if err != nil {
-			s.writeStoreError(w, r, err)
-			return
+		artifacts := make([]model.ImageArtifact, 0, len(pending))
+		for _, artifact := range pending {
+			out, err := s.store.InsertImageArtifact(r.Context(), artifact)
+			if err != nil {
+				s.writeStoreError(w, r, err)
+				return
+			}
+			artifacts = append(artifacts, out)
 		}
 		updated, err := s.store.UpdateBuildStatus(r.Context(), bid, build.Status, model.BuildSucceeded, "", "", true)
 		if err != nil {
@@ -479,8 +565,13 @@ func (s *Server) handleRunnerResult(w http.ResponseWriter, r *http.Request) {
 		s.recordTransition(r.Context(), build.SpaceID, build, build.Status, updated.Status)
 		s.auditAs(r, nil, &build.SpaceID, "build.finish", "build", build.ID.String(), "SUCCESS")
 
-		warning := s.ensureImagePullSecret(r.Context(), build, req)
-		resp := map[string]any{"build": updated, "artifact": artifact}
+		first := artifacts[0]
+		secretResult := req
+		secretResult.Registry = first.Registry
+		secretResult.Repository = first.Repository
+		secretResult.Tags = first.Tags
+		warning := s.ensureImagePullSecret(r.Context(), build, secretResult)
+		resp := map[string]any{"build": updated, "artifact": first, "artifacts": artifacts}
 		if warning != "" {
 			resp["warning"] = warning
 		}

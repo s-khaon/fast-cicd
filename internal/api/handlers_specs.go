@@ -31,6 +31,7 @@ const (
 
 type generateSpecRequest struct {
 	BuildID     string `json:"build_id"`
+	ArtifactID  string `json:"artifact_id"`
 	AIProvider  string `json:"ai_provider"`
 	IngressHost string `json:"ingress_host"`
 }
@@ -64,7 +65,7 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	build, artifact, err := s.resolveSpecBuild(r.Context(), project, req.BuildID)
+	build, artifact, err := s.resolveSpecBuild(r.Context(), project, req.BuildID, req.ArtifactID)
 	if err != nil {
 		s.writeSpecError(w, r, err)
 		return
@@ -95,8 +96,12 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 		ingressClass = target.IngressClass
 		quota = normalizeQuota(target.QuotaSnapshot)
 	}
+	dockerfilePath := project.DockerfilePath
+	if artifact.DockerfilePath != "" {
+		dockerfilePath = artifact.DockerfilePath
+	}
 	facts := appspec.ExtractFacts(files, appspec.Options{
-		DockerfilePath:  project.DockerfilePath,
+		DockerfilePath:  dockerfilePath,
 		AppName:         projectAppName(project),
 		BaseDomain:      baseDomain,
 		TargetNamespace: namespace,
@@ -227,7 +232,50 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 }
 
 // resolveSpecBuild 选择用于生成 AppSpec 的成功构建与镜像产物。
-func (s *Server) resolveSpecBuild(ctx context.Context, project model.Project, buildID string) (model.Build, model.ImageArtifact, error) {
+func validArtifactDigest(digest string) bool {
+	return strings.HasPrefix(digest, "sha256:") && len(digest) == 71
+}
+
+func (s *Server) resolveSpecBuild(ctx context.Context, project model.Project, buildID, artifactID string) (model.Build, model.ImageArtifact, error) {
+	if strings.TrimSpace(artifactID) != "" {
+		aid, parseErr := uuid.Parse(strings.TrimSpace(artifactID))
+		if parseErr != nil {
+			return model.Build{}, model.ImageArtifact{}, specError(model.ErrNoBuild, "artifact_id 不是合法 UUID")
+		}
+		artifact, err := s.store.GetImageArtifact(ctx, aid)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return model.Build{}, model.ImageArtifact{}, specError(model.ErrNoBuild, "镜像不存在")
+			}
+			return model.Build{}, model.ImageArtifact{}, err
+		}
+		if strings.TrimSpace(buildID) != "" {
+			bid, parseErr := uuid.Parse(strings.TrimSpace(buildID))
+			if parseErr != nil {
+				return model.Build{}, model.ImageArtifact{}, specError(model.ErrNoBuild, "build_id 不是合法 UUID")
+			}
+			if bid != artifact.BuildID {
+				return model.Build{}, model.ImageArtifact{}, specError(model.ErrNoBuild, "artifact_id 不属于指定构建")
+			}
+		}
+		build, err := s.store.GetBuild(ctx, artifact.BuildID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return model.Build{}, model.ImageArtifact{}, specError(model.ErrNoBuild, "构建不存在")
+			}
+			return model.Build{}, model.ImageArtifact{}, err
+		}
+		if build.ProjectID != project.ID || build.SpaceID != project.SpaceID {
+			return model.Build{}, model.ImageArtifact{}, specError(model.ErrNoBuild, "镜像不属于当前项目")
+		}
+		if build.Status != model.BuildSucceeded {
+			return model.Build{}, model.ImageArtifact{}, specError(model.ErrNoBuild, "只有成功的构建才能生成 AppSpec")
+		}
+		if !validArtifactDigest(artifact.Digest) {
+			return model.Build{}, model.ImageArtifact{}, specError(model.ErrImageNotPushed, "镜像没有可用的 digest，请重新构建")
+		}
+		return build, artifact, nil
+	}
 	var build model.Build
 	var err error
 	if strings.TrimSpace(buildID) != "" {
@@ -262,7 +310,7 @@ func (s *Server) resolveSpecBuild(ctx context.Context, project model.Project, bu
 		return model.Build{}, model.ImageArtifact{}, err
 	}
 	for _, a := range artifacts {
-		if strings.HasPrefix(a.Digest, "sha256:") && len(a.Digest) == 71 {
+		if validArtifactDigest(a.Digest) {
 			return build, a, nil
 		}
 	}

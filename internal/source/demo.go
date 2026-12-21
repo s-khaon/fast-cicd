@@ -59,6 +59,21 @@ func (d *demoProvider) DefaultBranch(context.Context) (string, error) {
 	return "main", nil
 }
 
+func (d *demoProvider) ListDockerfiles(context.Context, string) ([]string, error) {
+	paths := []string{}
+	err := fs.WalkDir(examples.DemoNode, demoRoot, func(p string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		paths = append(paths, strings.TrimPrefix(p, demoRoot+"/"))
+		return nil
+	})
+	if err != nil {
+		return nil, NewError(CodeUnreachable, "扫描内置示例 Dockerfile 失败")
+	}
+	return filterDockerfiles(paths), nil
+}
+
 func (d *demoProvider) DetectDockerfile(_ context.Context, _ string, dockerfilePath string) (bool, error) {
 	name := path.Join(demoRoot, strings.TrimPrefix(strings.TrimSpace(dockerfilePath), "/"))
 	info, err := fs.Stat(examples.DemoNode, name)

@@ -86,6 +86,78 @@ func writeOutboundValidationError(w http.ResponseWriter, r *http.Request, err er
 	writeError(w, r, http.StatusBadRequest, CodeValidation, message)
 }
 
+// validateCredentialPayload 按凭证类型校验 payload 并返回需要落库的 base_url。
+// 创建与轮换共用，保证轮换后凭证语义与创建一致。
+func (s *Server) validateCredentialPayload(w http.ResponseWriter, r *http.Request, credType string, payload json.RawMessage) (string, bool) {
+	switch credType {
+	case model.CredentialKubeconfig, model.CredentialSAToken:
+		parsed, err := kube.ParseAuthPayload(payload)
+		if err != nil {
+			s.writeKubeError(w, r, err)
+			return "", false
+		}
+		if parsed.AuthType != credType {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "type 与 payload.auth_type 不一致")
+			return "", false
+		}
+	case model.CredentialBuildSecret:
+		var p struct {
+			Value string `json:"value"`
+		}
+		if err := json.Unmarshal(payload, &p); err != nil || p.Value == "" {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "build_secret 凭证 payload 需要非空 value")
+			return "", false
+		}
+	case model.CredentialGit, model.CredentialGitLab:
+		var p struct {
+			Token string `json:"token"`
+		}
+		if err := json.Unmarshal(payload, &p); err != nil || strings.TrimSpace(p.Token) == "" {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "代码源凭证 payload 需要非空 token")
+			return "", false
+		}
+	case model.CredentialSSH:
+		var p struct {
+			Username   string `json:"username"`
+			PrivateKey string `json:"private_key"`
+		}
+		if err := json.Unmarshal(payload, &p); err != nil ||
+			strings.TrimSpace(p.Username) == "" || strings.TrimSpace(p.PrivateKey) == "" {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "SSH 凭证 payload 需要 username 与 private_key")
+			return "", false
+		}
+	}
+	var payloadMeta struct {
+		BaseURL string `json:"base_url"`
+		Host    string `json:"host"`
+	}
+	_ = json.Unmarshal(payload, &payloadMeta)
+	storedBase := strings.TrimRight(strings.TrimSpace(payloadMeta.BaseURL), "/")
+	switch credType {
+	case model.CredentialGitLab:
+		// GitLab 地址在保存前就做统一出站校验，避免把凭证存成内网探测跳板。
+		if storedBase != "" {
+			target, err := s.outboundValidator(r.Context()).CheckURL(r.Context(), storedBase)
+			if err != nil {
+				writeOutboundValidationError(w, r, err)
+				return "", false
+			}
+			storedBase = strings.TrimRight(target.URL.String(), "/")
+		}
+	case model.CredentialSSH:
+		// SSH 的 host 用于兜底“测试已保存凭证”；未填写时仍可保存，但测试会要求补充。
+		if host := strings.TrimSpace(payloadMeta.Host); host != "" {
+			hostName, port, _, err := s.outboundValidator(r.Context()).CheckHostPort(r.Context(), host)
+			if err != nil {
+				writeOutboundValidationError(w, r, err)
+				return "", false
+			}
+			storedBase = net.JoinHostPort(hostName, strconv.Itoa(port))
+		}
+	}
+	return storedBase, true
+}
+
 func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) {
 	sid, ok := pathUUID(w, r, "sid", "资源不存在")
 	if !ok {
@@ -162,34 +234,9 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	if credType == model.CredentialBuildSecret {
-		var p struct {
-			Value string `json:"value"`
-		}
-		if err := json.Unmarshal(req.Payload, &p); err != nil || p.Value == "" {
-			writeError(w, r, http.StatusBadRequest, CodeValidation, "build_secret 凭证 payload 需要非空 value")
-			return
-		}
-	}
-	if credType == model.CredentialGit || credType == model.CredentialGitLab {
-		var p struct {
-			Token string `json:"token"`
-		}
-		if err := json.Unmarshal(req.Payload, &p); err != nil || strings.TrimSpace(p.Token) == "" {
-			writeError(w, r, http.StatusBadRequest, CodeValidation, "代码源凭证 payload 需要非空 token")
-			return
-		}
-	}
-	if credType == model.CredentialSSH {
-		var p struct {
-			Username   string `json:"username"`
-			PrivateKey string `json:"private_key"`
-		}
-		if err := json.Unmarshal(req.Payload, &p); err != nil ||
-			strings.TrimSpace(p.Username) == "" || strings.TrimSpace(p.PrivateKey) == "" {
-			writeError(w, r, http.StatusBadRequest, CodeValidation, "SSH 凭证 payload 需要 username 与 private_key")
-			return
-		}
+	storedBase, ok := s.validateCredentialPayload(w, r, credType, req.Payload)
+	if !ok {
+		return
 	}
 
 	credID := uuid.New()
@@ -198,35 +245,6 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 		s.log.Error("encrypt credential failed", "error", err)
 		writeError(w, r, http.StatusInternalServerError, CodeInternal, "凭证加密失败")
 		return
-	}
-
-	var payloadMeta struct {
-		BaseURL string `json:"base_url"`
-		Host    string `json:"host"`
-	}
-	_ = json.Unmarshal(req.Payload, &payloadMeta)
-	storedBase := strings.TrimRight(strings.TrimSpace(payloadMeta.BaseURL), "/")
-	switch credType {
-	case model.CredentialGitLab:
-		// GitLab 地址在保存前就做统一出站校验，避免把凭证存成内网探测跳板。
-		if storedBase != "" {
-			target, err := s.outboundValidator(r.Context()).CheckURL(r.Context(), storedBase)
-			if err != nil {
-				writeOutboundValidationError(w, r, err)
-				return
-			}
-			storedBase = strings.TrimRight(target.URL.String(), "/")
-		}
-	case model.CredentialSSH:
-		// SSH 的 host 用于兜底“测试已保存凭证”；未填写时仍可保存，但测试会要求补充。
-		if host := strings.TrimSpace(payloadMeta.Host); host != "" {
-			hostName, port, _, err := s.outboundValidator(r.Context()).CheckHostPort(r.Context(), host)
-			if err != nil {
-				writeOutboundValidationError(w, r, err)
-				return
-			}
-			storedBase = net.JoinHostPort(hostName, strconv.Itoa(port))
-		}
 	}
 	cred, err := s.store.CreateCredential(r.Context(), model.Credential{
 		ID:          credID,
@@ -304,8 +322,9 @@ func (s *Server) handleUpdateCredential(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		KnownHosts string `json:"known_hosts"`
-		Username   string `json:"username"`
+		KnownHosts string          `json:"known_hosts"`
+		Username   string          `json:"username"`
+		Payload    json.RawMessage `json:"payload"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -313,6 +332,30 @@ func (s *Server) handleUpdateCredential(w http.ResponseWriter, r *http.Request) 
 	cred, err := s.store.GetCredential(r.Context(), sid, cid)
 	if err != nil {
 		s.writeStoreError(w, r, err)
+		return
+	}
+	// 携带完整 payload 时执行凭证轮换（支持全部凭证类型）；
+	// 否则保留历史行为：仅 SSH 凭证补写 known_hosts/username。
+	if len(req.Payload) > 0 {
+		if !s.authorizeCredentialManage(w, r, cred, authz.CredentialUpdateOwn, authz.CredentialUpdateShared, "credential.rotate", "共享凭证只能由空间 owner 轮换") {
+			return
+		}
+		storedBase, ok := s.validateCredentialPayload(w, r, cred.Type, req.Payload)
+		if !ok {
+			return
+		}
+		enc, err := s.enc.Encrypt(req.Payload, credentialAAD(sid, cid))
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, CodeInternal, "凭证加密失败")
+			return
+		}
+		out, err := s.store.RotateCredential(r.Context(), sid, cid, enc, crypto.Fingerprint(req.Payload), storedBase)
+		if err != nil {
+			s.writeStoreError(w, r, err)
+			return
+		}
+		s.audit(r, &sid, "credential.rotate", "credential", cid.String(), "SUCCESS")
+		writeJSON(w, http.StatusOK, map[string]any{"credential": out})
 		return
 	}
 	if !s.authorizeCredentialManage(w, r, cred, authz.CredentialUpdateOwn, authz.CredentialUpdateShared, "credential.update", "共享凭证只能由空间 owner 补写 known_hosts") {

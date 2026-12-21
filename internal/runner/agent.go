@@ -39,6 +39,13 @@ type Config struct {
 	HealthAddr string
 }
 
+// TaskTarget 是任务中的单个 Dockerfile → 镜像仓库映射。
+type TaskTarget struct {
+	DockerfilePath string   `json:"dockerfile_path"`
+	Repository     string   `json:"repository"`
+	Tags           []string `json:"tags"`
+}
+
 // Task 与内部 API 的任务结构一致。
 type Task struct {
 	BuildID        string            `json:"build_id"`
@@ -52,6 +59,7 @@ type Task struct {
 	Registry       string            `json:"registry"`
 	Repository     string            `json:"repository"`
 	Tags           []string          `json:"tags"`
+	Targets        []TaskTarget      `json:"targets,omitempty"`
 	Username       string            `json:"username"`
 	Password       string            `json:"password"`
 	BuildArgs      map[string]string `json:"build_args"`
@@ -59,16 +67,38 @@ type Task struct {
 	TimeoutSeconds int               `json:"timeout_seconds"`
 }
 
+// buildTargets 返回本次构建的全部目标；旧任务没有 Targets 时回退到顶层字段。
+func (t *Task) buildTargets() []TaskTarget {
+	if len(t.Targets) > 0 {
+		return t.Targets
+	}
+	return []TaskTarget{{
+		DockerfilePath: t.DockerfilePath,
+		Repository:     t.Repository,
+		Tags:           t.Tags,
+	}}
+}
+
+type resultArtifact struct {
+	Digest         string   `json:"digest"`
+	Size           int64    `json:"size,omitempty"`
+	Tags           []string `json:"tags,omitempty"`
+	Registry       string   `json:"registry,omitempty"`
+	Repository     string   `json:"repository,omitempty"`
+	DockerfilePath string   `json:"dockerfile_path,omitempty"`
+}
+
 type resultPayload struct {
-	RunnerID    string   `json:"runner_id,omitempty"`
-	Status      string   `json:"status"`
-	ErrorCode   string   `json:"error_code,omitempty"`
-	ErrorDetail string   `json:"error_detail,omitempty"`
-	Digest      string   `json:"digest,omitempty"`
-	Size        int64    `json:"size,omitempty"`
-	Tags        []string `json:"tags,omitempty"`
-	Registry    string   `json:"registry,omitempty"`
-	Repository  string   `json:"repository,omitempty"`
+	RunnerID    string           `json:"runner_id,omitempty"`
+	Status      string           `json:"status"`
+	ErrorCode   string           `json:"error_code,omitempty"`
+	ErrorDetail string           `json:"error_detail,omitempty"`
+	Digest      string           `json:"digest,omitempty"`
+	Size        int64            `json:"size,omitempty"`
+	Tags        []string         `json:"tags,omitempty"`
+	Registry    string           `json:"registry,omitempty"`
+	Repository  string           `json:"repository,omitempty"`
+	Artifacts   []resultArtifact `json:"artifacts,omitempty"`
 }
 
 // Agent 轮询控制面任务并执行 rootless BuildKit 构建。
@@ -225,9 +255,16 @@ func (a *Agent) runTask(parent context.Context, task *Task) {
 		a.reportFailure(context.Background(), task, code, detail)
 		return
 	}
-	if _, err := os.Stat(filepath.Join(ws, task.DockerfilePath)); err != nil {
-		a.reportFailure(context.Background(), task, "NO_DOCKERFILE", "快照中不存在 "+task.DockerfilePath)
-		return
+	targets := task.buildTargets()
+	for _, target := range targets {
+		if len(target.Tags) == 0 {
+			a.reportFailure(context.Background(), task, "BUILD_FAILED", "任务未包含镜像 tag")
+			return
+		}
+		if _, err := os.Stat(filepath.Join(ws, target.DockerfilePath)); err != nil {
+			a.reportFailure(context.Background(), task, "NO_DOCKERFILE", "快照中不存在 "+target.DockerfilePath)
+			return
+		}
 	}
 
 	buildkit, socket, err := a.startBuildkit(ctx, ws, task, sink)
@@ -249,52 +286,61 @@ func (a *Agent) runTask(parent context.Context, task *Task) {
 		return
 	}
 
-	metaFile := filepath.Join(ws, "build-metadata.json")
-	args := buildctlArgs(socket, task, secretArgs, metaFile)
-	cmd := exec.CommandContext(ctx, a.cfg.BuildctlBin, args...)
-	cmd.Dir = ws
-	cmd.Env = append(os.Environ(), "DOCKER_CONFIG="+dockerConfigDir)
-	cmd.Stdout = sink
-	cmd.Stderr = sink
-	a.log.Info("buildctl start", "build_id", task.BuildID)
-	runErr := cmd.Run()
-
-	if ctx.Err() != nil {
-		canceled := errors.Is(ctx.Err(), context.Canceled)
-		code, detail := Classify(runErr, sink.Tail(), errors.Is(ctx.Err(), context.DeadlineExceeded), canceled)
-		a.reportFailure(context.Background(), task, code, detail)
-		return
-	}
-	if runErr != nil {
-		code, detail := Classify(runErr, sink.Tail(), false, false)
-		a.reportFailure(context.Background(), task, code, detail)
-		return
-	}
-	if len(task.Tags) == 0 {
-		a.reportFailure(context.Background(), task, "BUILD_FAILED", "任务未包含镜像 tag")
-		return
-	}
-
-	a.stage(task, "PUSHING")
-	metaDigest := readMetadataDigest(metaFile)
 	registry := &RegistryClient{
 		Host:     task.Registry,
 		Username: task.Username,
 		Password: task.Password,
 		Insecure: a.cfg.RegistryInsecure,
 	}
-	digest, err := registry.ManifestDigest(context.Background(), task.Repository, task.Tags[0])
-	if err != nil {
-		code, detail := Classify(err, sink.Tail(), false, false)
-		a.reportFailure(context.Background(), task, code, detail)
-		return
+	results := make([]resultArtifact, 0, len(targets))
+	pushing := false
+	for i, target := range targets {
+		metaFile := filepath.Join(ws, fmt.Sprintf("build-metadata-%d.json", i))
+		args := buildctlArgsForTarget(socket, task, target, secretArgs, metaFile)
+		cmd := exec.CommandContext(ctx, a.cfg.BuildctlBin, args...)
+		cmd.Dir = ws
+		cmd.Env = append(os.Environ(), "DOCKER_CONFIG="+dockerConfigDir)
+		cmd.Stdout = sink
+		cmd.Stderr = sink
+		a.log.Info("buildctl start", "build_id", task.BuildID, "dockerfile", target.DockerfilePath)
+		runErr := cmd.Run()
+
+		if ctx.Err() != nil {
+			canceled := errors.Is(ctx.Err(), context.Canceled)
+			code, detail := Classify(runErr, sink.Tail(), errors.Is(ctx.Err(), context.DeadlineExceeded), canceled)
+			a.reportFailure(context.Background(), task, code, detail)
+			return
+		}
+		if runErr != nil {
+			code, detail := Classify(runErr, sink.Tail(), false, false)
+			a.reportFailure(context.Background(), task, code, detail)
+			return
+		}
+		if !pushing {
+			a.stage(task, "PUSHING")
+			pushing = true
+		}
+		metaDigest := readMetadataDigest(metaFile)
+		digest, err := registry.ManifestDigest(context.Background(), target.Repository, target.Tags[0])
+		if err != nil {
+			code, detail := Classify(err, sink.Tail(), false, false)
+			a.reportFailure(context.Background(), task, code, detail)
+			return
+		}
+		if metaDigest != "" && metaDigest != digest {
+			a.reportFailure(context.Background(), task, "REGISTRY_DIGEST_MISMATCH",
+				fmt.Sprintf("build metadata digest %s 与 registry 回读 %s 不一致", metaDigest, digest))
+			return
+		}
+		results = append(results, resultArtifact{
+			Digest:         digest,
+			Tags:           target.Tags,
+			Registry:       task.Registry,
+			Repository:     target.Repository,
+			DockerfilePath: target.DockerfilePath,
+		})
 	}
-	if metaDigest != "" && metaDigest != digest {
-		a.reportFailure(context.Background(), task, "REGISTRY_DIGEST_MISMATCH",
-			fmt.Sprintf("build metadata digest %s 与 registry 回读 %s 不一致", metaDigest, digest))
-		return
-	}
-	a.reportSuccess(task, digest)
+	a.reportSuccess(task, results)
 }
 
 func (a *Agent) downloadSnapshot(ctx context.Context, task *Task, ws string, sink *logSink) error {
@@ -453,17 +499,22 @@ func (a *Agent) stage(task *Task, status string) {
 	}
 }
 
-func (a *Agent) reportSuccess(task *Task, digest string) {
+func (a *Agent) reportSuccess(task *Task, artifacts []resultArtifact) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	resp, err := a.postJSON(ctx, "/internal/v1/builds/"+task.BuildID+"/result", resultPayload{
-		RunnerID:   a.cfg.RunnerID,
-		Status:     "SUCCEEDED",
-		Digest:     digest,
-		Tags:       task.Tags,
-		Registry:   task.Registry,
-		Repository: task.Repository,
-	})
+	payload := resultPayload{
+		RunnerID:  a.cfg.RunnerID,
+		Status:    "SUCCEEDED",
+		Artifacts: artifacts,
+	}
+	if len(artifacts) > 0 {
+		first := artifacts[0]
+		payload.Digest = first.Digest
+		payload.Tags = first.Tags
+		payload.Registry = first.Registry
+		payload.Repository = first.Repository
+	}
+	resp, err := a.postJSON(ctx, "/internal/v1/builds/"+task.BuildID+"/result", payload)
 	if err != nil {
 		a.log.Error("report success failed", "build_id", task.BuildID, "error", err)
 		return
@@ -491,13 +542,21 @@ func (a *Agent) reportFailure(ctx context.Context, task *Task, code, detail stri
 }
 
 func buildctlArgs(socket string, task *Task, secretArgs []string, metaFile string) []string {
+	return buildctlArgsForTarget(socket, task, TaskTarget{
+		DockerfilePath: task.DockerfilePath,
+		Repository:     task.Repository,
+		Tags:           task.Tags,
+	}, secretArgs, metaFile)
+}
+
+func buildctlArgsForTarget(socket string, task *Task, target TaskTarget, secretArgs []string, metaFile string) []string {
 	args := []string{
 		"--addr", "unix://" + socket,
 		"build",
 		"--frontend", "dockerfile.v0",
 		"--local", "context=.",
 		"--local", "dockerfile=.",
-		"--opt", "filename=" + task.DockerfilePath,
+		"--opt", "filename=" + target.DockerfilePath,
 	}
 	keys := make([]string, 0, len(task.BuildArgs))
 	for k := range task.BuildArgs {
@@ -510,9 +569,9 @@ func buildctlArgs(socket string, task *Task, secretArgs []string, metaFile strin
 	for _, s := range secretArgs {
 		args = append(args, "--secret", s)
 	}
-	names := make([]string, 0, len(task.Tags))
-	for _, tag := range task.Tags {
-		names = append(names, "name="+task.Registry+"/"+task.Repository+":"+tag)
+	names := make([]string, 0, len(target.Tags))
+	for _, tag := range target.Tags {
+		names = append(names, "name="+task.Registry+"/"+target.Repository+":"+tag)
 	}
 	args = append(args, "--output", "type=image,"+strings.Join(names, ",")+",push=true")
 	args = append(args, "--metadata-file", metaFile, "--progress", "plain")

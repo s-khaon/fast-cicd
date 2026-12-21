@@ -200,6 +200,20 @@ func (s *sshProvider) ResolveRef(ctx context.Context, ref string) (string, error
 	return sha, nil
 }
 
+func (s *sshProvider) ListDockerfiles(ctx context.Context, _ string) ([]string, error) {
+	out, err := s.run(ctx, fmt.Sprintf("cd %s && find . -type f \\( -name Dockerfile -o -name 'Dockerfile.*' -o -name '*.Dockerfile' \\) -not -path './.git/*' -not -path './node_modules/*' -not -path './vendor/*'", shellQuote(s.path)))
+	if err != nil {
+		return nil, sshCommandError(err, "扫描 Dockerfile")
+	}
+	paths := []string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			paths = append(paths, line)
+		}
+	}
+	return filterDockerfiles(paths), nil
+}
+
 func (s *sshProvider) DetectDockerfile(ctx context.Context, ref, dockerfilePath string) (bool, error) {
 	path := strings.TrimRight(s.path, "/") + "/" + strings.TrimLeft(dockerfilePath, "/")
 	_, err := s.run(ctx, "test -f "+shellQuote(path))

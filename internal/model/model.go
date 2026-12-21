@@ -324,6 +324,12 @@ type BuildSecretRef struct {
 	CredentialID uuid.UUID `json:"credential_id"`
 }
 
+// BuildTarget 是一次构建中的一个 Dockerfile → 镜像仓库映射。
+type BuildTarget struct {
+	DockerfilePath  string `json:"dockerfile_path"`
+	ImageRepository string `json:"image_repository"`
+}
+
 // BuildConfig 是构建触发时的不可变配置快照（不含凭证明文）。
 type BuildConfig struct {
 	SourceKind           string            `json:"source_kind"`
@@ -339,19 +345,30 @@ type BuildConfig struct {
 	BuildArgs            map[string]string `json:"build_args"`
 	Secrets              []BuildSecretRef  `json:"secrets"`
 	TimeoutSeconds       int               `json:"timeout_seconds"`
+	// Targets 支持一个仓库内多个 Dockerfile 同时构建；为空时回退到单 DockerfilePath。
+	Targets []BuildTarget `json:"targets,omitempty"`
 }
 
 // ImageArtifact 对应 image_artifact 表。
 type ImageArtifact struct {
-	ID         uuid.UUID `json:"id"`
-	BuildID    uuid.UUID `json:"build_id"`
-	Registry   string    `json:"registry"`
-	Repository string    `json:"repository"`
-	Tag        string    `json:"tag"`
-	Tags       []string  `json:"tags"`
-	Digest     string    `json:"digest"`
-	Size       int64     `json:"size"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID             uuid.UUID `json:"id"`
+	BuildID        uuid.UUID `json:"build_id"`
+	Registry       string    `json:"registry"`
+	Repository     string    `json:"repository"`
+	Tag            string    `json:"tag"`
+	Tags           []string  `json:"tags"`
+	DockerfilePath string    `json:"dockerfile_path"`
+	Digest         string    `json:"digest"`
+	Size           int64     `json:"size"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+// ProjectImage 是项目镜像列表项：每个 Dockerfile/仓库组合下最近一次成功构建的镜像。
+type ProjectImage struct {
+	ImageArtifact
+	CommitSHA      string    `json:"commit_sha"`
+	Ref            string    `json:"ref"`
+	BuildCreatedAt time.Time `json:"build_created_at"`
 }
 
 // DeploymentSpec 状态（方案 2.1 状态机）。

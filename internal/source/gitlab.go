@@ -147,6 +147,40 @@ func (g *gitlabProvider) ResolveRef(ctx context.Context, ref string) (string, er
 	return commit.ID, nil
 }
 
+func (g *gitlabProvider) ListDockerfiles(ctx context.Context, ref string) ([]string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		ref = "HEAD"
+	}
+	paths := []string{}
+	for page := 1; page <= 20; page++ {
+		resp, err := g.do(ctx, fmt.Sprintf("/projects/%s/repository/tree?ref=%s&recursive=true&per_page=100&page=%d",
+			g.repo, url.QueryEscape(ref), page))
+		if err != nil {
+			return nil, err
+		}
+		var items []struct {
+			Path string `json:"path"`
+			Type string `json:"type"`
+		}
+		decodeErr := json.NewDecoder(resp.Body).Decode(&items)
+		next := resp.Header.Get("X-Next-Page")
+		resp.Body.Close()
+		if decodeErr != nil {
+			return nil, NewError(CodeUnreachable, "解析 GitLab 仓库树失败")
+		}
+		for _, item := range items {
+			if item.Type == "blob" {
+				paths = append(paths, item.Path)
+			}
+		}
+		if next == "" {
+			break
+		}
+	}
+	return filterDockerfiles(paths), nil
+}
+
 func (g *gitlabProvider) DetectDockerfile(ctx context.Context, ref, dockerfilePath string) (bool, error) {
 	path := "/projects/" + g.repo + "/repository/files/" + url.PathEscape(strings.TrimPrefix(dockerfilePath, "/")) +
 		"?ref=" + url.QueryEscape(ref)

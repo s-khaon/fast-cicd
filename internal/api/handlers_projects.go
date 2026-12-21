@@ -356,6 +356,156 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type updateProjectRequest struct {
+	Name                 *string `json:"name"`
+	DockerfilePath       *string `json:"dockerfile_path"`
+	ImageRepository      *string `json:"image_repository"`
+	TargetID             *string `json:"target_id"`
+	RegistryCredentialID *string `json:"registry_credential_id"`
+	DefaultBranch        *string `json:"default_branch"`
+}
+
+func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
+	sid, ok := pathUUID(w, r, "sid", "资源不存在")
+	if !ok {
+		return
+	}
+	pid, ok := pathUUID(w, r, "pid", "资源不存在")
+	if !ok {
+		return
+	}
+	var req updateProjectRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	project, err := s.store.GetProject(r.Context(), sid, pid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	sc, err := s.store.GetSourceConnection(r.Context(), pid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	name := project.Name
+	if req.Name != nil {
+		name = strings.TrimSpace(*req.Name)
+		if name == "" || len(name) > 64 {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "项目名称长度需在 1-64 之间")
+			return
+		}
+	}
+	dockerfilePath := project.DockerfilePath
+	if req.DockerfilePath != nil {
+		p, ok := safeDockerfilePath(*req.DockerfilePath)
+		if !ok {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "dockerfile_path 必须是仓库内相对路径")
+			return
+		}
+		dockerfilePath = p
+	}
+	imageRepo := project.ImageRepository
+	if req.ImageRepository != nil {
+		imageRepo = strings.Trim(strings.TrimSpace(*req.ImageRepository), "/")
+		if imageRepo == "" {
+			space, err := s.store.GetSpace(r.Context(), sid)
+			if err != nil {
+				s.writeStoreError(w, r, err)
+				return
+			}
+			imageRepo = space.Slug + "/" + slugify(name)
+		}
+		if !validImageRepository(imageRepo) {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "image_repository 只能包含小写字母、数字、点、下划线和斜杠")
+			return
+		}
+	}
+	targetID := project.TargetID
+	if req.TargetID != nil {
+		targetID = nil
+		if trimmed := strings.TrimSpace(*req.TargetID); trimmed != "" {
+			tid, err := uuid.Parse(trimmed)
+			if err != nil {
+				writeError(w, r, http.StatusBadRequest, CodeValidation, "target_id 不是合法 UUID")
+				return
+			}
+			if _, err := s.store.GetTarget(r.Context(), sid, tid); err != nil {
+				s.writeStoreError(w, r, err)
+				return
+			}
+			targetID = &tid
+		}
+	}
+	registryCredID := project.RegistryCredentialID
+	if req.RegistryCredentialID != nil {
+		registryCredID = nil
+		if trimmed := strings.TrimSpace(*req.RegistryCredentialID); trimmed != "" {
+			cid, err := uuid.Parse(trimmed)
+			if err != nil {
+				writeError(w, r, http.StatusBadRequest, CodeValidation, "registry_credential_id 不是合法 UUID")
+				return
+			}
+			cred, _, err := s.credentialPayload(r.Context(), sid, cid, "registry_push", userFrom(r.Context()))
+			if err != nil {
+				s.writeKubeError(w, r, err)
+				return
+			}
+			if cred.Type != model.CredentialRegistry {
+				writeError(w, r, http.StatusBadRequest, CodeValidation, "registry_credential_id 不是 registry 类型凭证")
+				return
+			}
+			registryCredID = &cid
+		}
+	}
+	defaultBranch := sc.DefaultBranch
+	if req.DefaultBranch != nil {
+		if trimmed := strings.TrimSpace(*req.DefaultBranch); trimmed != "" {
+			defaultBranch = trimmed
+		}
+	}
+	needValidate := dockerfilePath != project.DockerfilePath || defaultBranch != sc.DefaultBranch
+	status := project.Status
+	validatedAt := sc.LastValidatedAt
+	if needValidate {
+		provider, err := s.projectSource(r.Context(), project, sc, userFrom(r.Context()))
+		if err != nil {
+			s.writeKubeError(w, r, err)
+			return
+		}
+		defer provider.Close()
+		if defaultBranch != sc.DefaultBranch {
+			if _, err := provider.ResolveRef(r.Context(), defaultBranch); err != nil {
+				s.writeSourceError(w, r, err)
+				return
+			}
+		}
+		found, err := provider.DetectDockerfile(r.Context(), defaultBranch, dockerfilePath)
+		if err != nil {
+			s.writeSourceError(w, r, err)
+			return
+		}
+		if !found {
+			writeError(w, r, http.StatusUnprocessableEntity, model.ErrNoDockerfile,
+				"在 "+defaultBranch+" 分支未找到 "+dockerfilePath, "请确认 Dockerfile 路径或分支")
+			return
+		}
+		status = model.ProjectReady
+		now := s.now()
+		validatedAt = &now
+	}
+	updated, err := s.store.UpdateProjectConfig(r.Context(), sid, pid, name, dockerfilePath, imageRepo,
+		targetID, registryCredID, defaultBranch, status, validatedAt)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	sc.DefaultBranch = defaultBranch
+	sc.LastValidatedAt = validatedAt
+	s.audit(r, &sid, "project.update", "project", pid.String(), "SUCCESS")
+	writeJSON(w, http.StatusOK, map[string]any{"project": updated, "source_connection": sc})
+}
+
 func (s *Server) handleValidateProject(w http.ResponseWriter, r *http.Request) {
 	sid, ok := pathUUID(w, r, "sid", "资源不存在")
 	if !ok {

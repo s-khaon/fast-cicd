@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -121,6 +122,61 @@ func (m *m1Store) GetSourceConnection(_ context.Context, projectID uuid.UUID) (m
 		return model.SourceConnection{}, store.ErrNotFound
 	}
 	return sc, nil
+}
+
+func (m *m1Store) UpdateProjectConfig(_ context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, defaultBranch, status string, validatedAt *time.Time) (model.Project, error) {
+	p, ok := m.projects[projectID]
+	if !ok || p.SpaceID != spaceID {
+		return model.Project{}, store.ErrNotFound
+	}
+	p.Name = name
+	p.DockerfilePath = dockerfilePath
+	p.ImageRepository = imageRepo
+	p.TargetID = targetID
+	p.RegistryCredentialID = registryCredentialID
+	p.Status = status
+	if validatedAt != nil {
+		p.UpdatedAt = *validatedAt
+	}
+	m.projects[projectID] = p
+	if sc, ok := m.sources[projectID]; ok {
+		sc.DefaultBranch = defaultBranch
+		sc.LastValidatedAt = validatedAt
+		m.sources[projectID] = sc
+	}
+	return p, nil
+}
+
+func (m *m1Store) ListProjectImages(_ context.Context, projectID uuid.UUID) ([]model.ProjectImage, error) {
+	latest := map[string]model.ProjectImage{}
+	for buildID, list := range m.artifacts {
+		build, ok := m.builds[buildID]
+		if !ok || build.ProjectID != projectID || build.Status != model.BuildSucceeded {
+			continue
+		}
+		for _, a := range list {
+			key := a.Repository + "|" + a.DockerfilePath
+			img := model.ProjectImage{ImageArtifact: a, CommitSHA: build.CommitSHA, Ref: build.Ref, BuildCreatedAt: build.CreatedAt}
+			prev, exists := latest[key]
+			if !exists || img.BuildCreatedAt.After(prev.BuildCreatedAt) || (img.BuildCreatedAt.Equal(prev.BuildCreatedAt) && img.CreatedAt.After(prev.CreatedAt)) {
+				latest[key] = img
+			}
+		}
+	}
+	out := make([]model.ProjectImage, 0, len(latest))
+	for _, img := range latest {
+		out = append(out, img)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].BuildCreatedAt.Equal(out[j].BuildCreatedAt) {
+			return out[i].BuildCreatedAt.After(out[j].BuildCreatedAt)
+		}
+		if out[i].Repository != out[j].Repository {
+			return out[i].Repository < out[j].Repository
+		}
+		return out[i].DockerfilePath < out[j].DockerfilePath
+	})
+	return out, nil
 }
 
 func (m *m1Store) CreateBuild(_ context.Context, b model.Build) (model.Build, bool, error) {
@@ -304,11 +360,16 @@ func (m *m1Store) GetTarget(_ context.Context, spaceID, targetID uuid.UUID) (mod
 
 // stubProvider 是确定性的源码适配器，避免测试依赖外部 Git 服务。
 type stubProvider struct {
-	refs     []string
-	commit   string
-	found    bool
-	snapshot []byte
-	refErr   error
+	refs        []string
+	commit      string
+	found       bool
+	snapshot    []byte
+	dockerfiles []string
+	refErr      error
+}
+
+func (p *stubProvider) ListDockerfiles(context.Context, string) ([]string, error) {
+	return p.dockerfiles, nil
 }
 
 func (p *stubProvider) ListRefs(context.Context) ([]string, error) { return p.refs, nil }

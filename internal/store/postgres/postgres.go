@@ -664,6 +664,17 @@ func (p *Postgres) UpdateCredentialPayload(ctx context.Context, spaceID, credent
 	return out, mapErr(err)
 }
 
+func (p *Postgres) RotateCredential(ctx context.Context, spaceID, credentialID uuid.UUID, payloadEnc, fingerprint, baseURL string) (model.Credential, error) {
+	var out model.Credential
+	err := p.pool.QueryRow(ctx, `
+		UPDATE credential SET payload_enc=$3, fingerprint=$4, base_url=$5, updated_at=now()
+		WHERE space_id=$1 AND id=$2 AND revoked_at IS NULL
+		RETURNING id, space_id, owner_user_id, visibility, type, base_url, allowed_uses, fingerprint, revoked_at, created_at, updated_at`,
+		spaceID, credentialID, payloadEnc, fingerprint, baseURL).
+		Scan(&out.ID, &out.SpaceID, &out.OwnerUserID, &out.Visibility, &out.Type, &out.BaseURL, &out.AllowedUses, &out.Fingerprint, &out.RevokedAt, &out.CreatedAt, &out.UpdatedAt)
+	return out, mapErr(err)
+}
+
 func (p *Postgres) ListCredentials(ctx context.Context, spaceID uuid.UUID) ([]model.Credential, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT id, space_id, owner_user_id, visibility, type, base_url, allowed_uses, fingerprint, revoked_at, created_at, updated_at
@@ -1119,6 +1130,33 @@ func (p *Postgres) UpdateProjectValidated(ctx context.Context, projectID uuid.UU
 	return project, nil
 }
 
+func (p *Postgres) UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, defaultBranch string, status string, validatedAt *time.Time) (model.Project, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return model.Project{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	row := tx.QueryRow(ctx, `
+		UPDATE project SET name=$3, dockerfile_path=$4, image_repository=$5, target_id=$6,
+			registry_credential_id=$7, status=$8, updated_at=now()
+		WHERE space_id=$1 AND id=$2
+		RETURNING `+projectColumns,
+		spaceID, projectID, name, dockerfilePath, imageRepo, targetID, registryCredentialID, status)
+	project, err := scanProject(row)
+	if err != nil {
+		return model.Project{}, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE source_connection SET default_branch=$2, last_validated_at=$3, updated_at=now() WHERE project_id=$1`,
+		projectID, defaultBranch, validatedAt); err != nil {
+		return model.Project{}, mapErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.Project{}, err
+	}
+	return project, nil
+}
+
 func (p *Postgres) GetSourceConnection(ctx context.Context, projectID uuid.UUID) (model.SourceConnection, error) {
 	var sc model.SourceConnection
 	err := p.pool.QueryRow(ctx, `
@@ -1420,17 +1458,17 @@ func (p *Postgres) InsertImageArtifact(ctx context.Context, a model.ImageArtifac
 		a.Tags = []string{a.Tag}
 	}
 	err := p.pool.QueryRow(ctx, `
-		INSERT INTO image_artifact (build_id, registry, repository, tag, tags, digest, size)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		INSERT INTO image_artifact (build_id, registry, repository, tag, tags, dockerfile_path, digest, size)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 		RETURNING id, created_at`,
-		a.BuildID, a.Registry, a.Repository, a.Tag, a.Tags, a.Digest, a.Size).
+		a.BuildID, a.Registry, a.Repository, a.Tag, a.Tags, a.DockerfilePath, a.Digest, a.Size).
 		Scan(&a.ID, &a.CreatedAt)
 	return a, mapErr(err)
 }
 
 func (p *Postgres) ListArtifactsByBuild(ctx context.Context, buildID uuid.UUID) ([]model.ImageArtifact, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT id, build_id, registry, repository, tag, tags, digest, size, created_at
+		SELECT id, build_id, registry, repository, tag, tags, dockerfile_path, digest, size, created_at
 		FROM image_artifact WHERE build_id=$1 ORDER BY created_at DESC`, buildID)
 	if err != nil {
 		return nil, mapErr(err)
@@ -1439,10 +1477,37 @@ func (p *Postgres) ListArtifactsByBuild(ctx context.Context, buildID uuid.UUID) 
 	out := []model.ImageArtifact{}
 	for rows.Next() {
 		var a model.ImageArtifact
-		if err := rows.Scan(&a.ID, &a.BuildID, &a.Registry, &a.Repository, &a.Tag, &a.Tags, &a.Digest, &a.Size, &a.CreatedAt); err != nil {
+		if err := rows.Scan(&a.ID, &a.BuildID, &a.Registry, &a.Repository, &a.Tag, &a.Tags, &a.DockerfilePath, &a.Digest, &a.Size, &a.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ListProjectImages 返回项目下每个 (repository, dockerfile_path) 最近一次成功构建的镜像。
+func (p *Postgres) ListProjectImages(ctx context.Context, projectID uuid.UUID) ([]model.ProjectImage, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT DISTINCT ON (a.repository, a.dockerfile_path)
+			a.id, a.build_id, a.registry, a.repository, a.tag, a.tags, a.dockerfile_path, a.digest, a.size, a.created_at,
+			b.commit_sha, b.ref, b.created_at
+		FROM image_artifact a
+		JOIN build b ON b.id = a.build_id
+		WHERE b.project_id=$1 AND b.status='SUCCEEDED'
+		ORDER BY a.repository, a.dockerfile_path, a.created_at DESC, a.id DESC`, projectID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.ProjectImage{}
+	for rows.Next() {
+		var img model.ProjectImage
+		if err := rows.Scan(&img.ID, &img.BuildID, &img.Registry, &img.Repository, &img.Tag, &img.Tags,
+			&img.DockerfilePath, &img.Digest, &img.Size, &img.CreatedAt,
+			&img.CommitSHA, &img.Ref, &img.BuildCreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, img)
 	}
 	return out, rows.Err()
 }
@@ -1646,9 +1711,9 @@ func (p *Postgres) ListPlanHosts(ctx context.Context, spaceID, targetID uuid.UUI
 func (p *Postgres) GetImageArtifact(ctx context.Context, artifactID uuid.UUID) (model.ImageArtifact, error) {
 	var a model.ImageArtifact
 	err := p.pool.QueryRow(ctx, `
-		SELECT id, build_id, registry, repository, tag, tags, digest, size, created_at
+		SELECT id, build_id, registry, repository, tag, tags, dockerfile_path, digest, size, created_at
 		FROM image_artifact WHERE id=$1`, artifactID).
-		Scan(&a.ID, &a.BuildID, &a.Registry, &a.Repository, &a.Tag, &a.Tags, &a.Digest, &a.Size, &a.CreatedAt)
+		Scan(&a.ID, &a.BuildID, &a.Registry, &a.Repository, &a.Tag, &a.Tags, &a.DockerfilePath, &a.Digest, &a.Size, &a.CreatedAt)
 	return a, mapErr(err)
 }
 

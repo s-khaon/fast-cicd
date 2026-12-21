@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sort"
 	"strings"
 
 	"github.com/fast-cicd/fast-cicd/internal/netguard"
@@ -99,6 +100,46 @@ type FileReader interface {
 // DefaultBranchProvider 是可选能力：读取仓库默认分支。
 type DefaultBranchProvider interface {
 	DefaultBranch(ctx context.Context) (string, error)
+}
+
+// DockerfileLister 是可选能力：列出仓库内全部 Dockerfile 相对路径（已排序）。
+type DockerfileLister interface {
+	ListDockerfiles(ctx context.Context, ref string) ([]string, error)
+}
+
+func isDockerfileName(name string) bool {
+	return name == "Dockerfile" || strings.HasPrefix(name, "Dockerfile.") || strings.HasSuffix(name, ".Dockerfile")
+}
+
+// filterDockerfiles 过滤并去重仓库路径中的 Dockerfile，结果按路径排序。
+func filterDockerfiles(paths []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, raw := range paths {
+		p := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+		p = strings.TrimLeft(p, "/")
+		p = strings.TrimPrefix(p, "./")
+		if p == "" || strings.Contains(p, "..") {
+			continue
+		}
+		parts := strings.Split(p, "/")
+		skip := false
+		for _, seg := range parts[:len(parts)-1] {
+			if seg == ".git" || seg == "node_modules" || seg == "vendor" {
+				skip = true
+				break
+			}
+		}
+		if skip || !isDockerfileName(parts[len(parts)-1]) {
+			continue
+		}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // New 根据来源类型构造适配器。

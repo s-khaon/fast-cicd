@@ -364,8 +364,11 @@ func (s *Server) Handler() http.Handler {
 				r.With(s.requirePermission(authz.ProjectCreate, "project.detect")).Post("/projects/detect", s.handleDetectProject)
 				r.With(s.requirePermission(authz.ProjectRead, "project.recommend")).Get("/projects/recommend", s.handleRecommendProject)
 				r.With(s.requirePermission(authz.ProjectRead, "project.read")).Get("/projects/{pid}", s.handleGetProject)
+				r.With(s.requirePermission(authz.ProjectUpdate, "project.update")).Patch("/projects/{pid}", s.handleUpdateProject)
 				r.With(s.requirePermission(authz.ProjectUpdate, "project.validate")).Post("/projects/{pid}/validate", s.handleValidateProject)
 				r.With(s.requirePermission(authz.ProjectRead, "project.refs")).Get("/projects/{pid}/refs", s.handleProjectRefs)
+				r.With(s.requirePermission(authz.ProjectRead, "project.dockerfiles")).Get("/projects/{pid}/dockerfiles", s.handleProjectDockerfiles)
+				r.With(s.requirePermission(authz.ProjectRead, "project.images")).Get("/projects/{pid}/images", s.handleListProjectImages)
 				r.With(s.requirePermission(authz.BuildTrigger, "build.create")).Post("/projects/{pid}/builds", s.handleCreateBuild)
 				r.With(s.requirePermission(authz.ProjectBuild, "spec.generate")).Post("/projects/{pid}/specs/generate", s.handleGenerateSpec)
 
