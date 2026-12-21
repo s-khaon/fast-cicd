@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-21
+
 ### Added
 
 - **构建表单体验**：项目构建页自动读取仓库分支列表并默认选中项目分支，项目设置默认分支也从分支列表候选补全；构建参数改为可勾选行，自动带入最近构建参数并记住到当前浏览器；从已部署镜像、最近构建与 Git tag 识别版本候选，展示当前已部署版本并按 semver 给出可点击填入的推荐版本（稳定版推荐补丁/次版本/主版本，预发布版推荐下一预发布、下一补丁首个预发布与转正式版）；构建历史新增版本列，构建详情展示本次构建参数，部署向导镜像选项显示对应版本。
@@ -228,7 +230,8 @@
 - 图标全部为内联 SVG；无新增图片资源。
 - 未修改任何 API、数据模型、迁移或部署/回滚逻辑。
 
-[Unreleased]: https://github.com/s-khaon/fast-cicd/compare/v0.1.11...HEAD
+[Unreleased]: https://github.com/s-khaon/fast-cicd/compare/v0.1.12...HEAD
+[0.1.12]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.12
 [0.1.11]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.11
 [0.1.10]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.10
 [0.1.9]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.9

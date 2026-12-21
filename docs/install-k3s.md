@@ -1,4 +1,4 @@
-# 在 K3s 上安装 fast-cicd（v0.1.11）
+# 在 K3s 上安装 fast-cicd（v0.1.12）
 
 ## 前置条件
 
@@ -23,10 +23,10 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 `--set image.repository` / `--set runner.image.repository` 覆盖（构建镜像可使用 Docker/BuildKit，安装本身不需要 Docker）：
 
 ```bash
-docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.11 .
-docker push registry.example.com/fast-cicd/fast-cicd:v0.1.11
-docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:v0.1.11 .
-docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.11
+docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.12 .
+docker push registry.example.com/fast-cicd/fast-cicd:v0.1.12
+docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:v0.1.12 .
+docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.12
 ```
 
 内网环境可提前在节点 `crictl pull`，或在 K3s 配置 registry mirror。
@@ -58,9 +58,9 @@ helm install fast-cicd ./deploy/helm/fast-cicd \
 | `ingress.host` | `fast-cicd.example.com` | 必须替换 |
 | `ingress.tls.enabled` | `false` | 启用后需提供 `ingress.tls.secretName` |
 | `image.repository` | `ghcr.io/s-khaon/fast-cicd` | 控制面镜像仓库；内网/CCR 用 `--set image.repository=...` 覆盖 |
-| `image.tag` | `v0.1.11`（取 `v<appVersion>`） | 留空即默认 `v0.1.11`，与 release 推送的 `vX.Y.Z` 一致；自定义版本时显式覆盖 |
+| `image.tag` | `v0.1.12`（取 `v<appVersion>`） | 留空即默认 `v0.1.12`，与 release 推送的 `vX.Y.Z` 一致；自定义版本时显式覆盖 |
 | `runner.image.repository` | `ghcr.io/s-khaon/fast-cicd-runner` | Runner 镜像仓库；内网/CCR 用 `--set runner.image.repository=...` 覆盖 |
-| `runner.image.tag` | `v0.1.11`（取 `v<appVersion>`） | 与控制面一致，留空即默认 `v0.1.11`；自定义版本时显式覆盖 |
+| `runner.image.tag` | `v0.1.12`（取 `v<appVersion>`） | 与控制面一致，留空即默认 `v0.1.12`；自定义版本时显式覆盖 |
 | `config.cookieSecure` | `true` | 生产保持 true 并配置 TLS；本地 HTTP 调试必须显式 `--set config.cookieSecure=false`（仅调试） |
 | `config.bootstrapEmail` | `admin@example.com` | 初始管理员邮箱 |
 | `secrets.bootstrapPassword` | 自动生成 | 也可显式提供（≥12 字符） |
@@ -144,7 +144,7 @@ helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd --reuse-values
 完整步骤、owner/`0011` 检查与失败恢复见 [升级与回滚 runbook](upgrade-rollback.md)。
 Helm 回滚不会回滚数据库。
 
-平台镜像自升级（P1-lite）是可选能力：`--set selfManagement.lite.enabled=true`，`repository` 可留空（从当前 `control-plane` 镜像推导）或显式设为同源仓库（跨仓库会被拒绝）。私有仓库需配置 `imagePullSecrets`，chart 会挂到 upgrader SA。它只换 `migrate` 与 `control-plane` 的 image，不改结构；**0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.11；0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。注意 **Helm 升级会覆盖镜像**，升级后需重新应用期望 digest。详见 [quickstart](quickstart.md#平台镜像自升级p1-lite)。
+平台镜像自升级（P1-lite）是可选能力：`--set selfManagement.lite.enabled=true`，`repository` 可留空（从当前 `control-plane` 镜像推导）或显式设为同源仓库（跨仓库会被拒绝）。私有仓库需配置 `imagePullSecrets`，chart 会挂到 upgrader SA。它只换 `migrate` 与 `control-plane` 的 image，不改结构；**0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.12；0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。注意 **Helm 升级会覆盖镜像**，升级后需重新应用期望 digest。详见 [quickstart](quickstart.md#平台镜像自升级p1-lite)。
 
 ### 卸载
 
@@ -185,7 +185,7 @@ docker run --rm --security-opt seccomp=unconfined \
   -e FAST_CICD_CONTROL_PLANE_URL -e FAST_CICD_RUNNER_TOKEN -e FAST_CICD_RUNNER_ID \
   -e HTTPS_PROXY -e NO_PROXY \
   -v /var/lib/fast-cicd-runner:/tmp/fast-cicd-runner \
-  registry.example.com/fast-cicd/fast-cicd-runner:v0.1.11
+  registry.example.com/fast-cicd/fast-cicd-runner:v0.1.12
 ```
 
 Runner 只需要能访问控制面与 Harbor；源码由控制面流式推送，不需要访问 GitHub/GitLab（SSH 路径除外）。
