@@ -48,6 +48,10 @@ func (d *demoProvider) ListRefs(context.Context) ([]string, error) {
 	return []string{"main"}, nil
 }
 
+func (d *demoProvider) ListTags(context.Context) ([]string, error) {
+	return []string{}, nil
+}
+
 func (d *demoProvider) ResolveRef(_ context.Context, ref string) (string, error) {
 	if ref != "" && ref != "main" {
 		return "", NewError(CodePathNotFound, "内置示例只有 main 分支")

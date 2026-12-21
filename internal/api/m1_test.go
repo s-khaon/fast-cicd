@@ -361,6 +361,7 @@ func (m *m1Store) GetTarget(_ context.Context, spaceID, targetID uuid.UUID) (mod
 // stubProvider 是确定性的源码适配器，避免测试依赖外部 Git 服务。
 type stubProvider struct {
 	refs        []string
+	tags        []string
 	commit      string
 	found       bool
 	snapshot    []byte
@@ -371,6 +372,8 @@ type stubProvider struct {
 func (p *stubProvider) ListDockerfiles(context.Context, string) ([]string, error) {
 	return p.dockerfiles, nil
 }
+
+func (p *stubProvider) ListTags(context.Context) ([]string, error) { return p.tags, nil }
 
 func (p *stubProvider) ListRefs(context.Context) ([]string, error) { return p.refs, nil }
 

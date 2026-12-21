@@ -1,9 +1,9 @@
 # fast-cicd
 
-给「已经有 Dockerfile 和 K3s、发布还在手写 YAML」的小团队，一条 15 分钟跑通的路径：
+给「已经有 Dockerfile 和 Kubernetes、发布还在手写 YAML」的小团队，一条 15 分钟跑通的路径：
 **接仓库 → 构建镜像 → AI 补全 AppSpec → 人工确认 → 部署到指定 namespace → 一键回滚。**
 
-当前版本 **0.1.11**（首个开源 MVP）· Apache-2.0 · Go 1.25 · K3s ≥ v1.27
+当前版本 **0.1.11**（首个开源 MVP）· Apache-2.0 · Go 1.25 · Kubernetes ≥ v1.27（默认验证 K3s）
 
 ![架构](docs/assets/architecture.svg)
 
@@ -13,7 +13,7 @@
 
 ## 为什么
 
-- 你已经有 K3s 和 Dockerfile，但上线仍是手工 `docker build`、`docker push`、改 YAML、`kubectl apply`。
+- 你已经有 Kubernetes 集群（K3s 或标准 K8s）和 Dockerfile，但上线仍是手工 `docker build`、`docker push`、改 YAML、`kubectl apply`。
 - 团队里不是每个人都熟悉 Deployment/Service/Ingress、探针、资源配额与 digest。
 - 出问题时要能回答「上一版是哪个 digest、谁在什么时候部署到哪个 namespace」，并且一键回滚。
 
@@ -314,11 +314,11 @@ helm upgrade fast-cicd deploy/helm/fast-cicd --reuse-values --set config.deployD
 
 预检规则、错误码、真集群验证步骤与 `deploy-check` 用法见 [docs/deploy.md](docs/deploy.md)。
 
-### 接入一个 K3s namespace
+### 接入一个 Kubernetes namespace
 
 1. 在目标 namespace 创建专用 ServiceAccount 与最小权限 Role（示例见 [docs/security.md](docs/security.md)）。
 2. 为 SA 签发短期 token。
-3. 在控制台「K3s 目标」选择 `ServiceAccount token`，填写 API Server、token 与集群 CA。
+3. 在控制台「K8s 目标」选择 `ServiceAccount token`，填写 API Server、token 与集群 CA。
 4. 点击「权限自检」：通过后 target 变为 `VERIFIED`，返回 namespace 是否存在、可见 namespace、ResourceQuota 快照与逐资源检查结果。
 
 cluster-admin、具备节点权限或 namespace 写权限的凭证会被拒绝；`exec` 插件、tokenFile、本地文件路径、`insecure-skip-tls-verify` 与明文 HTTP 同样被拒绝。
@@ -423,7 +423,7 @@ Runner 内部 API（`X-Runner-Token`，与控制面 `FAST_CICD_RUNNER_TOKEN` 比
 A：任何实现 OCI Distribution 的仓库都可以；平台通过 `GET /v2/<repo>/manifests/<tag>` 回读 `Docker-Content-Digest`。
 
 **Q：必须用 K3s 吗？**
-A：MVP 只对 K3s 验证（Traefik + local-path）。其他发行版可能可用，但不在支持范围内。
+A：不必须。target 通过标准 Kubernetes API 工作，支持 K3s 与标准 K8s，使用 kubeconfig 或 namespace 级 ServiceAccount token；IngressClass 可按集群修改（默认 traefik）。当前默认安装与完整验收路径以 K3s（Traefik + local-path）为主，其他发行版需确认 StorageClass、IngressClass 与 RBAC 模型。
 
 **Q：需要给平台 cluster-admin 吗？**
 A：不需要，也不接受。请为每个应用 namespace 创建最小权限 SA，见 [docs/security.md](docs/security.md)。

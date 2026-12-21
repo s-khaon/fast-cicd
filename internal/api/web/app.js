@@ -84,7 +84,7 @@ const HELP_FAQ = [
   ["必须用 OAuth 吗？", "不需要。MVP 使用 fine-grained PAT 或 GitLab Access Token，权限更小、可随时撤销；OAuth 是后续可选项。"],
   ["能只授权一个仓库吗？", "可以。GitHub 选择 Only select repositories 并只勾目标仓库；GitLab 使用 Project Access Token。"],
   ["private 和 shared 有什么区别？", "private 仅创建者可见、可用、可测试、可撤销；shared 由具备 shared 权限的角色管理，其他成员只能引用，列表只显示元数据，不返回明文。"],
-  ["没有 target 能先构建吗？", "可以。构建只依赖代码源与镜像仓库凭证；部署前再添加 K3s target。"],
+  ["没有 target 能先构建吗？", "可以。构建只依赖代码源与镜像仓库凭证；部署前再添加 Kubernetes target（K3s / 标准 K8s 均可）。"],
   ["可以跳过引导吗？", "可以。跳过只隐藏 hero，侧栏「快速开始」始终保留进度，可随时恢复。"],
   ["示例项目会占资源吗？", "示例只在构建与部署时使用你配置的 Runner、镜像仓库与 namespace；可以随时重置或删除。"],
   ["token 会泄露吗？", "不会回显。凭证加密保存，列表只显示指纹；日志与错误信息会脱敏。"],
@@ -139,7 +139,7 @@ const ERROR_HELP = {
   VALIDATION_ERROR: { title: "表单校验未通过", what: "提交的字段不满足格式或必填要求。", steps: ["按字段旁提示修正", "检查是否粘贴了多余空格", "重试"] },
   PLAN_EXPIRED: { title: "DeployPlan 已过期", what: "确认后超过有效期，计划不可再用。", steps: ["回到部署第 4 步重新生成 DeployPlan", "确认期间没有修改字段", "立即执行部署"] },
   PLAN_INVALIDATED: { title: "DeployPlan 已失效", what: "字段修改或生成新计划使旧计划失效。", steps: ["重新确认并生成 DeployPlan", "核对摘要后部署"] },
-  TARGET_REQUIRED: { title: "缺少 K8s target", what: "部署需要至少一个 target 提供集群、namespace 与域名。", steps: ["添加 K3s target", "namespace 使用项目名推荐值", "保存后回到部署向导"] },
+  TARGET_REQUIRED: { title: "缺少 K8s target", what: "部署需要至少一个 target 提供集群、namespace 与域名。", steps: ["添加 Kubernetes target", "namespace 使用项目名推荐值", "保存后回到部署向导"] },
   VOLUME_INVALID: { title: "存储卷配置不合法", what: "volumes 只支持引用已有 PVC（persistentVolumeClaim），卷名与 claimName 必须是合法 DNS label。", steps: ["卷名与 PVC 名使用小写字母、数字与连字符", "不要使用 hostPath / NFS / emptyDir / secret / configMap", "先在目标 namespace 创建 PVC 再引用"] },
   VOLUME_MOUNT_INVALID: { title: "存储挂载配置不合法", what: "挂载只能通过 name 引用本 AppSpec 的存储卷，路径必须绝对且不能覆盖系统目录。", steps: ["挂载名必须与某个存储卷名一致", "mountPath 使用 /data 这类绝对路径，禁止 /、/proc、/sys、/dev", "subPath 不能以 / 开头，也不能包含 .."] },
   PVC_NOT_FOUND: { title: "引用的 PVC 不存在", what: "部署预检在目标 namespace 中没有找到 AppSpec 引用的 PVC。", steps: ["kubectl -n <namespace> apply 你的 PVC 清单", "确认 PVC 与 target 在同一 namespace", "若权限自检提示缺少 persistentvolumeclaims get，请让管理员补 Role"] },
@@ -347,6 +347,8 @@ const state = {
   details: {},
   deps: {},
   projectImages: {},
+  projectRefs: {},
+  buildDrafts: {},
   dockerScan: null,
   loadedAt: { details: {}, deps: {} },
   route: { name: "overview" },
@@ -474,8 +476,8 @@ function deployPreflight() {
   const targets = targetKnown ? state.targets : [];
   const registries = credKnown ? registryCredentials() : [];
   const reasons = [];
-  if (!targetKnown) reasons.push("当前角色没有 target.read，无法确认 K3s 目标；请联系空间 owner 分配只读权限");
-  else if (!targets.length) reasons.push("缺少 K3s target：部署需要集群地址、namespace 与域名");
+  if (!targetKnown) reasons.push("当前角色没有 target.read，无法确认 Kubernetes 目标；请联系空间 owner 分配只读权限");
+  else if (!targets.length) reasons.push("缺少 Kubernetes target：部署需要集群地址、namespace 与域名");
   if (!credKnown) reasons.push("当前角色没有 credential.read，无法确认镜像仓库凭证");
   else if (!registries.length) reasons.push("缺少 registry 凭证：构建会把镜像推送到你的镜像仓库");
   return {
@@ -508,14 +510,14 @@ function preflightCard() {
     ? "无 target.read 权限，无法读取 target 列表"
     : pf.targetReady
       ? `${pf.targets.length} 个可用：${pf.targets.slice(0, 2).map((target) => esc(target.name)).join("、")}${pf.targets.length > 2 ? " 等" : ""}`
-      : "还没有 K3s target；部署前必须至少有一个，namespace 与域名可沿用推荐值";
+      : "还没有 Kubernetes target；部署前必须至少有一个，namespace 与域名可沿用推荐值";
   const registryDetail = !pf.credKnown
     ? "无 credential.read 权限，无法读取凭证列表"
     : pf.registryReady
       ? `${pf.registries.length} 个可用 registry 凭证，构建时可直接复用`
       : "还没有镜像仓库凭证；构建产物无处推送，部署也就无从谈起";
   const targetAction = pf.targetReady ? "" : canAddTarget
-    ? `<button class="btn sm primary" type="button" data-action="target-drawer" data-preset="demo-node">添加 K3s</button>`
+    ? `<button class="btn sm primary" type="button" data-action="target-drawer" data-preset="demo-node">添加 K8s 目标</button>`
     : `<span class="tip" title="${esc(permissionTip("target.create"))}">需要 target.create</span>`;
   const registryAction = pf.registryReady ? "" : canAddRegistry
     ? `<button class="btn sm primary" type="button" data-action="credential-drawer" data-type="registry">创建镜像仓库凭证</button>`
@@ -526,11 +528,11 @@ function preflightCard() {
     : !can("deployment.create") ? permissionTip("deployment.create") : "";
   return `<section class="card preflight-card" aria-label="部署前置检查">
     <div class="card-head">
-      <div><div class="card-title">部署前置检查</div><div class="card-sub">k3s target 与 registry 凭证就绪后才能部署；不用等到生成 plan 才报错</div></div>
+      <div><div class="card-title">部署前置检查</div><div class="card-sub">Kubernetes target 与 registry 凭证就绪后才能部署；不用等到生成 plan 才报错</div></div>
       <div class="right"><span class="badge ${pf.ready ? "ok" : "warn"}">${pf.ready ? "可部署" : "待补齐"}</span></div>
     </div>
     <div class="card-body">
-      ${preflightRow(pf.targetReady, "K3s target", targetDetail, targetAction)}
+      ${preflightRow(pf.targetReady, "Kubernetes target", targetDetail, targetAction)}
       ${preflightRow(pf.registryReady, "Registry 凭证", registryDetail, registryAction)}
       <div class="preflight-foot">
         <button class="btn primary" type="button" data-action="start-deploy" ${deployAllowed ? "" : `disabled title="${esc(deployReason)}"`}>去部署</button>
@@ -632,8 +634,8 @@ function demoCard() {
       ? ""
       : notice("warn", `构建会把镜像推送到你的镜像仓库。还没有 <b>registry</b> 凭证，创建示例后需补一个。${canAny(["credential.create_private","credential.create_shared"]) ? `<button class="help-inline-link" type="button" data-action="credential-drawer" data-type="registry">添加镜像仓库凭证</button>` : ""}`);
     const targetHint = targetCount
-      ? `<div class="demo-facts"><span>已有 ${targetCount} 个 K3s target</span><span>可一键部署</span></div>`
-      : notice("info", `还没有 K3s target。可以先跑示例构建，部署前再添加；推荐 namespace <b>demo-node</b>、配额 1 vCPU / 1 GiB。`);
+      ? `<div class="demo-facts"><span>已有 ${targetCount} 个 Kubernetes target</span><span>可一键部署</span></div>`
+      : notice("info", `还没有 Kubernetes target。可以先跑示例构建，部署前再添加；推荐 namespace <b>demo-node</b>、配额 1 vCPU / 1 GiB。`);
     return `<div class="demo-box">
       <h4>内置示例 demo-node</h4>
       <div class="demo-sub">Node.js 20 + Express，监听 3000，提供 /healthz。代码内置，不需要代码源凭证。</div>
@@ -642,7 +644,7 @@ function demoCard() {
       <div class="demo-warn">${targetHint}</div>
       <div class="demo-actions">
         <button class="btn primary" type="button" data-action="demo-create" ${state.demoBusy ? "disabled" : disabledAttr(can("project.create"), "project.create")}>${state.demoBusy ? "创建中…" : "一键创建示例项目"}</button>
-        ${targetCount ? "" : `${can("target.create") ? `<button class="btn" type="button" data-action="target-drawer" data-preset="demo-node">添加 K3s</button>` : ""}`}
+        ${targetCount ? "" : `${can("target.create") ? `<button class="btn" type="button" data-action="target-drawer" data-preset="demo-node">添加 K8s 目标</button>` : ""}`}
       </div>
     </div>`;
   }
@@ -661,7 +663,7 @@ function demoCard() {
       <span>${project.target_id ? "已绑定 target" : "尚未绑定 target"}</span>
     </div>
     ${!project.registry_credential_id && !registryCredentials().length ? notice("warn", `构建需要把镜像推送到 registry。还没有镜像仓库凭证，先补一个再开始。${canAny(["credential.create_private","credential.create_shared"]) ? `<button class="help-inline-link" type="button" data-action="credential-drawer" data-type="registry">添加镜像仓库凭证</button>` : ""}`) : ""}
-    ${project.target_id ? "" : notice("info", `部署前需要 K3s target。推荐 namespace <b>${esc(project.name)}</b>、配额 1 vCPU / 1 GiB。${can("target.create") ? `<button class="help-inline-link" type="button" data-action="target-drawer" data-preset="${esc(project.name)}">添加 K3s</button>` : ""}`)}
+    ${project.target_id ? "" : notice("info", `部署前需要 Kubernetes target。推荐 namespace <b>${esc(project.name)}</b>、配额 1 vCPU / 1 GiB。${can("target.create") ? `<button class="help-inline-link" type="button" data-action="target-drawer" data-preset="${esc(project.name)}" data-project="${project.id}">添加 K8s 目标</button>` : ""}`)}
     <div class="demo-actions">
       ${primary}
       <a class="btn" href="#/projects/${project.id}">项目详情</a>
@@ -802,6 +804,10 @@ async function selectSpace(space) {
   localStorage.setItem("fc.space", space.id);
   state.details = {};
   state.deps = {};
+  state.projectImages = {};
+  state.projectRefs = {};
+  state.buildDrafts = {};
+  state.dockerScan = null;
   state.loadedAt = { details: {}, deps: {} };
   state.spec = null;
   state.specRaw = null;
@@ -1050,7 +1056,9 @@ async function loadRouteData(route) {
   if (route.name === "overview") { await loadRecent(); return; }
   if (route.name === "project") {
     await loadProjectDetail(route.id);
-    await Promise.all([loadProjectDeps(route.id), loadProjectImages(route.id)]);
+    const tasks = [loadProjectDeps(route.id), loadProjectImages(route.id)];
+    if (route.tab === "builds" || route.tab === "settings") tasks.push(loadProjectRefs(route.id));
+    await Promise.all(tasks);
     return;
   }
   if (route.name === "builds") { await loadAllBuilds(); return; }
@@ -1143,6 +1151,33 @@ async function loadProjectDeps(id, force = false) {
   state.deps[id] = entry;
   state.loadedAt.deps[id] = Date.now();
   return entry;
+}
+
+async function loadProjectRefs(id, force = false) {
+  const entry = state.projectRefs[id];
+  if (!force && entry && Date.now() - entry.at < 60000) return entry;
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/${id}/refs`);
+    const next = {
+      items: data.items || [],
+      tags: data.tags || [],
+      default_branch: data.default_branch || "",
+      error: "",
+      at: Date.now(),
+    };
+    state.projectRefs[id] = next;
+    return next;
+  } catch (err) {
+    const next = {
+      items: (entry && entry.items) || [],
+      tags: (entry && entry.tags) || [],
+      default_branch: (entry && entry.default_branch) || "",
+      error: err.message || "加载分支列表失败",
+      at: Date.now(),
+    };
+    state.projectRefs[id] = next;
+    return next;
+  }
 }
 
 async function loadRecent() {
@@ -1469,33 +1504,392 @@ function dockerScanHTML(projectId, project) {
     <div class="stack" style="margin-top:8px;gap:8px">${rows || `<p class="hint">未找到 Dockerfile。</p>`}</div>`;
 }
 
+function parseBuildArgsObject(raw) {
+  if (!raw) return {};
+  if (typeof raw === "string") {
+    try { raw = JSON.parse(raw); } catch { return {}; }
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!key) continue;
+    out[key] = value == null ? "" : String(value);
+  }
+  return out;
+}
+
+function parseJSONMaybe(raw) {
+  if (!raw) return null;
+  if (typeof raw === "object") return raw;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
+function parseVersionToken(raw) {
+  const value = String(raw == null ? "" : raw).trim();
+  const match = value.match(/^([vV]?)(\d+)\.(\d+)\.(\d+)(?:([.\-+_])([A-Za-z]+)([.\-_]?)(\d*)?)?$/);
+  if (!match) return null;
+  return {
+    prefix: match[1] || "",
+    major: Number(match[2]),
+    minor: Number(match[3]),
+    patch: Number(match[4]),
+    sep: match[5] || "",
+    pre: match[6] || "",
+    preSep: match[7] || "",
+    preNum: match[8] === undefined || match[8] === "" ? null : Number(match[8]),
+  };
+}
+
+function formatVersionToken(v) {
+  let out = `${v.prefix}${v.major}.${v.minor}.${v.patch}`;
+  if (v.pre) out += `${v.sep || "-"}${v.pre}${v.preSep}${v.preNum == null ? "" : String(v.preNum)}`;
+  return out;
+}
+
+function versionKey(value) {
+  return String(value == null ? "" : value).trim().toLowerCase().replace(/^v/, "");
+}
+
+function compareVersionTokens(a, b) {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  const aStable = !a.pre;
+  const bStable = !b.pre;
+  if (aStable !== bStable) return aStable ? 1 : -1;
+  if (a.pre !== b.pre) return a.pre.localeCompare(b.pre);
+  return (a.preNum || 0) - (b.preNum || 0);
+}
+
+function semverTagCandidates(tags, max = 5) {
+  const seen = new Set();
+  return (tags || [])
+    .map((tag) => ({ tag: String(tag || "").trim(), parsed: parseVersionToken(tag) }))
+    .filter((item) => item.tag && item.parsed)
+    .sort((a, b) => compareVersionTokens(b.parsed, a.parsed))
+    .filter((item) => {
+      const key = versionKey(item.tag);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .slice(0, max);
+}
+
+function buildHistoryVersions(detail, max = 4) {
+  const out = [];
+  const seen = new Set();
+  for (const build of (detail && detail.builds) || []) {
+    const picked = pickVersionArg(parseBuildArgsObject(build && build.build_args));
+    if (!picked.version) continue;
+    const key = versionKey(picked.version);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ value: picked.version, commit: String((build && build.commit_sha) || "").slice(0, 8) });
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+function versionSuggestions(raw) {
+  const base = parseVersionToken(raw);
+  if (!base) return [];
+  const out = [];
+  const add = (label, patch, minor, major, pre, preNum) => {
+    const value = formatVersionToken({
+      ...base,
+      major: major == null ? base.major : major,
+      minor: minor == null ? base.minor : minor,
+      patch: patch == null ? base.patch : patch,
+      pre: pre == null ? base.pre : pre,
+      preNum: preNum == null ? null : preNum,
+    });
+    if (value === String(raw).trim() || out.some((item) => item.value === value)) return;
+    out.push({ value, label });
+  };
+  if (!base.pre) {
+    add("补丁 +1（推荐）", base.patch + 1);
+    add("次版本 +1", 0, base.minor + 1);
+    add("主版本 +1", 0, 0, base.major + 1);
+  } else {
+    const nextPre = base.preNum == null ? 1 : base.preNum + 1;
+    add(`同版本下个 ${base.pre}（推荐）`, base.patch, null, null, null, nextPre);
+    add(`下一补丁首个 ${base.pre}`, base.patch + 1, null, null, null, 1);
+    add("转为正式版", base.patch, null, null, "", null);
+  }
+  return out;
+}
+
+function pickVersionArg(args) {
+  const obj = args || {};
+  const keys = Object.keys(obj);
+  const preferred = ["VERSION", "APP_VERSION", "IMAGE_VERSION", "BUILD_VERSION", "RELEASE"];
+  for (const name of preferred) {
+    const key = keys.find((item) => item.toUpperCase() === name);
+    if (key && String(obj[key] || "").trim()) return { key, version: String(obj[key]).trim() };
+  }
+  for (const key of keys) {
+    if (parseVersionToken(obj[key])) return { key, version: String(obj[key]).trim() };
+  }
+  return { key: "", version: "" };
+}
+
+function buildArgsStorageKey(projectId) {
+  return `fc.build-args.v1.${state.space ? state.space.id : "none"}.${projectId}`;
+}
+
+function readSavedBuildArgs(projectId) {
+  try {
+    const raw = localStorage.getItem(buildArgsStorageKey(projectId));
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw);
+    const rows = parsed && Array.isArray(parsed.args) ? parsed.args : Array.isArray(parsed) ? parsed : [];
+    return rows.map((row) => ({
+      key: String((row && row.key) || ""),
+      value: row && row.value != null ? String(row.value) : "",
+      enabled: !row || row.enabled !== false,
+    })).filter((row) => row.key.trim());
+  } catch {
+    return null;
+  }
+}
+
+function saveBuildArgs(projectId, rows) {
+  if (!state.space) return;
+  try {
+    const clean = (rows || []).filter((row) => String(row.key || "").trim() || String(row.value || "").trim());
+    localStorage.setItem(buildArgsStorageKey(projectId), JSON.stringify({ args: clean }));
+  } catch {
+    /* localStorage 不可用时静默降级为仅当前会话生效 */
+  }
+}
+
+function buildArgsFromHistory(detail) {
+  for (const build of (detail && detail.builds) || []) {
+    const obj = parseBuildArgsObject(build && build.build_args);
+    const rows = Object.keys(obj).map((key) => ({ key, value: obj[key], enabled: true }));
+    if (rows.length) return rows;
+  }
+  return [];
+}
+
+function buildDraftOf(projectId, detail) {
+  let draft = state.buildDrafts[projectId];
+  if (!draft) {
+    const saved = readSavedBuildArgs(projectId);
+    draft = {
+      ref: "",
+      args: saved !== null ? saved : buildArgsFromHistory(detail),
+    };
+    state.buildDrafts[projectId] = draft;
+  }
+  return draft;
+}
+
+function syncBuildDraftFromForm(form) {
+  const projectId = form.dataset.project;
+  const draft = buildDraftOf(projectId, detailOf(projectId));
+  const refInput = field(form, "ref");
+  draft.ref = refInput ? refInput.value.trim() : draft.ref || "";
+  const rows = [];
+  for (const row of form.querySelectorAll("[data-build-arg-row]")) {
+    const keyInput = row.querySelector("[data-build-arg-key]");
+    const valueInput = row.querySelector("[data-build-arg-value]");
+    const enabledInput = row.querySelector("[data-build-arg-enabled]");
+    rows.push({
+      key: keyInput ? keyInput.value : "",
+      value: valueInput ? valueInput.value : "",
+      enabled: enabledInput ? enabledInput.checked : true,
+    });
+  }
+  draft.args = rows;
+  saveBuildArgs(projectId, rows);
+  return draft;
+}
+
+function deployedVersionInfo(projectId, detail) {
+  const items = (((state.deps[projectId] && state.deps[projectId].items) || []).slice())
+    .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+  const dep = items.find((item) => item.status === "SUCCEEDED");
+  if (!dep) return { version: "", key: "", deployment: null, hasDeployment: items.length > 0 };
+  const img = projectImagesOf(projectId).find((item) => item.digest === dep.image_digest);
+  if (img) {
+    const build = ((detail && detail.builds) || []).find((item) => item.id === img.build_id);
+    const picked = pickVersionArg(parseBuildArgsObject(build && build.build_args));
+    if (picked.version) return { ...picked, deployment: dep };
+  }
+  const spec = parseJSONMaybe(dep.app_spec);
+  if (spec && Array.isArray(spec.env)) {
+    const env = spec.env.find((item) => ["APP_VERSION", "VERSION", "IMAGE_VERSION"].includes(String(item.name || "").toUpperCase()) && item.value);
+    if (env) return { version: String(env.value), key: env.name, deployment: dep };
+  }
+  return { version: "", key: "", deployment: dep };
+}
+
+function latestBuildVersion(detail) {
+  for (const build of (detail && detail.builds) || []) {
+    const picked = pickVersionArg(parseBuildArgsObject(build && build.build_args));
+    if (picked.version) return { ...picked, build };
+  }
+  return { key: "", version: "" };
+}
+
+function buildBranchField(projectId, detail, defaultRef) {
+  const entry = state.projectRefs[projectId];
+  const draft = state.buildDrafts[projectId];
+  const preferred = (draft && draft.ref) || defaultRef || "main";
+  const items = (entry && entry.items) || [];
+  const options = [];
+  const push = (ref, suffix = "") => {
+    if (ref && !options.some((item) => item.ref === ref)) options.push({ ref, label: `${ref}${suffix}` });
+  };
+  push(preferred, preferred === defaultRef ? "（项目默认）" : "");
+  push(defaultRef, "（项目默认）");
+  for (const item of items) push(item);
+  if (entry && !entry.error && items.length) {
+    return `<label class="field grow">分支<select name="ref" class="input">${options.map((item) => `<option value="${esc(item.ref)}" ${item.ref === preferred ? "selected" : ""}>${esc(item.label)}</option>`).join("")}</select><span class="hint">来自仓库分支列表，默认使用项目分支 <span class="mono">${esc(defaultRef)}</span></span></label>`;
+  }
+  const errorHint = entry && entry.error
+    ? `<span class="hint">分支列表加载失败（${esc(entry.error)}）；可手动输入 <button class="help-inline-link" type="button" data-action="refresh-project-refs" data-project="${projectId}">重试</button></span>`
+    : `<span class="hint">暂未获取到分支列表，可手动输入；默认 <span class="mono">${esc(defaultRef)}</span></span>`;
+  const listID = `build-refs-${projectId}`;
+  const datalist = items.length
+    ? `<datalist id="${esc(listID)}">${items.map((item) => `<option value="${esc(item)}"></option>`).join("")}</datalist>`
+    : "";
+  return `<label class="field grow">分支<input name="ref" class="input" value="${esc(preferred)}" list="${esc(listID)}" placeholder="${esc(defaultRef)}">${datalist}${errorHint}</label>`;
+}
+
+function buildArgRowsHTML(rows) {
+  if (!rows.length) {
+    return `<div class="hint">暂无构建参数；可从历史构建自动带入，或点击「添加参数」。</div>`;
+  }
+  return rows.map((row, index) => `<div class="build-arg-row ${row.enabled ? "" : "disabled"}" data-build-arg-row>
+      <input type="checkbox" class="build-arg-checkbox" data-build-arg-enabled ${row.enabled ? "checked" : ""} aria-label="本次构建启用该参数" title="本次构建是否传入该参数">
+      <input class="input build-arg-key" data-build-arg-key value="${esc(row.key)}" placeholder="参数名（如 VERSION）" aria-label="参数名">
+      <span class="build-arg-eq">=</span>
+      <input class="input build-arg-value" data-build-arg-value value="${esc(row.value)}" placeholder="参数值" aria-label="参数值">
+      <button class="icon-btn" type="button" data-action="remove-build-arg" data-index="${index}" aria-label="删除参数" title="删除参数">×</button>
+    </div>`).join("");
+}
+
+function buildVersionAdvisorHTML(projectId, detail) {
+  const deployed = deployedVersionInfo(projectId, detail);
+  const history = latestBuildVersion(detail);
+  const draft = state.buildDrafts[projectId];
+  const draftArgs = draft ? Object.fromEntries(draft.args.filter((row) => row.key.trim()).map((row) => [row.key.trim(), row.value])) : {};
+  const draftVersion = pickVersionArg(draftArgs);
+  const baseVersion = deployed.version || history.version || draftVersion.version || "";
+  const argKey = draftVersion.key || history.key || deployed.key || "VERSION";
+  const used = new Set();
+  if (baseVersion) used.add(versionKey(baseVersion));
+  const suggestions = versionSuggestions(baseVersion).filter((item) => !used.has(versionKey(item.value)));
+  suggestions.forEach((item) => used.add(versionKey(item.value)));
+  const tagRefs = (state.projectRefs[projectId] && state.projectRefs[projectId].tags) || [];
+  const tagItems = semverTagCandidates(tagRefs).filter((item) => !used.has(versionKey(item.tag)));
+  tagItems.forEach((item) => used.add(versionKey(item.tag)));
+  const historyItems = buildHistoryVersions(detail).filter((item) => !used.has(versionKey(item.value)));
+  if (!deployed.version && !history.version && !baseVersion && !tagItems.length && !historyItems.length) return "";
+  const current = deployed.version
+    ? `当前已部署：<b class="mono">${esc(deployed.version)}</b>${deployed.deployment ? ` · ${esc(fmtTime(deployed.deployment.created_at))}` : ""}`
+    : deployed.hasDeployment ? "已有部署记录，但未识别到版本号" : "尚未部署";
+  const basis = deployed.version ? "" : history.version ? "（基于最近构建版本）" : draftVersion.version ? "（基于当前参数值）" : "";
+  const chip = (value, label, primary = false) => `<button class="version-chip ${primary ? "primary" : ""}" type="button" data-action="fill-build-arg" data-arg-key="${esc(argKey)}" data-value="${esc(value)}"><b class="mono">${esc(value)}</b><span>${esc(label)}</span></button>`;
+  const groups = [
+    suggestions.length ? `<div class="version-group"><span class="version-group-title">推荐升级</span><div class="version-chips">${suggestions.map((item, index) => chip(item.value, item.label, index === 0)).join("")}</div></div>` : "",
+    tagItems.length ? `<div class="version-group"><span class="version-group-title">Git tag</span><div class="version-chips">${tagItems.map((item) => chip(item.tag, "仓库标签")).join("")}</div></div>` : "",
+    historyItems.length ? `<div class="version-group"><span class="version-group-title">最近构建版本</span><div class="version-chips">${historyItems.map((item) => chip(item.value, item.commit ? `commit ${item.commit}` : "历史构建")).join("")}</div></div>` : "",
+  ].filter(Boolean).join("");
+  return `<div class="version-advisor">
+    <div class="version-advisor-head"><b>版本建议</b><span class="hint">${current}${basis}${baseVersion ? ` · 基于 <span class="mono">${esc(baseVersion)}</span>` : ""} · 点击填入 <span class="mono">${esc(argKey)}</span></span></div>
+    ${groups || `<div class="hint">当前版本格式不是 x.y.z（如 1.2.3 / 1.2.3-beta.1），也未发现 semver 标签或历史版本，可直接编辑参数值。</div>`}
+  </div>`;
+}
+
 function projectBuildsTab(projectId, builds, project, detail) {
   const ls = listState(`pbuilds:${projectId}`);
   const { rows, total, ls: current } = paginate(builds, `pbuilds:${projectId}`);
-  const body = rows.map((build) => [
-    td(`<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.id)}</div>`),
-    td(esc(build.ref || "—"), "mono"),
-    td(badge(build.status)),
-    td(esc(fmtDuration(build.started_at || build.created_at, build.finished_at)), "col-optional"),
-    td(esc(fmtTime(build.created_at)), "col-optional"),
-    td(`<div class="actions"><a class="btn sm" href="#/builds/${build.id}">日志</a></div>`, "right"),
-  ]);
+  const body = rows.map((build) => {
+    const version = pickVersionArg(parseBuildArgsObject(build.build_args)).version;
+    return [
+      td(`<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.id)}</div>`),
+      td(esc(build.ref || "—"), "mono"),
+      td(version ? `<span class="mono">${esc(version)}</span>` : "—", "col-optional"),
+      td(badge(build.status)),
+      td(esc(fmtDuration(build.started_at || build.created_at, build.finished_at)), "col-optional"),
+      td(esc(fmtTime(build.created_at)), "col-optional"),
+      td(`<div class="actions"><a class="btn sm" href="#/builds/${build.id}">日志</a></div>`, "right"),
+    ];
+  });
+  const credKnown = can("credential.read");
+  const registries = credKnown ? registryCredentials() : [];
+  const boundRegistry = Boolean(project && project.registry_credential_id);
+  const boundCred = boundRegistry ? state.creds.find((cred) => cred.id === project.registry_credential_id) : null;
+  const registryReady = boundRegistry || registries.length > 0;
+  const canCreateCred = canAny(["credential.create_private", "credential.create_shared"]);
+  const registryDetail = !credKnown
+    ? (boundRegistry ? "项目已绑定镜像仓库凭证" : "无 credential.read 权限，无法确认或选择镜像仓库凭证")
+    : boundRegistry
+      ? `项目已绑定：${esc(boundCred ? `${credentialProviderLabel(boundCred)} · ${boundCred.fingerprint.slice(0, 10)}` : shortDigest(project.registry_credential_id, 12))}`
+      : registries.length
+        ? `项目未绑定；构建时可从 ${registries.length} 个可用凭证中选择`
+        : "还没有镜像仓库凭证；构建无法推送镜像";
+  const registryAction = registryReady
+    ? ""
+    : canCreateCred
+      ? `<button class="btn sm primary" type="button" data-action="credential-drawer" data-type="registry">创建镜像仓库凭证</button>`
+      : `<a class="btn sm" href="#/resources/credentials">查看凭证</a>`;
+  const statusReady = Boolean(project && project.status === "READY");
+  const statusDetail = statusReady
+    ? "项目已通过校验，可以触发构建"
+    : `项目当前状态 ${esc((project && project.status) || "未知")}，构建前需要重新校验仓库与 Dockerfile`;
+  const statusAction = statusReady
+    ? ""
+    : can("project.update")
+      ? `<button class="btn sm primary" type="button" data-action="validate-project" data-project="${projectId}">重新校验项目</button>`
+      : `<a class="btn sm" href="#/projects/${projectId}/settings">去项目设置</a>`;
+  let blocked = "";
+  if (!statusReady) blocked = "项目尚未通过校验，请先重新校验通过";
+  else if (!registryReady) blocked = credKnown ? "缺少镜像仓库凭证，先创建或绑定后再构建" : "无 credential.read 权限，且项目未绑定镜像仓库凭证";
+  const buildDisabled = blocked || (!can("build.trigger") ? permissionTip("build.trigger") : "");
+  const registryOptions = credKnown && registries.length
+    ? `<label class="field">镜像仓库凭证<select name="registry_credential_id" class="input">${registries.map((cred, index) => {
+        const selected = project && project.registry_credential_id ? project.registry_credential_id === cred.id : index === 0;
+        return `<option value="${cred.id}" ${selected ? "selected" : ""}>${esc(credentialProviderLabel(cred))} · ${esc(cred.fingerprint.slice(0, 10))}${project && project.registry_credential_id === cred.id ? "（项目默认）" : ""}</option>`;
+      }).join("")}</select></label>`
+    : "";
+  const draft = buildDraftOf(projectId, detail);
+  const defaultRef = (detail && detail.source_connection && detail.source_connection.default_branch) || (state.projectRefs[projectId] && state.projectRefs[projectId].default_branch) || "main";
   return `<div class="card">
-      <div class="card-head"><div><div class="card-title">触发构建</div><div class="card-sub">rootless BuildKit；可扫描多个 Dockerfile 并多选构建；构建参数逗号分隔 KEY=VALUE</div></div></div>
+      <div class="card-head"><div><div class="card-title">触发构建</div><div class="card-sub">rootless BuildKit；分支来自仓库默认与分支列表；构建参数按勾选传入并自动记住</div></div></div>
       <div class="card-body">
-        <form class="inline-form" data-form="build" data-project="${projectId}">
-          <label class="field grow">分支<input name="ref" class="input" placeholder="${esc((detail && detail.source_connection && detail.source_connection.default_branch) || "留空使用默认分支")}"></label>
-          <label class="field grow">构建参数<input name="args" class="input" placeholder="VERSION=1.0.0,DEBUG=false"></label>
-          <button class="btn" type="button" data-action="scan-dockerfiles" data-project="${projectId}" ${disabledAttr(can("project.read"), "project.read")}>扫描 Dockerfile</button>
-          <button class="btn primary" type="submit" ${disabledAttr(can("build.trigger"), "build.trigger")}>开始构建</button>
+        <div class="preflight-inline">
+          ${preflightRow(statusReady, "项目校验", statusDetail, statusAction)}
+          ${preflightRow(registryReady, "镜像仓库凭证", registryDetail, registryAction)}
+        </div>
+        <form class="build-form" data-form="build" data-project="${projectId}">
+          <div class="inline-form">
+            ${buildBranchField(projectId, detail, defaultRef)}
+            ${registryOptions}
+            <button class="btn" type="button" data-action="scan-dockerfiles" data-project="${projectId}" ${disabledAttr(can("project.read"), "project.read")}>扫描 Dockerfile</button>
+            <button class="btn primary" type="submit" ${buildDisabled ? `disabled title="${esc(buildDisabled)}"` : ""}>开始构建</button>
+          </div>
+          <div class="build-args-panel">
+            <div class="build-args-head">
+              <div><b>构建参数</b><span class="hint">勾选表示本次传给 Dockerfile ARG；修改会自动记住到当前浏览器</span></div>
+              <button class="btn sm" type="button" data-action="add-build-arg" data-project="${projectId}">+ 添加参数</button>
+            </div>
+            <div class="build-arg-rows">${buildArgRowsHTML(draft.args)}</div>
+          </div>
+          ${buildVersionAdvisorHTML(projectId, detail)}
         </form>
+        ${blocked ? `<p class="preflight-reason" role="note">构建暂不可用：${esc(blocked)}</p>` : ""}
         <div id="build-dockerfiles" data-project="${projectId}">${dockerScanHTML(projectId, project)}</div>
       </div>
     </div>
     <div class="card">
       <div class="card-head"><div><div class="card-title">构建历史</div><div class="card-sub">点击查看 SSE 日志与镜像产物</div></div><div class="right"><button class="btn sm" type="button" data-action="refresh">刷新</button></div></div>
       <div class="card-body tight">
-        ${table([th("构建"), th("分支"), th("状态"), th("耗时", "col-optional"), th("时间", "col-optional"), th("", "right")], body, "暂无构建记录。", current.dense)}
+        ${table([th("构建"), th("分支"), th("版本", "col-optional"), th("状态"), th("耗时", "col-optional"), th("时间", "col-optional"), th("", "right")], body, "暂无构建记录。", current.dense)}
         ${pager(`pbuilds:${projectId}`, total, current.page, current.size)}
       </div>
     </div>`;
@@ -1519,14 +1913,23 @@ function projectDepsTab(projectId, deps) {
 function projectSettingsTab(project, projectId, detail) {
   const sc = (detail && detail.source_connection) || {};
   const editable = can("project.update");
+  const refsEntry = state.projectRefs[project.id];
+  const branches = (refsEntry && refsEntry.items) || [];
+  const branchListID = `project-branches-${project.id}`;
+  const branchDatalist = branches.length
+    ? `<datalist id="${esc(branchListID)}">${branches.map((item) => `<option value="${esc(item)}"></option>`).join("")}</datalist>`
+    : "";
+  const branchHint = refsEntry && refsEntry.error
+    ? `<span class="hint">分支列表加载失败，可手动输入默认分支</span>`
+    : `<span class="hint">可从仓库分支列表选择；变更保存后会重新校验仓库</span>`;
   const targets = state.targets || [];
   const targetOptions = `<option value="">不绑定</option>` + targets.map((target) => `<option value="${target.id}" ${project.target_id === target.id ? "selected" : ""}>${esc(target.name)} · ${esc(target.namespace)}</option>`).join("");
   const registryOptions = `<option value="">不绑定（构建时选择）</option>` + registryCredentials().map((cred) => `<option value="${cred.id}" ${project.registry_credential_id === cred.id ? "selected" : ""}>${esc(credentialProviderLabel(cred))} · ${esc(cred.fingerprint.slice(0, 10))}</option>`).join("");
   const targetField = can("target.read")
-    ? `<label class="field">绑定目标<select name="target_id">${targetOptions}</select></label>`
+    ? `<label class="field">绑定目标<select name="target_id">${targetOptions}</select>${targets.length ? "" : `<span class="hint">还没有 Kubernetes target。${can("target.create") ? `<button class="help-inline-link" type="button" data-action="target-drawer" data-preset="${esc(project.name)}" data-project="${project.id}">添加并绑定 K8s 集群</button>` : "请让有权限的成员添加"}</span>`}</label>`
     : `<div class="field">绑定目标<div class="input">${esc(project.target_id || "未绑定")}</div></div>`;
   const registryField = can("credential.read")
-    ? `<label class="field">镜像仓库凭证<select name="registry_credential_id">${registryOptions}</select></label>`
+    ? `<label class="field">镜像仓库凭证<select name="registry_credential_id">${registryOptions}</select>${registryCredentials().length ? "" : `<span class="hint">还没有镜像仓库凭证。${canAny(["credential.create_private", "credential.create_shared"]) ? `<button class="help-inline-link" type="button" data-action="credential-drawer" data-type="registry">创建镜像仓库凭证</button>` : "请让有权限的成员创建"}</span>`}</label>`
     : `<div class="field">镜像仓库凭证<div class="input">${esc(project.registry_credential_id || "未绑定")}</div></div>`;
   return `<div class="card">
       <div class="card-head"><div><div class="card-title">项目设置</div><div class="card-sub">修改基础字段；变更分支或 Dockerfile 会重新校验仓库</div></div><div class="right"><span class="badge outline">${editable ? "可编辑" : "只读"}</span></div></div>
@@ -1535,7 +1938,7 @@ function projectSettingsTab(project, projectId, detail) {
         <form data-form="project-edit" data-project="${project.id}" class="stack-form">
           <div class="form-grid">
             <label class="field">项目名称<input name="name" value="${esc(project.name)}" required></label>
-            <label class="field">默认分支<input name="default_branch" value="${esc(sc.default_branch || "")}" placeholder="main"></label>
+            <label class="field">默认分支<input name="default_branch" value="${esc(sc.default_branch || "")}" list="${esc(branchListID)}" placeholder="main">${branchDatalist}${branchHint}</label>
             <label class="field">Dockerfile 路径<input name="dockerfile_path" value="${esc(project.dockerfile_path || "Dockerfile")}" placeholder="Dockerfile"></label>
             <label class="field">镜像仓库<input name="image_repository" value="${esc(project.image_repository || "")}" placeholder="namespace/app"></label>
             ${targetField}
@@ -1548,6 +1951,7 @@ function projectSettingsTab(project, projectId, detail) {
           </div>
           <div class="form-actions">
             <button class="btn primary" type="submit" ${editable ? "" : `disabled title="${esc(permissionTip("project.update"))}"`}>保存修改</button>
+            <button class="btn" type="button" data-action="validate-project" data-project="${project.id}" ${disabledAttr(can("project.update"), "project.update")}>重新校验项目</button>
             <button class="btn danger" type="button" disabled title="${esc(can("project.delete") ? "项目删除 API 尚未开放" : permissionTip("project.delete"))}">删除项目（未开放）</button>
           </div>
         </form>
@@ -1614,6 +2018,7 @@ function renderBuild(route) {
   const artifacts = data.artifacts || [];
   const timeline = data.timeline || [];
   const active = ["QUEUED", "BUILDING", "PUSHING"].includes(build.status);
+  const buildArgsText = Object.entries(parseBuildArgsObject(build.build_args)).map(([key, value]) => `${key}=${value}`).join(" · ");
   const artifactRows = artifacts.map((artifact) => [
     td(`<span class="mono">${esc(shortDigest(artifact.digest, 28))}</span>`),
     td(esc(artifact.registry || "—"), "col-optional"),
@@ -1631,11 +2036,11 @@ function renderBuild(route) {
       <span id="build-live" class="badge ${statusTone(build.status)}">${esc(build.status)}${build.error_code ? ` · ${esc(build.error_code)}` : ""}</span>
       <button class="btn" type="button" data-action="refresh">刷新</button>
       ${active ? `<button class="btn danger" type="button" data-action="cancel-build" data-id="${build.id}" ${disabledAttr(can("build.cancel"), "build.cancel")}>取消构建</button>` : ""}
-      ${project ? `<button class="btn" type="button" data-action="rebuild" data-project="${project.id}" data-ref="${esc(build.ref || "")}">重新构建</button>` : ""}
+      ${project ? `<button class="btn" type="button" data-action="rebuild" data-project="${project.id}" data-build="${build.id}" data-ref="${esc(build.ref || "")}" ${project.status !== "READY" ? `disabled title="项目尚未通过校验，请先重新校验"` : ""}>重新构建</button>` : ""}
       ${build.status === "SUCCEEDED" && project ? `<a class="btn primary" href="#/deploy?project=${project.id}&build=${build.id}">基于此构建部署</a>` : ""}
     `)}
     ${build.error_code ? errorNotice(build.error_code, build.error_detail || "构建失败", `
-      ${project ? `<button class="btn sm primary" type="button" data-action="rebuild" data-project="${project.id}" data-ref="${esc(build.ref || "")}">重新构建</button>` : ""}
+      ${project ? `<button class="btn sm primary" type="button" data-action="rebuild" data-project="${project.id}" data-build="${build.id}" data-ref="${esc(build.ref || "")}" ${project.status !== "READY" ? `disabled title="项目尚未通过校验，请先重新校验"` : ""}>重新构建</button>` : ""}
       ${project ? `<a class="btn sm" href="#/projects/${project.id}">返回项目</a>` : `<a class="btn sm" href="#/builds">返回构建列表</a>`}
       ${helpErrorButton(build.error_code)}`) : ""}
     <div class="stack">
@@ -1645,6 +2050,7 @@ function renderBuild(route) {
           <div class="meta-grid">
             <div class="meta-item"><div class="m-label">项目</div><div class="m-value">${esc(project ? project.name : "—")}</div></div>
             <div class="meta-item"><div class="m-label">分支 / Ref</div><div class="m-value">${esc(build.ref || "—")}</div></div>
+            <div class="meta-item"><div class="m-label">构建参数</div><div class="m-value mono-wrap">${esc(buildArgsText || "—")}</div></div>
             <div class="meta-item"><div class="m-label">提交</div><div class="m-value">${esc(build.commit_sha || "—")}</div></div>
             <div class="meta-item"><div class="m-label">Runner</div><div class="m-value">${esc(build.runner_id || "—")}</div></div>
             <div class="meta-item"><div class="m-label">快照大小</div><div class="m-value">${esc(fmtBytes(build.snapshot_bytes))}</div></div>
@@ -1862,11 +2268,11 @@ function renderWizard() {
 
   const footer = `<div class="wizard-footer">
       <span class="hint">步骤 ${wizard.step}/4 · ${esc(stepLabels[wizard.step - 1])}</span>
-      ${wizard.step === 4 && project && !project.target_id ? `<span class="preflight-reason" role="note">项目未绑定 K3s target，无法生成 DeployPlan；请返回第 1 步补齐。</span>` : ""}
+      ${wizard.step === 4 && project && !project.target_id ? `<span class="preflight-reason" role="note">项目未绑定 Kubernetes target，无法生成 DeployPlan；${state.targets.length ? `<a class="help-inline-link" href="#/projects/${project.id}/settings">去项目设置绑定</a>` : can("target.create") ? `<button class="help-inline-link" type="button" data-action="target-drawer" data-preset="${esc(project.name)}" data-project="${project.id}">添加并绑定 K8s 集群</button>` : "请返回第 1 步补齐"}。</span>` : ""}
       <div class="right">
         ${wizard.step > 1 ? `<button class="btn" type="button" data-action="wizard-prev">上一步</button>` : ""}
         ${wizard.step < 4 ? `<button class="btn primary" type="button" data-action="wizard-next">下一步</button>` : ""}
-        ${wizard.step === 4 && wizard.raw ? `<button class="btn" type="button" data-action="wizard-save">保存并重新校验</button><button class="btn primary" type="button" data-action="wizard-confirm" ${project && !project.target_id ? `disabled title="项目未绑定 K3s target"` : disabledAttr(can("deployment.confirm"), "deployment.confirm")}>确认并生成 DeployPlan</button>` : ""}
+        ${wizard.step === 4 && wizard.raw ? `<button class="btn" type="button" data-action="wizard-save">保存并重新校验</button><button class="btn primary" type="button" data-action="wizard-confirm" ${project && !project.target_id ? `disabled title="项目未绑定 Kubernetes target"` : disabledAttr(can("deployment.confirm"), "deployment.confirm")}>确认并生成 DeployPlan</button>` : ""}
         ${wizard.plan ? `<button id="deploy-plan-btn" class="btn primary" type="button" data-action="wizard-deploy" ${wizard.planState && wizard.planState.usable === false ? "disabled" : disabledAttr(can("deployment.create"), "deployment.create")}>确认并部署</button>` : ""}
       </div>
     </div>`;
@@ -1896,14 +2302,16 @@ function wizardPreflight(project) {
     : registries.length
       ? `构建时复用 ${registries.length} 个可用 registry 凭证`
       : credKnown ? "缺少 registry 凭证，构建无法推送镜像" : "无 credential.read 权限，无法确认镜像仓库凭证";
-  const targetAction = targetReady ? "" : can("target.create")
-    ? `<button class="btn sm" type="button" data-action="target-drawer" data-preset="${esc((project && project.name) || "demo-node")}">添加 K3s</button>`
-    : `<span class="tip" title="${esc(permissionTip("target.create"))}">需要 target.create</span>`;
+  const targetAction = targetReady ? "" : project && state.targets.length
+    ? `<a class="btn sm" href="#/projects/${project.id}/settings">绑定已有 target</a>`
+    : can("target.create")
+      ? `<button class="btn sm" type="button" data-action="target-drawer" data-preset="${esc((project && project.name) || "demo-node")}" ${project ? `data-project="${project.id}"` : ""}>添加 K8s 目标</button>`
+      : `<span class="tip" title="${esc(permissionTip("target.create"))}">需要 target.create</span>`;
   const registryAction = registryReady ? "" : canAny(["credential.create_private", "credential.create_shared"])
     ? `<button class="btn sm" type="button" data-action="credential-drawer" data-type="registry">创建镜像仓库凭证</button>`
     : `<span class="tip" title="${esc(permissionTip("credential.create_private"))}">需要 credential.create_*</span>`;
   return `<div class="preflight-inline">
-    ${preflightRow(targetReady, "K3s target", targetDetail, targetAction)}
+    ${preflightRow(targetReady, "Kubernetes target", targetDetail, targetAction)}
     ${preflightRow(registryReady, "Registry 凭证", registryDetail, registryAction)}
   </div>`;
 }
@@ -1915,8 +2323,12 @@ function wizardStepBasic(wizard, project, builds) {
     ? builds.map((build) => `<option value="${build.id}" ${build.id === wizard.buildId ? "selected" : ""}>${esc((build.commit_sha || build.id).slice(0, 8))} · ${esc(build.ref || "—")} · ${esc(fmtTime(build.created_at))}</option>`).join("")
     : `<option value="">暂无成功构建</option>`;
   const images = projectImagesOf(wizard.projectId);
+  const buildVersions = new Map(builds.map((build) => [build.id, pickVersionArg(parseBuildArgsObject(build.build_args)).version]));
   const imageOptions = images.length
-    ? images.map((img) => `<option value="${img.id}" ${img.id === wizard.artifactId ? "selected" : ""}>${esc(img.repository || "镜像")} · ${esc(img.dockerfile_path || "Dockerfile")} · ${esc(shortDigest(img.digest, 19))}${img.commit_sha ? ` · ${esc(img.commit_sha.slice(0, 8))}` : ""}</option>`).join("")
+    ? images.map((img) => {
+        const version = buildVersions.get(img.build_id);
+        return `<option value="${img.id}" ${img.id === wizard.artifactId ? "selected" : ""}>${esc(img.repository || "镜像")} · ${esc(img.dockerfile_path || "Dockerfile")} · ${esc(shortDigest(img.digest, 19))}${version ? ` · ${esc(version)}` : ""}${img.commit_sha ? ` · ${esc(img.commit_sha.slice(0, 8))}` : ""}</option>`;
+      }).join("")
     : `<option value="">暂无成功构建的镜像</option>`;
   const credKnown = can("credential.read");
   const registryReady = Boolean(project && project.registry_credential_id) || (credKnown && registryCredentials().length > 0);
@@ -1939,7 +2351,7 @@ function wizardStepBasic(wizard, project, builds) {
         <button class="btn primary" type="button" data-action="wizard-generate" ${generateReason ? `disabled title="${esc(generateReason)}"` : ""}>生成 AppSpec</button>
         ${wizard.artifact && wizard.artifact.digest ? `<span class="hint mono">digest ${esc(shortDigest(wizard.artifact.digest, 24))}</span>` : `<span class="hint">会重新读取只读快照并抽取证据</span>`}
       </div>
-      ${generateReason ? `<p class="preflight-reason" role="note">生成 AppSpec 暂不可用：${esc(generateReason)}</p>` : ""}
+      ${generateReason ? `<p class="preflight-reason" role="note">生成 AppSpec 暂不可用：${esc(generateReason)}${project && !wizard.buildId ? ` <a class="help-inline-link" href="#/projects/${project.id}/builds">去项目构建页触发构建</a>` : ""}</p>` : ""}
     </div>`;
   if (!spec) {
     return `${base}<div class="empty-inline">尚未生成 AppSpec。选择项目与成功构建后点击「生成 AppSpec」。</div>`;
@@ -2337,7 +2749,7 @@ function renderResources(route) {
   const head = pageHead("资源", "凭证加密存储；K8s 目标使用 namespace 级最小权限", `
     <button class="btn" type="button" data-action="refresh">刷新</button>
     ${tab === "targets"
-      ? (can("target.create") ? `<button class="btn primary" type="button" data-action="target-drawer">接入 K3s</button>` : `<span class="tip" title="${esc(permissionTip("target.create"))}">接入 K3s 需要 target.create</span>`)
+      ? (can("target.create") ? `<button class="btn primary" type="button" data-action="target-drawer">接入 Kubernetes 集群</button>` : `<span class="tip" title="${esc(permissionTip("target.create"))}">接入 Kubernetes 集群需要 target.create</span>`)
       : (canCreateCred ? `<button class="btn" type="button" data-action="credential-drawer">其他凭证类型</button><button class="btn primary" type="button" data-action="credential-wizard" data-provider="github">连接代码源</button>` : `<span class="tip" title="${esc(permissionTip("credential.create_private"))}">创建凭证需要 credential.create_private</span>`)}
   `);
   return `${head}${tabs}<div class="stack" data-tab-panel>${tab === "targets" ? renderTargets() : renderCredentials()}</div>`;
@@ -2485,7 +2897,7 @@ function renderTargets() {
     </div>`, "right"),
   ]);
   return `${state.errors.targets ? notice("err", esc(state.errors.targets)) : ""}
-    ${state.targets.length === 0 ? emptyState("还没有 K8s 目标", "部署需要至少一个 target；namespace、配额与域名有推荐值，保存后可自检权限。", can("target.create") ? `<button class="btn primary" type="button" data-action="target-drawer" data-preset="demo-node">添加 K3s 目标</button>` : `<span class="tip" title="${esc(permissionTip("target.create"))}">添加 K3s 目标需要 target.create</span>`) : ""}
+    ${state.targets.length === 0 ? emptyState("还没有 K8s 目标", "部署需要至少一个 target；namespace、配额与域名有推荐值，保存后可自检权限。", can("target.create") ? `<button class="btn primary" type="button" data-action="target-drawer" data-preset="demo-node">添加 Kubernetes 目标</button>` : `<span class="tip" title="${esc(permissionTip("target.create"))}">添加 Kubernetes 目标需要 target.create</span>`) : ""}
     ${state.targets.length === 0 ? "" : `<div class="card">
       <div class="card-head">
         <div><div class="card-title">K8s 目标</div><div class="card-sub">只接受 namespace 级 SA token 或 kubeconfig；拒绝 cluster-admin</div></div>
@@ -3697,21 +4109,21 @@ function openCredentialRotate(id) {
     <button class="btn primary" type="submit" form="drawer-form">确认轮换</button>`);
 }
 
-function openTargetDrawer(preset = "") {
+function openTargetDrawer(preset = "", projectID = "") {
   const namespace = preset || "demo-node";
   const name = preset || "dev";
-  openDrawer("接入 K3s", "只接受 namespace 级 SA token 或 kubeconfig；推荐值可直接保存", `
+  openDrawer("接入 Kubernetes 集群", "支持 K3s 与标准 K8s：使用 namespace 级 SA token 或 kubeconfig；推荐值可直接保存", `
     <div class="rec-panel">
       <div class="rec-row"><b>Namespace</b><span>${esc(namespace)} <span class="hint">来自项目名</span></span></div>
       <div class="rec-row"><b>配额</b><span>Small · 1 vCPU / 1 GiB <span class="hint">空间默认</span></span></div>
-      <div class="rec-row"><b>IngressClass</b><span>traefik <span class="hint">集群默认</span></span></div>
+      <div class="rec-row"><b>IngressClass</b><span>traefik <span class="hint">K3s 默认；标准 K8s 可改为 nginx 等</span></span></div>
       <div class="rec-row"><b>域名后缀</b><span>example.com <span class="hint">示例，请换成你的域名</span></span></div>
     </div>
-    <form id="drawer-form" data-form="target" class="stack-form">
+    <form id="drawer-form" data-form="target" data-project="${esc(projectID)}" class="stack-form">
       <div class="form-grid">
         <label class="field">名称<input name="name" value="${esc(name)}" placeholder="dev" required></label>
         <label class="field">Namespace<span class="tip" title="项目部署的隔离空间，默认与项目名一致；配额限制 CPU / 内存上限。">?</span><input name="namespace" value="${esc(namespace)}" placeholder="demo-node" required></label>
-        <label class="field">IngressClass<input name="ingress_class" value="traefik"></label>
+        <label class="field">IngressClass<input name="ingress_class" placeholder="traefik（K3s 默认）/ nginx"><span class="hint">留空默认 traefik；标准 K8s 按实际 IngressClass 修改</span></label>
         <label class="field">Base Domain<input name="base_domain" placeholder="example.com"></label>
         <label class="field wide">认证方式<select name="auth_type" data-auth-type>
           <option value="sa_token">ServiceAccount token</option>
@@ -3855,9 +4267,28 @@ async function submitProjectEdit(form) {
   await api(`/spaces/${state.space.id}/projects/${projectId}`, { method: "PATCH", body });
   toast("项目设置已更新", "ok");
   state.loadedAt.details[projectId] = 0;
+  delete state.projectRefs[projectId];
+  if (state.buildDrafts[projectId]) state.buildDrafts[projectId].ref = "";
   await loadBase();
   await Promise.all([loadProjectDetail(projectId, true), loadProjectImages(projectId, true)]);
   renderCurrent();
+}
+
+async function validateProject(button) {
+  const projectId = button.dataset.project;
+  setBusy(button, true);
+  try {
+    await api(`/spaces/${state.space.id}/projects/${projectId}/validate`, { method: "POST", body: {} });
+    toast("项目校验通过，已可构建", "ok");
+  } catch (err) {
+    showApiError(err);
+  } finally {
+    state.loadedAt.details[projectId] = 0;
+    await loadBase();
+    await loadProjectDetail(projectId, true).catch(() => {});
+    setBusy(button, false);
+    renderCurrent();
+  }
 }
 
 function providerFormRequest(provider, form) {
@@ -4028,7 +4459,7 @@ async function submitTarget(form) {
   const auth = type === "kubeconfig"
     ? { auth_type: "kubeconfig", kubeconfig: form.kubeconfig.value }
     : { auth_type: "sa_token", api_server: form.api_server.value.trim(), token: form.token.value.trim(), ca_cert_pem: form.ca.value.trim() };
-  await api(`/spaces/${state.space.id}/targets`, {
+  const created = await api(`/spaces/${state.space.id}/targets`, {
     method: "POST",
     body: {
       name: form.name.value.trim(),
@@ -4038,9 +4469,20 @@ async function submitTarget(form) {
       auth,
     },
   });
+  const projectID = form.dataset.project || "";
+  let bound = false;
+  if (projectID && created && created.id && can("project.update")) {
+    try {
+      await api(`/spaces/${state.space.id}/projects/${projectID}`, { method: "PATCH", body: { target_id: created.id } });
+      state.loadedAt.details[projectID] = 0;
+      bound = true;
+    } catch (err) {
+      showApiError(err);
+    }
+  }
   bumpFlowClicks();
   closeDrawer();
-  toast("K8s 目标已创建", "ok");
+  toast(bound ? "K8s 目标已创建并绑定到项目" : "K8s 目标已创建", "ok");
   await loadBase();
   renderCurrent();
 }
@@ -4222,7 +4664,40 @@ async function deleteDemo(id) {
 
 async function submitBuild(form) {
   const projectId = form.dataset.project;
-  const body = { ref: form.ref.value.trim(), build_args: parseArgs(form.args.value) };
+  const project = projectOf(projectId);
+  if (project && project.status !== "READY") {
+    toast("项目尚未通过校验，请先重新校验项目", "warn");
+    return;
+  }
+  const draft = syncBuildDraftFromForm(form);
+  const refInput = field(form, "ref");
+  const ref = (refInput ? refInput.value.trim() : "") || draft.ref || "";
+  const buildArgs = {};
+  for (const row of draft.args) {
+    const key = String(row.key || "").trim();
+    if (!row.enabled || !key) continue;
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(key)) {
+      toast(`构建参数名不合法：${key}`, "warn");
+      return;
+    }
+    if (String(row.value || "").length > 4096) {
+      toast(`构建参数值过长：${key}`, "warn");
+      return;
+    }
+    buildArgs[key] = String(row.value || "");
+  }
+  if (Object.keys(buildArgs).length > 50) {
+    toast("构建参数最多 50 个", "warn");
+    return;
+  }
+  const body = { ref, build_args: buildArgs };
+  const registryInput = field(form, "registry_credential_id");
+  if (registryInput && registryInput.value) body.registry_credential_id = registryInput.value;
+  if (!body.registry_credential_id && !(project && project.registry_credential_id)) {
+    toast("构建前需要镜像仓库凭证，先创建一个", "warn");
+    openCredentialDrawer("registry");
+    return;
+  }
   const scan = state.dockerScan && state.dockerScan.projectId === projectId ? state.dockerScan : null;
   if (scan) {
     const paths = scan.items.filter((item) => scan.selected.includes(item));
@@ -4232,6 +4707,7 @@ async function submitBuild(form) {
   toast(data.deduplicated ? "命中幂等键，复用已有构建" : "构建已触发", "ok");
   state.dockerScan = null;
   state.loadedAt.details[projectId] = 0;
+  if (state.buildDrafts[projectId]) state.buildDrafts[projectId].ref = "";
   navigate(`#/builds/${data.build.id}`);
 }
 
@@ -4261,16 +4737,68 @@ async function scanDockerfiles(button) {
   }
 }
 
-function parseArgs(raw) {
-  const out = {};
-  for (const pair of raw.split(",")) {
-    const item = pair.trim();
-    if (!item) continue;
-    const index = item.indexOf("=");
-    if (index <= 0) continue;
-    out[item.slice(0, index).trim()] = item.slice(index + 1).trim();
+async function refreshProjectRefs(button) {
+  const projectId = button.dataset.project;
+  setBusy(button, true);
+  try {
+    const entry = await loadProjectRefs(projectId, true);
+    if (entry.error) toast(entry.error, "err");
+    else toast("分支列表已更新", "ok");
+  } finally {
+    setBusy(button, false);
+    renderCurrent();
   }
-  return out;
+}
+
+function addBuildArg(button) {
+  const form = button.closest('[data-form="build"]') || $('[data-form="build"]');
+  if (!form) return;
+  const projectId = form.dataset.project;
+  const draft = syncBuildDraftFromForm(form);
+  if (draft.args.length >= 50) {
+    toast("构建参数最多 50 个", "warn");
+    return;
+  }
+  draft.args.push({ key: "", value: "", enabled: true });
+  saveBuildArgs(projectId, draft.args);
+  renderCurrent();
+  const inputs = $$('[data-build-arg-key]');
+  if (inputs.length) inputs[inputs.length - 1].focus();
+}
+
+function removeBuildArg(button) {
+  const form = button.closest('[data-form="build"]') || $('[data-form="build"]');
+  if (!form) return;
+  const projectId = form.dataset.project;
+  const draft = syncBuildDraftFromForm(form);
+  const index = Number(button.dataset.index);
+  if (!Number.isInteger(index) || index < 0 || index >= draft.args.length) return;
+  draft.args.splice(index, 1);
+  saveBuildArgs(projectId, draft.args);
+  renderCurrent();
+}
+
+function fillBuildArg(button) {
+  const form = $('[data-form="build"]');
+  if (!form) return;
+  const projectId = form.dataset.project;
+  const draft = syncBuildDraftFromForm(form);
+  const key = (button.dataset.argKey || "VERSION").trim() || "VERSION";
+  const value = button.dataset.value || "";
+  let row = draft.args.find((item) => item.key.trim().toLowerCase() === key.toLowerCase());
+  if (!row) {
+    if (draft.args.length >= 50) {
+      toast("构建参数最多 50 个", "warn");
+      return;
+    }
+    row = { key, value: "", enabled: true };
+    draft.args.push(row);
+  }
+  row.key = row.key.trim() || key;
+  row.value = value;
+  row.enabled = true;
+  saveBuildArgs(projectId, draft.args);
+  renderCurrent();
 }
 
 const ROLE_DESCRIPTIONS = {
@@ -4798,8 +5326,8 @@ async function wizardConfirm(button) {
   const wizardProject = projectOf(wizard.projectId);
   if (wizardProject && !wizardProject.target_id) {
     wizard.step = 1;
-    wizard.error = "部署前置检查未通过：项目未绑定 K3s target，请先补齐再确认。";
-    toast("项目未绑定 K3s target，无法生成 DeployPlan", "err");
+    wizard.error = "部署前置检查未通过：项目未绑定 Kubernetes target，请先补齐再确认。";
+    toast("项目未绑定 Kubernetes target，无法生成 DeployPlan", "err");
     renderCurrent();
     return;
   }
@@ -4898,11 +5426,30 @@ async function cancelBuild(id) {
   }
 }
 
-async function rebuild(projectId, ref) {
+async function rebuild(projectId, ref, buildID = "") {
+  const project = projectOf(projectId);
+  if (project && project.status !== "READY") {
+    toast("项目尚未通过校验，请先在项目页重新校验", "warn");
+    return;
+  }
+  const registryID = (project && project.registry_credential_id) || (registryCredentials()[0] && registryCredentials()[0].id) || "";
+  if (!registryID) {
+    toast("构建前需要镜像仓库凭证，先创建一个", "warn");
+    openCredentialDrawer("registry");
+    return;
+  }
+  let buildArgs = {};
+  if (buildID) {
+    const detail = detailOf(projectId);
+    const projectBuild = ((detail && detail.builds) || []).find((item) => item.id === buildID);
+    const loaded = state.buildData && state.buildData.data && state.buildData.data.build;
+    const source = projectBuild || (loaded && loaded.id === buildID ? loaded : null);
+    buildArgs = parseBuildArgsObject(source && source.build_args);
+  }
   try {
     const data = await api(`/spaces/${state.space.id}/projects/${projectId}/builds`, {
       method: "POST",
-      body: { ref: ref || "", build_args: {} },
+      body: { ref: ref || "", registry_credential_id: registryID, build_args: buildArgs },
     });
     toast(data.deduplicated ? "命中幂等键，复用已有构建" : "构建已触发", "ok");
     state.loadedAt.details[projectId] = 0;
@@ -5044,6 +5591,8 @@ async function refreshCurrent() {
     } else if (current.name === "project") {
       await loadProjectDetail(current.id, true);
       await loadProjectDeps(current.id, true);
+      await loadProjectImages(current.id, true);
+      if (current.tab === "builds" || current.tab === "settings") await loadProjectRefs(current.id, true);
     } else if (current.name === "builds") {
       await loadAllBuilds(true);
     } else if (current.name === "build") {
@@ -5134,11 +5683,16 @@ async function handleAction(action, element) {
     }
     case "project-drawer": openProjectDrawer(); break;
     case "project-detect": await detectProject(element); break;
+    case "validate-project": await validateProject(element); break;
     case "project-recommend": recommendProjectForm(); break;
     case "credential-drawer": openCredentialDrawer(element.dataset.type || ""); break;
     case "rotate-credential": openCredentialRotate(element.dataset.id); break;
     case "scan-dockerfiles": await scanDockerfiles(element); break;
-    case "target-drawer": openTargetDrawer(element.dataset.preset || ""); break;
+    case "refresh-project-refs": await refreshProjectRefs(element); break;
+    case "add-build-arg": addBuildArg(element); break;
+    case "remove-build-arg": removeBuildArg(element); break;
+    case "fill-build-arg": fillBuildArg(element); break;
+    case "target-drawer": openTargetDrawer(element.dataset.preset || "", element.dataset.project || ""); break;
     case "close-drawer": closeDrawer(); break;
     case "close-modal": closeModal(); break;
     case "deploy-new": navigate(element.dataset.project ? `#/deploy?project=${element.dataset.project}` : "#/deploy"); break;
@@ -5153,7 +5707,7 @@ async function handleAction(action, element) {
     case "wizard-confirm": await wizardConfirm(element); break;
     case "wizard-deploy": await wizardDeploy(element); break;
     case "cancel-build": await cancelBuild(element.dataset.id); break;
-    case "rebuild": await rebuild(element.dataset.project, element.dataset.ref); break;
+    case "rebuild": await rebuild(element.dataset.project, element.dataset.ref, element.dataset.build || ""); break;
     case "rollback": await previewRollback(element.dataset.id); break;
     case "do-rollback": await applyRollback(element.dataset.id); break;
     case "revoke-credential": confirmRevoke(element.dataset.id); break;
@@ -5237,6 +5791,8 @@ function onInput(event) {
     const slot = $("#cred-test-slot");
     if (slot) slot.innerHTML = "";
   }
+  const buildForm = element.closest && element.closest('[data-form="build"]');
+  if (buildForm) syncBuildDraftFromForm(buildForm);
   if (element.matches("[data-filter]")) {
     const path = element.dataset.filter;
     setFilterValue(path, element.value);
@@ -5256,6 +5812,19 @@ async function onChange(event) {
     state.credentialTest = null;
     const slot = $("#cred-test-slot");
     if (slot) slot.innerHTML = "";
+  }
+  const buildForm = element.closest && element.closest('[data-form="build"]');
+  if (buildForm) {
+    if (element.name === "ref" && state.dockerScan && state.dockerScan.projectId === buildForm.dataset.project) {
+      state.dockerScan = null;
+      const slot = $("#build-dockerfiles");
+      if (slot) slot.innerHTML = "";
+    }
+    if (element.matches("[data-build-arg-enabled]")) {
+      const row = element.closest("[data-build-arg-row]");
+      if (row) row.classList.toggle("disabled", !element.checked);
+    }
+    syncBuildDraftFromForm(buildForm);
   }
   if (element.id === "space-select") {
     const space = state.spaces.find((item) => item.id === element.value);
@@ -5595,6 +6164,8 @@ async function logout() {
   state.details = {};
   state.deps = {};
   state.projectImages = {};
+  state.projectRefs = {};
+  state.buildDrafts = {};
   state.dockerScan = null;
   state.buildData = null;
   state.deployment = null;

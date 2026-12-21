@@ -102,6 +102,8 @@ func TestGitHubProvider(t *testing.T) {
 		switch {
 		case r.URL.Path == "/repos/acme/app/branches":
 			_, _ = io.WriteString(w, `[{"name":"main"},{"name":"release/1.0"}]`)
+		case r.URL.Path == "/repos/acme/app/tags":
+			_, _ = io.WriteString(w, `[{"name":"v1.1.2"},{"name":"v1.1.1"}]`)
 		case strings.HasPrefix(r.URL.Path, "/repos/acme/app/commits/"):
 			_, _ = io.WriteString(w, `{"sha":"abc123def456"}`)
 		case strings.HasPrefix(r.URL.Path, "/repos/acme/app/contents/"):
@@ -129,6 +131,14 @@ func TestGitHubProvider(t *testing.T) {
 	refs, err := p.ListRefs(context.Background())
 	if err != nil || len(refs) != 2 || refs[0] != "main" {
 		t.Fatalf("refs = %v err=%v", refs, err)
+	}
+	tagLister, ok := p.(TagLister)
+	if !ok {
+		t.Fatal("provider does not implement TagLister")
+	}
+	tags, err := tagLister.ListTags(context.Background())
+	if err != nil || len(tags) != 2 || tags[0] != "v1.1.2" {
+		t.Fatalf("tags = %v err=%v", tags, err)
 	}
 	commit, err := p.ResolveRef(context.Background(), "release/1.0")
 	if err != nil || commit != "abc123def456" {
@@ -200,6 +210,8 @@ func TestGitLabProvider(t *testing.T) {
 		switch {
 		case strings.HasSuffix(escaped, "/repository/branches"):
 			_, _ = io.WriteString(w, `[{"name":"main"}]`)
+		case strings.HasSuffix(escaped, "/repository/tags"):
+			_, _ = io.WriteString(w, `[{"name":"v2.0.0"}]`)
 		case strings.Contains(escaped, "/repository/commits/"):
 			_, _ = io.WriteString(w, `{"id":"fe9876"}`)
 		case strings.Contains(escaped, "/repository/files/"):
@@ -224,6 +236,14 @@ func TestGitLabProvider(t *testing.T) {
 	refs, err := p.ListRefs(context.Background())
 	if err != nil || len(refs) != 1 || refs[0] != "main" {
 		t.Fatalf("refs = %v err=%v", refs, err)
+	}
+	tagLister, ok := p.(TagLister)
+	if !ok {
+		t.Fatal("provider does not implement TagLister")
+	}
+	tags, err := tagLister.ListTags(context.Background())
+	if err != nil || len(tags) != 1 || tags[0] != "v2.0.0" {
+		t.Fatalf("tags = %v err=%v", tags, err)
 	}
 	if commit, err := p.ResolveRef(context.Background(), "main"); err != nil || commit != "fe9876" {
 		t.Fatalf("commit = %q err=%v", commit, err)

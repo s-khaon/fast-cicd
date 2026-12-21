@@ -4,9 +4,9 @@
 
 ## 前置条件
 
-- 已有 K3s ≥ v1.27（或兼容的 Kubernetes），`kubectl` 可访问
+- 已有 Kubernetes ≥ v1.27（K3s 为默认验证路径，标准 K8s 同样可用），`kubectl` 可访问
 - `helm` ≥ 3.14（kustomize 方式不需要）
-- 默认 StorageClass（K3s 自带 `local-path`）与 IngressClass `traefik`
+- 默认 StorageClass（K3s 自带 `local-path`；标准 K8s 按集群配置）与 IngressClass `traefik`（可按集群修改）
 - 一个 Harbor 或兼容 OCI Distribution 的镜像仓库（构建产物需要推送）
 - 一个可解析的域名（示例统一使用 `fast-cicd.example.com`）
 - 有状态应用请先建 PVC：在目标 namespace 创建并确认 `Bound`，平台只引用、不创建/删除

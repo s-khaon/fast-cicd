@@ -579,7 +579,7 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !hasTarget {
-		writeError(w, r, http.StatusUnprocessableEntity, model.ErrNoTarget, "项目尚未绑定 K3s target")
+		writeError(w, r, http.StatusUnprocessableEntity, model.ErrNoTarget, "项目尚未绑定 Kubernetes target")
 		return
 	}
 	if v := strings.TrimSpace(req.TargetID); v != "" && v != target.ID.String() {

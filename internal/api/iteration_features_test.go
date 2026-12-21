@@ -278,6 +278,7 @@ func TestProjectUpdateTargetAndRegistry(t *testing.T) {
 func TestDockerfilesScan(t *testing.T) {
 	provider := &stubProvider{
 		refs:        []string{"main", "dev"},
+		tags:        []string{"v1.2.4", "v1.2.3"},
 		commit:      "0123456789abcdef0123456789abcdef01234567",
 		found:       true,
 		snapshot:    []byte("fake-tar-stream"),
@@ -321,6 +322,25 @@ func TestDockerfilesScan(t *testing.T) {
 	}
 	if resp.Ref != "main" {
 		t.Fatalf("default ref = %q", resp.Ref)
+	}
+
+	// refs 接口同时返回分支与标签，供构建页选择分支与版本候选。
+	refsURL := "/api/v1/spaces/" + spaceID.String() + "/projects/" + project.ID.String() + "/refs"
+	rec = doRequest(t, h, http.MethodGet, refsURL, nil, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list refs = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var refsResp struct {
+		Items         []string `json:"items"`
+		DefaultBranch string   `json:"default_branch"`
+		Tags          []string `json:"tags"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &refsResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(refsResp.Items) != 2 || refsResp.Items[0] != "main" || refsResp.DefaultBranch != "main" ||
+		len(refsResp.Tags) != 2 || refsResp.Tags[0] != "v1.2.4" {
+		t.Fatalf("refs response = %+v", refsResp)
 	}
 }
 

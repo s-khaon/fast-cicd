@@ -188,6 +188,20 @@ func (s *sshProvider) ListRefs(ctx context.Context) ([]string, error) {
 	return refs, nil
 }
 
+func (s *sshProvider) ListTags(ctx context.Context) ([]string, error) {
+	out, err := s.run(ctx, fmt.Sprintf("git -C %s for-each-ref --sort=-creatordate --format='%%(refname:short)' refs/tags", shellQuote(s.path)))
+	if err != nil {
+		return nil, sshCommandError(err, "读取 git 标签")
+	}
+	tags := []string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			tags = append(tags, line)
+		}
+	}
+	return tags, nil
+}
+
 func (s *sshProvider) ResolveRef(ctx context.Context, ref string) (string, error) {
 	out, err := s.run(ctx, fmt.Sprintf("git -C %s rev-parse --verify %s^{commit}", shellQuote(s.path), shellQuote(ref)))
 	if err != nil {

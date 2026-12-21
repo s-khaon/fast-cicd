@@ -132,6 +132,27 @@ func (g *gitlabProvider) ListRefs(ctx context.Context) ([]string, error) {
 	return refs, nil
 }
 
+func (g *gitlabProvider) ListTags(ctx context.Context) ([]string, error) {
+	resp, err := g.do(ctx, "/projects/"+g.repo+"/repository/tags?per_page=100")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var tags []struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&tags); err != nil {
+		return nil, NewError(CodeUnreachable, "解析 GitLab 标签失败")
+	}
+	out := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		if tag.Name != "" {
+			out = append(out, tag.Name)
+		}
+	}
+	return out, nil
+}
+
 func (g *gitlabProvider) ResolveRef(ctx context.Context, ref string) (string, error) {
 	resp, err := g.do(ctx, "/projects/"+g.repo+"/repository/commits/"+url.PathEscape(ref))
 	if err != nil {

@@ -215,6 +215,27 @@ func (g *githubProvider) ListRefs(ctx context.Context) ([]string, error) {
 	return refs, nil
 }
 
+func (g *githubProvider) ListTags(ctx context.Context) ([]string, error) {
+	resp, err := g.do(ctx, "/repos/"+g.repo+"/tags?per_page=100", "application/vnd.github+json")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var tags []struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&tags); err != nil {
+		return nil, NewError(CodeUnreachable, "解析 GitHub 标签失败")
+	}
+	out := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		if tag.Name != "" {
+			out = append(out, tag.Name)
+		}
+	}
+	return out, nil
+}
+
 func (g *githubProvider) ResolveRef(ctx context.Context, ref string) (string, error) {
 	resp, err := g.do(ctx, "/repos/"+g.repo+"/commits/"+url.PathEscape(ref), "application/vnd.github+json")
 	if err != nil {

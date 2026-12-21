@@ -1,6 +1,6 @@
 # 部署与回滚（M3）
 
-本文说明 M3 的部署执行链路：预检、server-side apply、rollout/readiness、Pod 状态与日志、revision 记录、自动/手动回滚，以及没有真实 K3s 时的 dry-run 与本地验证方式。
+本文说明 M3 的部署执行链路：预检、server-side apply、rollout/readiness、Pod 状态与日志、revision 记录、自动/手动回滚，以及没有真实 Kubernetes 集群时的 dry-run 与本地验证方式。
 
 ## 状态机
 
@@ -109,7 +109,7 @@ fast-cicd deploy-check \
 - CLI 只读取 kubeconfig 文件（≤1MiB），不写入数据库、不打印内容；代码与文档中不保存任何真实 kubeconfig 或密钥。
 - 输出为 JSON：`dry_run`、`preflight`、`app`、`namespace`，`--apply` 时附加 `rollout`。
 
-## 真实 K3s 验证清单（待用户提供 kubeconfig）
+## 真实 Kubernetes 验证清单（待用户提供 kubeconfig）
 
 1. 在目标 namespace 创建 namespace 级 SA/Role（示例见 `docs/security.md`），登记为 target 并通过权限自检。
 2. 构建并推送镜像，生成 AppSpec、确认得到 DeployPlan，点击部署。

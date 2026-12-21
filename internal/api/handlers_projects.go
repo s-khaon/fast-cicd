@@ -591,7 +591,16 @@ func (s *Server) handleProjectRefs(w http.ResponseWriter, r *http.Request) {
 		s.writeSourceError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": refs, "default_branch": sc.DefaultBranch})
+	tags := []string{}
+	if lister, ok := provider.(source.TagLister); ok {
+		if items, tagErr := lister.ListTags(r.Context()); tagErr == nil {
+			tags = items
+		}
+	}
+	if len(tags) > 100 {
+		tags = tags[:100]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": refs, "default_branch": sc.DefaultBranch, "tags": tags})
 }
 
 func slugify(name string) string {

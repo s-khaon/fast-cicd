@@ -107,6 +107,11 @@ type DockerfileLister interface {
 	ListDockerfiles(ctx context.Context, ref string) ([]string, error)
 }
 
+// TagLister 是可选能力：列出仓库标签，用于构建版本候选。
+type TagLister interface {
+	ListTags(ctx context.Context) ([]string, error)
+}
+
 func isDockerfileName(name string) bool {
 	return name == "Dockerfile" || strings.HasPrefix(name, "Dockerfile.") || strings.HasSuffix(name, ".Dockerfile")
 }

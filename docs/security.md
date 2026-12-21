@@ -2,7 +2,7 @@
 
 ## 信任边界
 
-- 平台安装在用户已有的 K3s 中，**不安装、不升级、不修复集群**。
+- 平台安装在用户已有的 Kubernetes 集群中（K3s 或标准 K8s），**不安装、不升级、不修复集群**。
 - 平台控制面只在自己的 namespace 内持有只读 Role，不使用 ClusterRole/ClusterRoleBinding。
 - 平台访问用户集群时，只使用用户上传的 namespace 级凭证；凭证经加密后落库。
 - 构建 Runner 与控制面分离，不挂载宿主机 `docker.sock`，不使用 `privileged`/`hostPath`/`hostNetwork`。
@@ -179,7 +179,7 @@ helm upgrade fast-cicd deploy/helm/fast-cicd -n fast-cicd --reuse-values \
 
 > 数据模型说明：方案第 5 章 credential.type 列出 `git/gitlab/ssh/kubeconfig/registry`。M0 为实现「优先 SA token」增加了 `sa_token` 子类型（与 `kubeconfig` 同属集群凭证）；`state_transition` 为方案 2.1 要求的补充表，因此 M0 共 15 张表；后续版本新增 `invitation` 表用于成员邀请。
 
-## K3s 权限自检
+## Kubernetes 权限自检
 
 ### 接受的凭证
 

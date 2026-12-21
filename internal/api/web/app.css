@@ -644,4 +644,34 @@ body[data-route="deploy"] .toasts { bottom: 84px; }
 @media (max-width: 480px) {
   .perm-items { grid-template-columns: 1fr; }
 }
+/* 构建参数编辑与版本建议 */
+.build-form { display: flex; flex-direction: column; gap: 14px; }
+.build-args-panel { border: 1px solid var(--line); border-radius: 10px; background: #fbfcff; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.build-args-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.build-args-head > div { display: flex; flex-direction: column; gap: 2px; }
+.build-args-head b { font-size: 12px; color: var(--ink); }
+.build-arg-rows { display: flex; flex-direction: column; gap: 7px; }
+.build-arg-row { display: flex; align-items: center; gap: 8px; }
+.build-arg-row.disabled { opacity: .55; }
+.build-arg-checkbox { flex: none; }
+.build-arg-key { max-width: 240px; font-family: var(--mono); font-size: 12px; }
+.build-arg-eq { color: var(--faint); font-family: var(--mono); }
+.build-arg-value { flex: 1; min-width: 120px; font-family: var(--mono); font-size: 12px; }
+.build-arg-row .icon-btn { flex: none; }
+.version-advisor { border: 1px solid #dbe3f5; border-radius: 10px; background: #f8faff; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.version-advisor-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.version-advisor-head b { font-size: 12px; color: var(--ink); }
+.version-group { display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap; }
+.version-group-title { flex: none; font-size: 11px; color: #64748b; padding-top: 9px; min-width: 72px; }
+.version-chips { display: flex; gap: 7px; flex-wrap: wrap; flex: 1; }
+.version-chip { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 6px 10px; border: 1px solid #dbe2ee; border-radius: 8px; background: #fff; cursor: pointer; font-size: 11px; color: #475569; text-align: left; }
+.version-chip b { font-size: 12px; color: var(--ink); }
+.version-chip:hover { border-color: #a5b4fc; }
+.version-chip.primary { border-color: #a5b4fc; background: #eef2ff; color: #4338ca; }
+.version-chip.primary b { color: #3730a3; }
+@media (max-width: 599px) {
+  .build-arg-row { flex-wrap: wrap; }
+  .build-arg-key { max-width: none; flex: 1 1 140px; }
+  .build-arg-value { flex: 1 1 140px; }
+}
 [hidden] { display: none !important; }
