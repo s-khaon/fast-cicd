@@ -5,6 +5,40 @@
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-21
+
+把默认安装链路、数据完整性约束与运维加固带上发布版。
+
+### Added
+
+- **默认安装链路对齐公开 GHCR**：chart `image.repository` / `runner.image.repository` 默认指向 `ghcr.io/s-khaon/fast-cicd` 与 `ghcr.io/s-khaon/fast-cicd-runner`，kustomize、README、quickstart、install-k3s、release-checklist 与 `examples/helm` 同步；自建仓库（如腾讯云 CCR）仍用 `--set image.repository` / `runner.image.repository` 覆盖。
+- **发布门禁**：`release.yml` 新增 `verify` job（gofmt/vet/build/test、gitleaks、helm lint/template、node --check、kustomize、`scripts/release-check.sh`），所有发布 job 均 `needs: verify`；镜像同时推送公开 GHCR 与 CCR；`ci.yml` 覆盖 `main` 与 `feature` 的 push；`scripts/release-check.sh` 增加默认镜像、chart OCI 路径、门禁与 `cookieSecure` 的防漂移断言。
+- **数据完整性**（`0011_data_integrity.sql`）：`membership` 的 owner 唯一索引改绑权威列 `role_id`，回填并修复历史多 owner、`role`/`role_id` 不一致与 `space.owner_user_id` 不一致；`project.app_name` 由项目决定并在空间内唯一；`audit_event`/`state_transition` 的空间与用户外键改为 `NO ACTION`；触发器保证 `role` 文本与 `role_id` 双写一致。
+- **运维加固**（`0012_ops_hardening.sql`）：构建/部署租约过期重领与 claim 上限、残留 `DEPLOYING` 回收、自升级 reconciler 使用 Lease 选主、bootstrap 管理员与个人空间幂等并加唯一索引。
+- **控制面出站代理**（`internal/netproxy`）：GitHub/GitLab/AI/SMTP 支持 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`；源码项目创建、校验、构建快照与 SSH 统一走白名单。
+- **出站安全**（`internal/netguard`）：默认只允许公网 HTTPS 默认端口，白名单 `host:port`/CIDR 才放宽私网、HTTP 与非默认端口，始终拒绝环回/链路本地/元数据/组播/未指定地址；解析后校验并在拨号时重新解析以防 DNS rebinding，不跟随重定向；已保存凭证只使用库内地址，凭证测试按用户 + IP 限流；`clientIP` 默认忽略 `X-Forwarded-For`，只有 `RemoteAddr` 命中可信代理时才从右向左解析；登录按 IP + 邮箱双维度失败计数与锁定（429 + `Retry-After`）。
+- **指标**：新增 `/metrics`（队列、构建/部署状态与失败错误码、DB up、HTTP 路由模板），chart 增加可选 metrics 端口与 Prometheus 注解、默认关闭的 ServiceMonitor。
+- **HA 基线**：`replicaCount>1` 自动渲染 PDB（`minAvailable: 1`）、软反亲和与 topologySpread；Runner Deployment 增加 `/healthz`、`/readyz` 探针与 health 端口；自升级 dispatch Role 增加 Lease `get/create/update`。
+- **备份与保留**：chart 新增可选 `backup` CronJob 与 pre-upgrade hook（`pg_dump` 到独立 PVC，UTC 时间戳、sha256、`pg_restore --list` 校验、保留期清理）；新增 `GET /api/v1/spaces/{sid}/audit/export` CSV（`audit.read`、90 天/50000 行上限、转义与防公式注入）；新增 `fast-cicd maintenance` 清理 `audit_event`/`build_log`，系统配置新增 `retention.audit_days` / `retention.build_log_days`。
+- **文档**：新增 `docs/upgrade-rollback.md`（备份校验、升级、停写 → 恢复数据库 → `helm rollback`、内外置 PG 与恢复演练）；补充指标告警、多副本边界、租约回收与两套代理说明。
+
+### Fixed
+
+- **应用名归属项目**：新建项目写入 `app_name`，AppSpec 生成强制使用项目应用名，PATCH/确认时拒绝改写（`APP_NAME_IMMUTABLE`），回滚清单同样以项目应用名为准。
+- **部署串行与冲突语义**：改为 `CreateDeploymentFromPlan`，在 `(target_id, namespace)` 的 `pg_try_advisory_lock` 内原子占用 plan、拒绝进行中的部署、计算 revision 并落库；`DEPLOY_IN_PROGRESS` / `DEPLOY_BUSY` / `PLAN_USED` / `APP_NAME_MISMATCH` 返回 409 而非 500。
+- **构建幂等键**：改为稳定 JSON hash，覆盖 `build_args`、registry、repository、registry 凭证与 build secret id；同 commit 参数变化会新建构建，参数相同才复用。
+- **owner 转让**：先降旧 owner 为 `admin`、再升新 owner，并先行校验新 owner 是空间成员，同事务内更新 `space.owner_user_id`。
+- **控制台首次部署**：`#/start` 与部署向导第 1 步展示 K3s target / registry 凭证状态，缺失时给出内联入口与可见原因并禁用「去部署」/构建入口；构建与部署错误按真实错误码补齐「这是什么 / 怎么解决」与下一步；邀请与添加成员默认选中 `member`，owner 不出现在可邀请角色中；资源页按 `credential.read` / `target.read` 过滤 Tab，跨项目列表缺 `project.read` 时给出降级说明。
+- **UI 可读性**：权限提示改为自适应小药丸，`.toasts` 设 `pointer-events: none` 并上移，不再遮挡吸底「确认并部署」；表头只生成单个 `th[scope=col]`；390 顶栏收纳 health/version，弹层补焦点陷阱、`aria-current` 与焦点恢复，`--faint` 对比度提高到接近 AA。
+
+### Notes
+
+- 升级前请先备份数据库。`0011`/`0012` 为单向迁移，`helm rollback` 不会撤销已执行的数据修复；完整步骤见 `docs/upgrade-rollback.md`。
+- `0011` 以 `space.owner_user_id` 为权威：同一空间其他 owner 成员会降为 `admin`，非成员的 `owner_user_id` 会补成 owner；`project.app_name` 存在重复或非法值时迁移显式失败，需人工确认后再升级。
+- `0011` 之后删除仍有审计记录的空间或用户会被数据库拒绝（外键 `NO ACTION`）。
+- 默认安装从公开 GHCR 拉取；若 `fast-cicd`、`fast-cicd-runner`、`charts` 三个 package 不是 public，匿名拉取会 401。
+- 备份 CronJob 只备份数据库，不备份 `fast-cicd-app` Secret（含主密钥），Secret 需单独保存。
+
 ## [0.1.9] - 2026-12-20
 
 把完整空间 RBAC、自定义角色、UI 权限门禁与已有 PVC 引用带上控制台。
@@ -175,7 +209,8 @@
 - 图标全部为内联 SVG；无新增图片资源。
 - 未修改任何 API、数据模型、迁移或部署/回滚逻辑。
 
-[Unreleased]: https://github.com/s-khaon/fast-cicd/compare/v0.1.9...HEAD
+[Unreleased]: https://github.com/s-khaon/fast-cicd/compare/v0.1.10...HEAD
+[0.1.10]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.10
 [0.1.9]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.9
 [0.1.8]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.8
 [0.1.7]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.7
