@@ -3594,7 +3594,7 @@ function openCredentialWizard(provider = "github", generated = null) {
         <label class="field">known_hosts 条目<span class="tip" title="必填。用 ssh-keyscan git.example.com 获取；平台会校验主机指纹，拒绝跳过校验。">?</span>
           <textarea name="known_hosts" rows="2" placeholder="git.example.com ssh-ed25519 AAAA..."></textarea>
         </label>
-        ${saved ? `<input type="hidden" name="private_key" value="">` : `<label class="field">私钥（只写不读）<textarea name="private_key" rows="6" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></label>`}
+        ${saved ? `<input type="hidden" name="private_key" value="">` : `<label class="field">私钥（只写不读）<textarea name="private_key" rows="6" placeholder="粘贴 SSH 私钥（OpenSSH / PEM）"></textarea></label>`}
         <label class="field">可见性
           ${visibilitySelect()}
           ${saved ? `<span class="secret-note">密钥已保存；测试通过后可直接关闭。</span>` : ""}
@@ -3671,7 +3671,7 @@ function openCredentialRotate(id) {
   } else if (type === "ssh") {
     fields = `<label class="field">用户名<input name="username" value="git" placeholder="git" required></label>
       <label class="field">known_hosts<textarea name="known_hosts" rows="2" placeholder="git.example.com ssh-ed25519 AAAA..."></textarea></label>
-      <label class="field">新的私钥（只写不读）<textarea name="private_key" rows="6" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" required></textarea></label>`;
+      <label class="field">新的私钥（只写不读）<textarea name="private_key" rows="6" placeholder="粘贴 SSH 私钥（OpenSSH / PEM）" required></textarea></label>`;
   } else if (type === "kubeconfig") {
     fields = `<label class="field">新的 kubeconfig<textarea name="kubeconfig" rows="8" required></textarea></label>`;
   } else if (type === "sa_token") {
