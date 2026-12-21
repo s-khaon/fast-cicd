@@ -188,7 +188,7 @@ PVC/Job 名称以 `kubectl -n "$NS" get pvc,cronjob` 实际输出为准。
 
 ```bash
 helm upgrade "$RELEASE" oci://ghcr.io/s-khaon/charts/fast-cicd \
-  --version 0.1.10 -n "$NS" --reuse-values \
+  --version 0.1.11 -n "$NS" --reuse-values \
   --wait --timeout 15m
 ```
 

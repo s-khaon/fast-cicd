@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-21
+
 ### Added
 
 - **凭证轮换与项目编辑**：新增 `PATCH /api/v1/spaces/{sid}/credentials/{cid}` 全量轮换凭证内容（重新加密、刷新指纹、写 `credential.rotate` 审计，shared 需 `credential.update_shared`，private 仅 owner 且需 `credential.update_own`）；新增 `PATCH /api/v1/spaces/{sid}/projects/{pid}` 编辑项目名称、Dockerfile 路径、镜像仓库、默认分支、target 与镜像仓库凭证，Dockerfile/分支变化会重新校验源码并更新就绪状态，校验失败返回 422 且不落库。
@@ -216,7 +218,8 @@
 - 图标全部为内联 SVG；无新增图片资源。
 - 未修改任何 API、数据模型、迁移或部署/回滚逻辑。
 
-[Unreleased]: https://github.com/s-khaon/fast-cicd/compare/v0.1.10...HEAD
+[Unreleased]: https://github.com/s-khaon/fast-cicd/compare/v0.1.11...HEAD
+[0.1.11]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.11
 [0.1.10]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.10
 [0.1.9]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.9
 [0.1.8]: https://github.com/s-khaon/fast-cicd/releases/tag/v0.1.8

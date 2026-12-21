@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-# fast-cicd v0.1.10 默认 values。所有密钥为空时由 Helm 首次安装生成并复用。
+# fast-cicd v0.1.11 默认 values。所有密钥为空时由 Helm 首次安装生成并复用。
 
 image:
   # 公开 GHCR 默认值，安装与拉取无需凭证；包必须为 public（见 docs/release-checklist.md）。
   # 自建镜像仓库（如腾讯云 CCR）显式覆盖：--set image.repository=<registry>/<repo>。
   repository: ghcr.io/s-khaon/fast-cicd
-  # 留空时默认 v<appVersion>（当前为 v0.1.10，与 release 流水线推送的 vX.Y.Z 一致）；
+  # 留空时默认 v<appVersion>（当前为 v0.1.11，与 release 流水线推送的 vX.Y.Z 一致）；
   # 使用自建仓库或指定版本时显式覆盖：repository=<registry>/<repo>、tag=<version>。
   tag: ""
   pullPolicy: IfNotPresent
@@ -231,7 +231,7 @@ runner:
   image:
     # 与控制面同一公开 GHCR 命名空间；自建仓库用 --set runner.image.repository=<registry>/<repo> 覆盖。
     repository: ghcr.io/s-khaon/fast-cicd-runner
-    # 留空时与 image.tag 一致：v<appVersion>（当前 v0.1.10）；自定义仓库/tag 时显式覆盖。
+    # 留空时与 image.tag 一致：v<appVersion>（当前 v0.1.11）；自定义仓库/tag 时显式覆盖。
     tag: ""
     pullPolicy: IfNotPresent
   replicas: 1

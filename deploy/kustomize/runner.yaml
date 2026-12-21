@@ -35,7 +35,7 @@ spec:
           type: Unconfined
       containers:
         - name: runner
-          image: ghcr.io/s-khaon/fast-cicd-runner:v0.1.10
+          image: ghcr.io/s-khaon/fast-cicd-runner:v0.1.11
           command: ["/fast-cicd-runner"]
           ports:
             - name: health
