@@ -244,6 +244,8 @@ runner:
   env:
     httpProxy: ""
     httpsProxy: ""
+    # 仅 socks5 场景需要；HTTP(S) 代理通常足够。
+    allProxy: ""
     noProxy: "localhost,127.0.0.1,.svc,.cluster.local"
   # 受限网络下的镜像源，例：docker.io: ["https://mirror.example.com"]
   mirrors: {}

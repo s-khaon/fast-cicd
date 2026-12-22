@@ -90,6 +90,12 @@ spec:
               value: {{ .Values.runner.env.noProxy | quote }}
             - name: no_proxy
               value: {{ .Values.runner.env.noProxy | quote }}
+            {{- with .Values.runner.env.allProxy }}
+            - name: ALL_PROXY
+              value: {{ . | quote }}
+            - name: all_proxy
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.runner.buildkitdBin }}
             - name: FAST_CICD_BUILDKITD_BIN
               value: {{ . | quote }}

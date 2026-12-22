@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-22
+
+### Added
+
+- **构建代理支持 `ALL_PROXY`**：`runner.env.allProxy` 渲染为 `ALL_PROXY/all_proxy`，并注入 buildkitd 与每个 `RUN` 步骤，覆盖需要 socks5 的下载场景；与 `httpProxy/httpsProxy` 互为补充，registry 主机仍自动加入 `NO_PROXY`。
+
 ## [0.1.14] - 2026-12-22
 
 ### Fixed

@@ -39,6 +39,7 @@ type Config struct {
 	// 注入 buildkitd 与每个 RUN 步骤，用于 npm/pip/go 等依赖下载。
 	BuildProxyHTTP    string
 	BuildProxyHTTPS   string
+	BuildProxyAll     string
 	BuildProxyNoProxy string
 	// BuildkitRoot 是 buildkitd 的状态目录（通常挂 PVC），用于跨任务复用层缓存；
 	// 为空时每个任务使用工作目录下的临时目录，缓存随任务结束丢失。
@@ -438,6 +439,9 @@ func (a *Agent) startBuildkit(ctx context.Context, ws string, task *Task, sink *
 	if a.cfg.BuildProxyHTTPS != "" {
 		env = append(env, "HTTPS_PROXY="+a.cfg.BuildProxyHTTPS, "https_proxy="+a.cfg.BuildProxyHTTPS)
 	}
+	if a.cfg.BuildProxyAll != "" {
+		env = append(env, "ALL_PROXY="+a.cfg.BuildProxyAll, "all_proxy="+a.cfg.BuildProxyAll)
+	}
 	cmd.Env = env
 	cmd.Stdout = sink
 	cmd.Stderr = sink
@@ -694,7 +698,8 @@ func valuesOf(m map[string]string) []string {
 func (c Config) proxyBuildArgs(registry string) []string {
 	httpProxy := firstNonEmpty(c.BuildProxyHTTP, os.Getenv("HTTP_PROXY"), os.Getenv("http_proxy"))
 	httpsProxy := firstNonEmpty(c.BuildProxyHTTPS, os.Getenv("HTTPS_PROXY"), os.Getenv("https_proxy"))
-	if httpProxy == "" && httpsProxy == "" {
+	allProxy := firstNonEmpty(c.BuildProxyAll, os.Getenv("ALL_PROXY"), os.Getenv("all_proxy"))
+	if httpProxy == "" && httpsProxy == "" && allProxy == "" {
 		return nil
 	}
 	noProxy := c.BuildProxyNoProxy
@@ -711,6 +716,8 @@ func (c Config) proxyBuildArgs(registry string) []string {
 	add("http_proxy", httpProxy)
 	add("HTTPS_PROXY", httpsProxy)
 	add("https_proxy", httpsProxy)
+	add("ALL_PROXY", allProxy)
+	add("all_proxy", allProxy)
 	merged := mergeNoProxy(noProxy, registry)
 	add("NO_PROXY", merged)
 	add("no_proxy", merged)

@@ -18,7 +18,7 @@ import (
 )
 
 var (
-	version = "0.1.14"
+	version = "0.1.15"
 	commit  = "dev"
 )
 
@@ -43,6 +43,7 @@ func main() {
 		RegistryMirrors:   parseMirrors(os.Getenv("FAST_CICD_REGISTRY_MIRRORS")),
 		BuildProxyHTTP:    strings.TrimSpace(os.Getenv("FAST_CICD_BUILD_PROXY_HTTP")),
 		BuildProxyHTTPS:   strings.TrimSpace(os.Getenv("FAST_CICD_BUILD_PROXY_HTTPS")),
+		BuildProxyAll:     strings.TrimSpace(os.Getenv("FAST_CICD_BUILD_PROXY_ALL")),
 		BuildProxyNoProxy: strings.TrimSpace(os.Getenv("FAST_CICD_BUILD_PROXY_NO_PROXY")),
 		BuildkitRoot:      strings.TrimSpace(os.Getenv("FAST_CICD_BUILDKIT_ROOT")),
 		RegistryCache:     envBool("FAST_CICD_BUILD_REGISTRY_CACHE"),
