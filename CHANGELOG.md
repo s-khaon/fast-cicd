@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+## [0.1.17] - 2026-12-22
+
+### Changed
+
+- **构建产物 digest 以 buildctl metadata 为准**：推送成功后直接采用 BuildKit 输出的权威 digest，只有 metadata 为空时才回读仓库，避免多一次网络往返及其引发的误判。
+
 ## [0.1.16] - 2026-12-22
 
 ### Fixed

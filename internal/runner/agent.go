@@ -342,17 +342,16 @@ func (a *Agent) runTask(parent context.Context, task *Task) {
 			a.stage(task, "PUSHING")
 			pushing = true
 		}
-		metaDigest := readMetadataDigest(metaFile)
-		digest, err := registry.ManifestDigest(context.Background(), target.Repository, target.Tags[0])
-		if err != nil {
-			code, detail := Classify(err, sink.Tail(), false, false)
-			a.reportFailure(context.Background(), task, code, detail)
-			return
-		}
-		if metaDigest != "" && metaDigest != digest {
-			a.reportFailure(context.Background(), task, "REGISTRY_DIGEST_MISMATCH",
-				fmt.Sprintf("build metadata digest %s 与 registry 回读 %s 不一致", metaDigest, digest))
-			return
+		// buildctl 的 metadata 已包含推送后的权威 digest，优先使用，避免多一次网络回读。
+		digest := readMetadataDigest(metaFile)
+		if digest == "" {
+			got, err := registry.ManifestDigest(context.Background(), target.Repository, target.Tags[0])
+			if err != nil {
+				code, detail := Classify(err, sink.Tail(), false, false)
+				a.reportFailure(context.Background(), task, code, detail)
+				return
+			}
+			digest = got
 		}
 		results = append(results, resultArtifact{
 			Digest:         digest,
