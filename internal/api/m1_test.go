@@ -761,6 +761,72 @@ func TestM1BuildRejectsCredentialWithoutUse(t *testing.T) {
 	}
 }
 
+func TestM1BuildTimeoutPrecedence(t *testing.T) {
+	st := newM1Store()
+	provider := &stubProvider{refs: []string{"main"}, commit: "abc1234", found: true}
+	srv, token, spaceID := newM1Server(t, st, provider)
+	h := srv.Handler()
+	gitCred := createCredential(t, h, token, spaceID, map[string]any{
+		"type":    "gitlab",
+		"payload": map[string]string{"token": "pat"},
+	})
+	regCred := createCredential(t, h, token, spaceID, map[string]any{
+		"type":    "registry",
+		"payload": map[string]string{"registry": "harbor.example.com", "username": "robot", "password": "pw"},
+	})
+	projectTimeout := 1500
+	project := model.Project{
+		ID:                   uuid.New(),
+		SpaceID:              spaceID,
+		Name:                 "demo",
+		SourceKind:           model.SourceGitLab,
+		RepoRef:              "group/app",
+		DockerfilePath:       "Dockerfile",
+		SourceCredentialID:   &gitCred.ID,
+		RegistryCredentialID: &regCred.ID,
+		BuildTimeoutSeconds:  &projectTimeout,
+		Status:               model.ProjectReady,
+	}
+	st.projects[project.ID] = project
+	st.sources[project.ID] = model.SourceConnection{ProjectID: project.ID, Kind: model.SourceGitLab, DefaultBranch: "main"}
+
+	createBuild := func(t *testing.T, body map[string]any) int {
+		t.Helper()
+		rec := doRequest(t, h, http.MethodPost,
+			"/api/v1/spaces/"+spaceID.String()+"/projects/"+project.ID.String()+"/builds", body, token)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Build model.Build `json:"build"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		var cfg model.BuildConfig
+		if err := json.Unmarshal(st.builds[resp.Build.ID].ConfigJSON, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		return cfg.TimeoutSeconds
+	}
+
+	// 项目级超时优先于全局兜底（settings 默认 runtime.build_timeout 为 40m）。
+	if got := createBuild(t, map[string]any{"ref": "main"}); got != projectTimeout {
+		t.Fatalf("project timeout = %d, want %d", got, projectTimeout)
+	}
+	// 单次请求覆盖项目级。
+	if got := createBuild(t, map[string]any{"ref": "main", "timeout_seconds": 900, "build_args": map[string]string{"A": "1"}}); got != 900 {
+		t.Fatalf("request timeout = %d, want 900", got)
+	}
+	// 项目未设置时回退全局 40m。
+	p := st.projects[project.ID]
+	p.BuildTimeoutSeconds = nil
+	st.projects[project.ID] = p
+	if got := createBuild(t, map[string]any{"ref": "main", "build_args": map[string]string{"A": "2"}}); got != 2400 {
+		t.Fatalf("global fallback = %d, want 2400", got)
+	}
+}
+
 func TestM1ClaimsAreSerialized(t *testing.T) {
 	st := newM1Store()
 	srv, token, spaceID := newM1Server(t, st, &stubProvider{refs: []string{"main"}, commit: "abc1234", found: true})
