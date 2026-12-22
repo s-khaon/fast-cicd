@@ -196,6 +196,11 @@ func Validate(in ValidationInput) ValidationResult {
 		if !envNamePattern.MatchString(env.Name) {
 			add(field, "ENV_NAME_INVALID", "环境变量名非法", SeverityError)
 		}
+		// Kubernetes 不会展开 ${VAR}，写进 Pod 会变成字面量并破坏运行时（例如 PATH）。
+		if strings.Contains(env.Value, "${") {
+			add(field+".value", "ENV_VALUE_NOT_EXPANDED",
+				"环境变量值不支持 ${VAR} 展开，请填写具体值或留空", SeverityError)
+		}
 	}
 
 	// 9. strategy 只允许 RollingUpdate / Recreate。

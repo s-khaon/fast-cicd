@@ -516,3 +516,47 @@ func itoa(v int) string {
 	}
 	return string(digits[pos:])
 }
+
+// TestBaselineSkipsReservedRuntimeEnv 防止把 .env.example 里的 PATH/HOME 写进 Pod：
+// PATH=/opt/venv/bin:${PATH} 不会被 Kubernetes 展开，容器会找不到 sh。
+func TestBaselineSkipsReservedRuntimeEnv(t *testing.T) {
+	baseline := BuildBaseline(Facts{
+		AppName:         "app",
+		ImageRepository: "team/app",
+		ImageDigest:     testDigest,
+		EnvExample: map[string]string{
+			"PATH":    "/opt/venv/bin:${PATH}",
+			"HOME":    "/app",
+			"APP_ENV": "production",
+		},
+	})
+	for _, env := range baseline.Spec.Env {
+		if reservedRuntimeEnv[env.Name] {
+			t.Fatalf("reserved env %s should be skipped", env.Name)
+		}
+	}
+	if len(baseline.Spec.Env) != 1 || baseline.Spec.Env[0].Name != "APP_ENV" {
+		t.Fatalf("env = %+v", baseline.Spec.Env)
+	}
+}
+
+// TestValidateRejectsShellExpansion 校验 ${VAR} 字面量会在 apply 后被拒绝，而不是运行时才崩。
+func TestValidateRejectsShellExpansion(t *testing.T) {
+	spec := AppSpec{
+		SchemaVersion: SchemaVersion,
+		App:           AppInfo{Name: "app"},
+		Image:         ImageSpec{Repository: "team/app", Digest: testDigest},
+		Ports:         []Port{{ContainerPort: 8080}},
+		Env:           []EnvVar{{Name: "PATH", Value: "/opt/venv/bin:${PATH}"}},
+	}
+	validation := Validate(ValidationInput{Spec: spec, RawJSON: mustJSON(spec)})
+	found := false
+	for _, issue := range validation.Issues {
+		if issue.Code == "ENV_VALUE_NOT_EXPANDED" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("issues = %+v", validation.Issues)
+	}
+}

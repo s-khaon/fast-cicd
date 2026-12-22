@@ -182,11 +182,17 @@ func portsFromInts(ports []int) []Port {
 	return out
 }
 
+// reservedRuntimeEnv 由镜像或容器运行时提供，写进 Pod 会覆盖镜像默认值：
+// 例如 PATH=/opt/venv/bin:${PATH} 里的 ${PATH} 不会被 Kubernetes 展开，容器会找不到 sh。
+var reservedRuntimeEnv = map[string]bool{
+	"PATH": true, "HOME": true, "HOSTNAME": true, "PWD": true, "SHELL": true, "USER": true, "TMPDIR": true,
+}
+
 func deriveEnv(f Facts, ev Evidence) []EnvVar {
 	merged := map[string]FieldMeta{}
 	values := map[string]string{}
 	add := func(key, value, source string, confidence float64, origin string) {
-		if key == "" {
+		if key == "" || reservedRuntimeEnv[strings.ToUpper(key)] {
 			return
 		}
 		if _, exists := merged[key]; exists {

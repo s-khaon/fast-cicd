@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+## [0.1.20] - 2026-12-22
+
+### Fixed
+
+- **`.env.example` 里的 PATH 被打进 Pod 导致容器起不来**：`PATH=/opt/venv/bin:${PATH}` 在 Kubernetes 中不会展开，覆盖镜像默认 PATH 后连 `sh` 都找不到（`StartError`）；生成 spec 时跳过 `PATH/HOME/HOSTNAME/PWD/SHELL/USER/TMPDIR` 等运行时保留变量。
+- **spec 校验新增 `${VAR}` 检查**：环境变量值含 `${` 时直接报 `ENV_VALUE_NOT_EXPANDED`，避免部署后才暴露为容器启动失败。
+
 ## [0.1.19] - 2026-12-22
 
 ### Fixed
