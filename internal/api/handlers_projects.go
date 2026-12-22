@@ -648,3 +648,14 @@ func projectAppName(project model.Project) string {
 	}
 	return slugify(project.Name)
 }
+
+// artifactImageRef 返回渲染清单用的完整镜像地址。
+// artifact.Repository 只存仓库路径，缺少 registry 主机名会被 kubelet 当成 docker.io。
+func artifactImageRef(artifact model.ImageArtifact) string {
+	repository := strings.Trim(strings.TrimSpace(artifact.Repository), "/")
+	registry := strings.Trim(strings.TrimSpace(artifact.Registry), "/")
+	if registry == "" || strings.HasPrefix(repository, registry+"/") {
+		return repository
+	}
+	return registry + "/" + repository
+}

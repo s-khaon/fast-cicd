@@ -106,7 +106,7 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 		BaseDomain:      baseDomain,
 		TargetNamespace: namespace,
 		Quota:           quota,
-		ImageRepository: artifact.Repository,
+		ImageRepository: artifactImageRef(artifact),
 		ImageDigest:     artifact.Digest,
 		ImageArtifactID: artifact.ID.String(),
 	})

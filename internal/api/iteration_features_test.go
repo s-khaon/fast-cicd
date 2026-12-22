@@ -556,7 +556,7 @@ func TestProjectImagesAndSpecByArtifact(t *testing.T) {
 	if err := json.Unmarshal(generated.Spec.AppSpecJSON, &spec); err != nil {
 		t.Fatal(err)
 	}
-	if spec.Image.Digest != second.Digest || spec.Image.Repository != "team/web-api" {
+	if spec.Image.Digest != second.Digest || spec.Image.Repository != "harbor.example.com/team/web-api" {
 		t.Fatalf("spec image = %+v", spec.Image)
 	}
 	if len(spec.Ports) == 0 || spec.Ports[0].ContainerPort != 4000 {

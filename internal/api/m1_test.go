@@ -954,3 +954,18 @@ func newRunnerRequest(t *testing.T, method, path string, body []byte) *http.Requ
 func newResponseRecorder() *httptest.ResponseRecorder {
 	return httptest.NewRecorder()
 }
+
+func TestArtifactImageRefIncludesRegistry(t *testing.T) {
+	artifact := model.ImageArtifact{Registry: "ccr.ccs.tencentyun.com", Repository: "skhaon/app"}
+	if got := artifactImageRef(artifact); got != "ccr.ccs.tencentyun.com/skhaon/app" {
+		t.Fatalf("image ref = %q", got)
+	}
+	artifact.Repository = "ccr.ccs.tencentyun.com/skhaon/app"
+	if got := artifactImageRef(artifact); got != artifact.Repository {
+		t.Fatalf("already prefixed = %q", got)
+	}
+	artifact.Registry = ""
+	if got := artifactImageRef(artifact); got != "ccr.ccs.tencentyun.com/skhaon/app" {
+		t.Fatalf("empty registry = %q", got)
+	}
+}

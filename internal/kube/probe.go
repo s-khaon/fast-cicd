@@ -52,6 +52,8 @@ var requiredResources = []requiredResource{
 	{Group: "networking.k8s.io", Resource: "ingresses"},
 	{Group: "", Resource: "configmaps"},
 	{Group: "", Resource: "secrets"},
+	// WaitRollout 需要读 Pod 状态：缺失会在 apply 之后才失败，这里提前拦下。
+	{Group: "", Resource: "pods", Verbs: []string{"get", "list"}},
 	{Group: "", Resource: "persistentvolumeclaims", Verbs: []string{"get"}},
 }
 

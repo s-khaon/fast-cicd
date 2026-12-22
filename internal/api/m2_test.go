@@ -420,7 +420,7 @@ func TestM2SpecGenerateConfirmInvalidate(t *testing.T) {
 	if len(confirmed.Plan.PlanHash) != 64 || !confirmed.State.Usable {
 		t.Fatalf("plan = %+v state=%+v", confirmed.Plan, confirmed.State)
 	}
-	for _, want := range []string{"kind: Deployment", "kind: Service", "namespace: app-a", "image: team/web@" + seeded.artifact.Digest} {
+	for _, want := range []string{"kind: Deployment", "kind: Service", "namespace: app-a", "image: harbor.example.com/team/web@" + seeded.artifact.Digest} {
 		if !strings.Contains(confirmed.Manifest, want) {
 			t.Fatalf("manifest missing %q:\n%s", want, confirmed.Manifest)
 		}

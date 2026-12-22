@@ -5,6 +5,17 @@
 
 ## [Unreleased]
 
+## [0.1.19] - 2026-12-22
+
+### Fixed
+
+- **部署清单镜像缺少 registry 主机名**：spec 只保存仓库路径，渲染出的 `image` 会退化成 `docker.io` 拉取；现按 `artifact.registry` 补全为 `<registry>/<repo>@<digest>`。
+- **部署预检误判 `REGISTRY_AUTH`**：CCR 等仓库的 `/v2/` 只接受 Bearer challenge，Basic 直连被当成凭证错误；预检改为按 `WWW-Authenticate` 换令牌后重试。
+
+### Changed
+
+- **target 权限自检新增 `pods` get/list**：rollout 需要读 Pod 状态，之前缺失会在 apply 之后才失败；现在预检阶段直接给出 `RBAC_DENIED` 提示（共 38 项检查）。
+
 ## [0.1.18] - 2026-12-22
 
 ### Added

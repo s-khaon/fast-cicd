@@ -119,6 +119,7 @@ func decide(token string, ra *authorizationv1.ResourceAttributes) bool {
 		"ingresses":              "networking.k8s.io",
 		"configmaps":             "",
 		"secrets":                "",
+		"pods":                   "",
 		"persistentvolumeclaims": "",
 	}
 	group, ok := required[ra.Resource]

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -526,6 +527,12 @@ func formatQuantity(value float64, cpu bool) string {
 	return fmt.Sprintf("%.0f", value)
 }
 
+// registryProbeClient 供 registry 预检使用；测试可替换以信任 httptest 证书。
+var registryProbeClient = &http.Client{
+	Timeout:   5 * time.Second,
+	Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}},
+}
+
 func checkRegistryReachable(ctx context.Context, auth RegistryAuth) error {
 	registry := strings.TrimSpace(auth.Registry)
 	for _, prefix := range []string{"https://", "http://"} {
@@ -536,17 +543,35 @@ func checkRegistryReachable(ctx context.Context, auth RegistryAuth) error {
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://"+registry+"/v2/", nil)
-	if err != nil {
-		return NewError(ErrRegistryUnreachable, "镜像仓库地址非法")
+	probe := func(authorization string) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://"+registry+"/v2/", nil)
+		if err != nil {
+			return nil, err
+		}
+		if authorization != "" {
+			req.Header.Set("Authorization", authorization)
+		} else if auth.Username != "" {
+			req.SetBasicAuth(auth.Username, auth.Password)
+		}
+		return registryProbeClient.Do(req)
 	}
-	if auth.Username != "" {
-		req.SetBasicAuth(auth.Username, auth.Password)
-	}
-	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}}
-	resp, err := client.Do(req)
+	resp, err := probe("")
 	if err != nil {
 		return NewError(ErrRegistryUnreachable, "无法连接镜像仓库 "+registry+"，请检查网络与 registry 配置")
+	}
+	// CCR 等仓库的 /v2/ 不认 Basic，需要按 Bearer challenge 换取令牌后重试。
+	if resp.StatusCode == http.StatusUnauthorized {
+		challenge := resp.Header.Get("WWW-Authenticate")
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+		resp.Body.Close()
+		token, err := fetchBearerToken(reqCtx, challenge, auth)
+		if err != nil {
+			return err
+		}
+		resp, err = probe("Bearer " + token)
+		if err != nil {
+			return NewError(ErrRegistryUnreachable, "无法连接镜像仓库 "+registry+"，请检查网络与 registry 配置")
+		}
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
@@ -561,4 +586,73 @@ func checkRegistryReachable(ctx context.Context, auth RegistryAuth) error {
 		}
 		return nil
 	}
+}
+
+// fetchBearerToken 按 WWW-Authenticate: Bearer realm=...,service=... 换取只读令牌。
+func fetchBearerToken(ctx context.Context, challenge string, auth RegistryAuth) (string, error) {
+	parsed, err := parseAuthChallenge(challenge)
+	if err != nil {
+		return "", NewError(ErrRegistryAuth, "镜像仓库认证失败：不支持 "+err.Error())
+	}
+	query := url.Values{}
+	if parsed["service"] != "" {
+		query.Set("service", parsed["service"])
+	}
+	if parsed["scope"] != "" {
+		query.Set("scope", parsed["scope"])
+	}
+	realm := parsed["realm"]
+	sep := "?"
+	if strings.Contains(realm, "?") {
+		sep = "&"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, realm+sep+query.Encode(), nil)
+	if err != nil {
+		return "", NewError(ErrRegistryAuth, "镜像仓库认证失败：token 请求构造失败")
+	}
+	if auth.Username != "" {
+		req.SetBasicAuth(auth.Username, auth.Password)
+	}
+	resp, err := registryProbeClient.Do(req)
+	if err != nil {
+		return "", NewError(ErrRegistryUnreachable, "无法连接镜像仓库 token 接口，请检查网络")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", NewError(ErrRegistryAuth, fmt.Sprintf("镜像仓库认证失败：token 接口返回 HTTP %d", resp.StatusCode))
+	}
+	var body struct {
+		Token       string `json:"token"`
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
+		return "", NewError(ErrRegistryAuth, "镜像仓库认证失败：token 响应非法")
+	}
+	if body.Token == "" {
+		body.Token = body.AccessToken
+	}
+	if body.Token == "" {
+		return "", NewError(ErrRegistryAuth, "镜像仓库认证失败：token 响应为空")
+	}
+	return body.Token, nil
+}
+
+// parseAuthChallenge 解析 `Bearer realm="...",service="..."` 形式的认证挑战。
+func parseAuthChallenge(header string) (map[string]string, error) {
+	params := map[string]string{}
+	scheme, rest, ok := strings.Cut(strings.TrimSpace(header), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return params, fmt.Errorf("认证方式 %q", scheme)
+	}
+	for _, kv := range strings.Split(rest, ",") {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		params[strings.ToLower(strings.TrimSpace(k))] = strings.Trim(strings.TrimSpace(v), `"`)
+	}
+	if params["realm"] == "" {
+		return params, fmt.Errorf("缺少 token realm")
+	}
+	return params, nil
 }

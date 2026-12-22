@@ -208,9 +208,11 @@ helm upgrade fast-cicd deploy/helm/fast-cicd -n fast-cicd --reuse-values \
 | ingresses | `networking.k8s.io` | get, list, watch, create, update, patch, delete |
 | configmaps | `core` | get, list, watch, create, update, patch, delete |
 | secrets | `core` | get, list, watch, create, update, patch, delete |
+| pods | `core` | get, list（部署后读取 rollout 与 Pod 状态） |
 | persistentvolumeclaims | `core` | get（只读，部署前校验引用的 PVC） |
 
-平台通过 `SelfSubjectAccessReview` 逐项检查（共 36 项），并额外以空 namespace 检查禁止项。
+平台通过 `SelfSubjectAccessReview` 逐项检查（共 38 项），并额外以空 namespace 检查禁止项。
+`pods/log`（get）可选：缺少时部署仍可成功，仅无法采集失败 Pod 的日志。
 
 ### 创建最小权限 SA（示例）
 
@@ -238,6 +240,12 @@ rules:
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
     verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

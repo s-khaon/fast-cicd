@@ -4,6 +4,8 @@ package deploy
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -317,5 +319,43 @@ spec:
 	}
 	if len(in.PVCs) != 1 || in.PVCs[0].ClaimName != "app-data" {
 		t.Fatalf("PVCs = %+v", in.PVCs)
+	}
+}
+
+// TestCheckRegistryReachableBearerChallenge 覆盖 CCR 这类只认 Bearer challenge 的仓库：
+// /v2/ 返回 401 + WWW-Authenticate，必须换取 token 后重试，Basic 直连会被误判为认证失败。
+func TestCheckRegistryReachableBearerChallenge(t *testing.T) {
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("WWW-Authenticate", `Bearer realm="`+srv.URL+`/token",service="token-service"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "robot" || pass != "pw" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"token":"test-token"}`))
+	})
+	srv = httptest.NewTLSServer(mux)
+	defer srv.Close()
+
+	original := registryProbeClient
+	registryProbeClient = srv.Client()
+	defer func() { registryProbeClient = original }()
+
+	registry := strings.TrimPrefix(srv.URL, "https://")
+	if err := checkRegistryReachable(context.Background(), RegistryAuth{Registry: registry, Username: "robot", Password: "pw"}); err != nil {
+		t.Fatalf("bearer challenge should pass: %v", err)
+	}
+	err := checkRegistryReachable(context.Background(), RegistryAuth{Registry: registry, Username: "robot", Password: "bad"})
+	if err == nil || AsError(err).Code != ErrRegistryAuth {
+		t.Fatalf("wrong password should be REGISTRY_AUTH, got %v", err)
 	}
 }
