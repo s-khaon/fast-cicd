@@ -151,6 +151,32 @@ const SchemaJSON = `{
         "max_surge": {"type": "string"},
         "max_unavailable": {"type": "string"}
       }
+    },
+    "config_maps": {
+      "type": "array", "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"},
+          "data": {"type": "object", "additionalProperties": {"type": "string"}},
+          "mount_path": {"type": "string", "pattern": "^/"}
+        }
+      }
+    },
+    "secrets": {
+      "type": "array", "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"},
+          "string_data": {"type": "object", "additionalProperties": {"type": "string"}},
+          "mount_path": {"type": "string", "pattern": "^/"}
+        }
+      }
     }
   },
   "definitions": {
@@ -286,6 +312,126 @@ func SchemaIssues(spec AppSpec) []SchemaProblem {
 	case "", "RollingUpdate", "Recreate":
 	default:
 		add("strategy.type", "STRATEGY_INVALID", "strategy.type 只能是 RollingUpdate 或 Recreate")
+	}
+	for _, problem := range managedObjectIssues(spec) {
+		add(problem.Field, problem.Code, problem.Message)
+	}
+	return problems
+}
+
+// 错误码：平台管理的 ConfigMap / Secret 分别使用 CONFIGMAP_INVALID / SECRET_INVALID。
+const (
+	CodeConfigMapInvalid = "CONFIGMAP_INVALID"
+	CodeSecretInvalid    = "SECRET_INVALID"
+)
+
+// 平台管理的配置对象限额：单对象键数、单对象总量与总键数。
+const (
+	maxManagedObjectEntries = 50
+	maxManagedObjectBytes   = 900 << 10
+	maxManagedObjectKeys    = 512
+)
+
+var configKeyPattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$`)
+
+// managedObjectIssues 校验 config_maps / secrets：命名归属、键名、体积与挂载路径安全。
+// 名称必须以「应用名-」开头或等于应用名，保证同 namespace 内不会覆盖他人对象。
+func managedObjectIssues(spec AppSpec) []SchemaProblem {
+	problems := []SchemaProblem{}
+	add := func(field, code, message string) {
+		problems = append(problems, SchemaProblem{Field: field, Code: code, Message: message})
+	}
+	if len(spec.ConfigMaps) > 20 {
+		add("config_maps", CodeConfigMapInvalid, "ConfigMap 数量不能超过 20")
+	}
+	if len(spec.Secrets) > 20 {
+		add("secrets", CodeSecretInvalid, "Secret 数量不能超过 20")
+	}
+	appName := spec.App.Name
+	mountPaths := map[string]bool{}
+	for _, mount := range spec.VolumeMounts {
+		mountPaths[mount.MountPath] = true
+	}
+	totalKeys := 0
+	checkName := func(field, name, code string) {
+		switch {
+		case !labelPattern.MatchString(name):
+			add(field+".name", code, "名称必须是合法 DNS label（小写字母、数字与 -，≤63）")
+		case appName != "" && name != appName && !strings.HasPrefix(name, appName+"-"):
+			add(field+".name", code, "名称必须等于应用名或以「"+appName+"-」开头，避免与同 namespace 其他应用冲突")
+		}
+	}
+	checkEntry := func(field, key string, code string) {
+		if !configKeyPattern.MatchString(key) {
+			add(field, code, "键名必须由字母、数字、点、下划线或 - 组成，且以字母或数字开头结尾")
+		}
+	}
+	checkMount := func(field, path, code string) {
+		switch {
+		case !strings.HasPrefix(path, "/"):
+			add(field+".mount_path", code, "mount_path 必须是绝对路径")
+		case forbiddenMountPath(path):
+			add(field+".mount_path", code, "禁止挂载到 "+path)
+		case containsDotDot(path):
+			add(field+".mount_path", code, "mount_path 不得包含 ..")
+		case mountPaths[path]:
+			add(field+".mount_path", code, "mount_path 与已有挂载重复")
+		default:
+			mountPaths[path] = true
+		}
+	}
+
+	seen := map[string]bool{}
+	for i, cm := range spec.ConfigMaps {
+		field := fmt.Sprintf("config_maps[%d]", i)
+		checkName(field, cm.Name, CodeConfigMapInvalid)
+		if seen[cm.Name] {
+			add(field+".name", CodeConfigMapInvalid, "ConfigMap 名称重复")
+		}
+		seen[cm.Name] = true
+		if len(cm.Data) > maxManagedObjectEntries {
+			add(field+".data", CodeConfigMapInvalid, "单个 ConfigMap 的键不能超过 50 个")
+		}
+		totalKeys += len(cm.Data)
+		size := 0
+		for key, value := range cm.Data {
+			checkEntry(field+".data."+key, key, CodeConfigMapInvalid)
+			size += len(key) + len(value)
+		}
+		if size > maxManagedObjectBytes {
+			add(field+".data", CodeConfigMapInvalid, "单个 ConfigMap 内容超过 900KiB")
+		}
+		if cm.MountPath != "" {
+			checkMount(field, cm.MountPath, CodeConfigMapInvalid)
+		}
+	}
+
+	seenSecret := map[string]bool{}
+	for i, secret := range spec.Secrets {
+		field := fmt.Sprintf("secrets[%d]", i)
+		checkName(field, secret.Name, CodeSecretInvalid)
+		if seenSecret[secret.Name] {
+			add(field+".name", CodeSecretInvalid, "Secret 名称重复")
+		}
+		seenSecret[secret.Name] = true
+		if len(secret.StringData) > maxManagedObjectEntries {
+			add(field+".string_data", CodeSecretInvalid, "单个 Secret 的键不能超过 50 个")
+		}
+		totalKeys += len(secret.StringData)
+		size := 0
+		for key, value := range secret.StringData {
+			checkEntry(field+".string_data."+key, key, CodeSecretInvalid)
+			size += len(key) + len(value)
+		}
+		if size > maxManagedObjectBytes {
+			add(field+".string_data", CodeSecretInvalid, "单个 Secret 内容超过 900KiB")
+		}
+		if secret.MountPath != "" {
+			checkMount(field, secret.MountPath, CodeSecretInvalid)
+		}
+	}
+	if totalKeys > maxManagedObjectKeys {
+		add("config_maps", CodeConfigMapInvalid, "ConfigMap 与 Secret 的键总数不能超过 512")
 	}
 	return problems
 }

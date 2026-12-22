@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -517,10 +518,10 @@ func (s *Server) handleGetDeployment(w http.ResponseWriter, r *http.Request) {
 	target, _ := s.store.GetTarget(r.Context(), deployment.SpaceID, deployment.TargetID)
 	events, _ := s.store.ListDeploymentEvents(r.Context(), deployment.ID, 0, 500)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"deployment": deployment,
+		"deployment": maskDeployment(deployment),
 		"project":    project,
 		"plan":       plan,
-		"spec":       spec,
+		"spec":       maskDeploymentSpec(spec),
 		"target":     target,
 		"manifest":   deployment.ManifestYAML,
 		"events":     events,
@@ -593,6 +594,115 @@ func (s *Server) handleDeploymentLogs(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+// podNamePattern 限制 Pod 名格式，避免把任意字符串拼进集群 API 路径。
+var podNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$`)
+
+// handleDeploymentStatus 读取集群实时状态：Deployment 副本与就绪、Pod 列表与相关事件。
+// 与部署记录里的健康快照互补：这里看的是「现在」，快照是「当时」。
+func (s *Server) handleDeploymentStatus(w http.ResponseWriter, r *http.Request) {
+	deployment, _, _, ok := s.authorizeDeployment(w, r, authz.DeploymentRead, "deployment.read")
+	if !ok {
+		return
+	}
+	status := deploy.WorkloadStatus{Namespace: deployment.Namespace, AppName: deployment.AppName, FetchedAt: s.now().UTC()}
+	if s.deployDryRun {
+		writeJSON(w, http.StatusOK, map[string]any{"status": status, "dry_run": true})
+		return
+	}
+	target, err := s.store.GetTarget(r.Context(), deployment.SpaceID, deployment.TargetID)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	cluster, err := s.clusterForDeployment(r.Context(), target)
+	if err != nil {
+		s.writeClusterError(w, r, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	fetched, err := cluster.Inspect(ctx, deployment.Namespace, deployment.AppName)
+	if err != nil {
+		s.writeClusterError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": fetched})
+}
+
+// handleDeploymentPodLogs 返回单个 Pod（可选容器、可看上一次性日志）的日志文本。
+func (s *Server) handleDeploymentPodLogs(w http.ResponseWriter, r *http.Request) {
+	deployment, _, _, ok := s.authorizeDeployment(w, r, authz.DeploymentRead, "deployment.read")
+	if !ok {
+		return
+	}
+	pod := strings.TrimSpace(chi.URLParam(r, "pod"))
+	if !podNamePattern.MatchString(pod) {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "pod 名称非法")
+		return
+	}
+	if s.deployDryRun {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("dry-run：未访问集群\n"))
+		return
+	}
+	tail := int64(500)
+	if v := strings.TrimSpace(r.URL.Query().Get("tail")); v != "" {
+		if parsed, err := strconv.ParseInt(v, 10, 64); err == nil {
+			tail = parsed
+		}
+	}
+	previous := r.URL.Query().Get("previous") == "true" || r.URL.Query().Get("previous") == "1"
+	container := strings.TrimSpace(r.URL.Query().Get("container"))
+	target, err := s.store.GetTarget(r.Context(), deployment.SpaceID, deployment.TargetID)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	cluster, err := s.clusterForDeployment(r.Context(), target)
+	if err != nil {
+		s.writeClusterError(w, r, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	text, err := cluster.PodLogs(ctx, deployment.Namespace, pod, container, previous, tail)
+	if err != nil {
+		s.writeClusterError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(text))
+}
+
+// writeClusterError 把只读集群调用的错误映射为稳定 HTTP 响应。
+func (s *Server) writeClusterError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrConflict) {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	var de *deploy.Error
+	if errors.As(err, &de) {
+		status := http.StatusUnprocessableEntity
+		if de.Code == deploy.ErrRBACDenied {
+			status = http.StatusForbidden
+		}
+		writeError(w, r, status, de.Code, de.Message, de.Details...)
+		return
+	}
+	ke := kube.AsError(err)
+	status := http.StatusBadGateway
+	switch ke.Code {
+	case "NOT_FOUND", "CREDENTIAL_UNAVAILABLE", "CREDENTIAL_FORBIDDEN":
+		status = http.StatusNotFound
+	case "CREDENTIAL_USE_NOT_ALLOWED":
+		status = http.StatusForbidden
+	case "INVALID_AUTH_PAYLOAD", "INVALID_NAMESPACE", "KUBECONFIG_PARSE_ERROR", "INVALID_CREDENTIAL":
+		status = http.StatusBadRequest
+	}
+	writeError(w, r, status, ke.Code, ke.Message, ke.Details...)
 }
 
 func (s *Server) handleListDeployments(w http.ResponseWriter, r *http.Request) {

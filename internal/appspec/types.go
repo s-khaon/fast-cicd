@@ -58,6 +58,83 @@ type AppSpec struct {
 	Probes       Probes        `json:"probes" yaml:"probes"`
 	Ingress      Ingress       `json:"ingress" yaml:"ingress"`
 	Strategy     Strategy      `json:"strategy" yaml:"strategy"`
+	// ConfigMaps / Secrets 声明由平台渲染与管理的配置对象。
+	// 它们和 Deployment/Service/Ingress 一起 apply，并随 revision 一起回滚。
+	ConfigMaps []ConfigMap     `json:"config_maps,omitempty" yaml:"config_maps,omitempty"`
+	Secrets    []ManagedSecret `json:"secrets,omitempty" yaml:"secrets,omitempty"`
+}
+
+// MaskedSecretValue 是 Secret 值在 API 返回中的占位符。
+// PATCH spec 时原样回传该占位符表示「保留服务端已保存的值」。
+const MaskedSecretValue = "******"
+
+// ConfigMap 是平台管理的 ConfigMap；MountPath 非空时以只读目录挂载进容器。
+// 名称必须等于应用名或以「应用名-」开头，避免与其他应用的对象冲突。
+type ConfigMap struct {
+	Name string `json:"name" yaml:"name"`
+	// Data 是键值对；以文件形式挂载或供 env 引用。
+	Data      map[string]string `json:"data,omitempty" yaml:"data,omitempty"`
+	MountPath string            `json:"mount_path,omitempty" yaml:"mount_path,omitempty"`
+}
+
+// ManagedSecret 是平台管理的 Secret（type=Opaque）。
+// StringData 的明文只在服务端保存：API 返回时统一打码，清单中写成 base64 的 data。
+type ManagedSecret struct {
+	Name       string            `json:"name" yaml:"name"`
+	StringData map[string]string `json:"string_data,omitempty" yaml:"string_data,omitempty"`
+	MountPath  string            `json:"mount_path,omitempty" yaml:"mount_path,omitempty"`
+}
+
+// MaskSecrets 返回把 Secret 值替换为占位符的副本，供 API 返回使用。
+func (s AppSpec) MaskSecrets() AppSpec {
+	if len(s.Secrets) == 0 {
+		return s
+	}
+	masked := s
+	masked.Secrets = make([]ManagedSecret, 0, len(s.Secrets))
+	for _, secret := range s.Secrets {
+		item := ManagedSecret{Name: secret.Name, MountPath: secret.MountPath}
+		if len(secret.StringData) > 0 {
+			item.StringData = make(map[string]string, len(secret.StringData))
+			for key := range secret.StringData {
+				item.StringData[key] = MaskedSecretValue
+			}
+		}
+		masked.Secrets = append(masked.Secrets, item)
+	}
+	return masked
+}
+
+// MergeMaskedSecrets 用 oldSpec 中已保存的值填充 newSpec 里的占位符。
+// 只按「同名 Secret 同名 key」匹配；匹配不到时保留占位符，由校验拦截。
+func MergeMaskedSecrets(oldSpec, newSpec AppSpec) AppSpec {
+	if len(newSpec.Secrets) == 0 {
+		return newSpec
+	}
+	existing := map[string]map[string]string{}
+	for _, secret := range oldSpec.Secrets {
+		existing[secret.Name] = secret.StringData
+	}
+	for i, secret := range newSpec.Secrets {
+		oldData := existing[secret.Name]
+		if oldData == nil {
+			continue
+		}
+		for key, value := range secret.StringData {
+			if value != MaskedSecretValue {
+				continue
+			}
+			old, ok := oldData[key]
+			if !ok {
+				continue
+			}
+			if newSpec.Secrets[i].StringData == nil {
+				newSpec.Secrets[i].StringData = map[string]string{}
+			}
+			newSpec.Secrets[i].StringData[key] = old
+		}
+	}
+	return newSpec
 }
 
 // AppInfo 是与命名相关的元信息。

@@ -356,6 +356,8 @@ const state = {
   events: null,
   buildData: null,
   deployment: null,
+  depStatus: null,
+  podLog: null,
   depTimer: null,
   planTimer: null,
   spec: null,
@@ -1064,7 +1066,12 @@ async function loadRouteData(route) {
   if (route.name === "builds") { await loadAllBuilds(); return; }
   if (route.name === "build") { await loadBuild(route.id); return; }
   if (route.name === "deployments") { await loadAllDeps(); return; }
-  if (route.name === "deployment") { await loadDeployment(route.id); return; }
+  if (route.name === "deployment") {
+    await loadDeployment(route.id);
+    // 实时状态读集群，失败不影响部署详情本身（例如凭证已失效时仍能看历史）。
+    await loadDeploymentStatus(route.id).catch(() => {});
+    return;
+  }
   if (route.name === "deploy") {
     await initWizard(route.query);
     if (route.query.get("demo") === "1" && state.wizard && state.wizard.buildId && !state.wizard.raw) {
@@ -1228,6 +1235,44 @@ async function loadDeployment(id, force = false) {
   const data = await api(`/deployments/${id}`);
   state.deployment = { id, data, at: Date.now() };
   return data;
+}
+
+// 集群实时状态：Deployment 副本/就绪、Pod 列表与 namespace 事件。
+async function loadDeploymentStatus(id, force = false) {
+  if (!force && state.depStatus && state.depStatus.id === id && Date.now() - state.depStatus.at < 5000) return state.depStatus.data;
+  const data = await api(`/deployments/${id}/status`);
+  state.depStatus = { id, data, at: Date.now() };
+  return data;
+}
+
+async function refreshDeploymentStatus(id) {
+  await loadDeploymentStatus(id, true);
+  renderCurrent();
+}
+
+// 单个 Pod 的日志是纯文本，走独立的 fetch（api() 只解析 JSON）。
+async function fetchPodLogs(id, pod, container, previous) {
+  const query = new URLSearchParams();
+  if (container) query.set("container", container);
+  if (previous) query.set("previous", "1");
+  query.set("tail", "500");
+  const res = await fetch(`/api/v1/deployments/${encodeURIComponent(id)}/pods/${encodeURIComponent(pod)}/logs?${query.toString()}`, { credentials: "same-origin" });
+  const text = await res.text();
+  if (!res.ok) {
+    let message = `读取日志失败（HTTP ${res.status}）`;
+    try {
+      const data = JSON.parse(text);
+      if (data && data.error && data.error.message) message = data.error.message;
+    } catch { /* 纯文本错误体 */ }
+    throw new Error(message);
+  }
+  return text;
+}
+
+async function showPodLogs(id, pod, container, previous) {
+  const text = await fetchPodLogs(id, pod, container, previous);
+  state.podLog = { deploymentId: id, pod, container, previous, text: text || "（该容器当前没有日志输出）", at: Date.now() };
+  renderCurrent();
 }
 
 // ---------- 概览 ----------
@@ -2167,13 +2212,45 @@ function renderDeployment(route) {
     health = typeof dep.health_result === "string" ? JSON.parse(dep.health_result) : (dep.health_result || {});
   } catch { health = {}; }
   const access = health.access_url || health.AccessURL;
-  const podRows = pods.map((pod) => [
+  const live = state.depStatus && state.depStatus.id === dep.id ? ((state.depStatus.data || {}).status || null) : null;
+  const livePods = live && live.pods && live.pods.length ? live.pods : pods;
+  const clusterEvents = (live && live.events) || [];
+  const podLog = state.podLog && state.podLog.deploymentId === dep.id ? state.podLog : null;
+  const podLogButtons = (pod) => {
+    const buttons = (pod.containers || []).map((c) => `<button class="btn sm" type="button" data-action="pod-logs" data-id="${dep.id}" data-pod="${esc(pod.name)}" data-container="${esc(c.name)}">日志 · ${esc(c.name)}</button>`);
+    if ((pod.restarts || 0) > 0 && (pod.containers || []).length) {
+      const first = pod.containers[0];
+      buttons.push(`<button class="btn sm" type="button" data-action="pod-logs" data-id="${dep.id}" data-pod="${esc(pod.name)}" data-container="${esc(first.name)}" data-previous="1">上次崩溃 · ${esc(first.name)}</button>`);
+    }
+    return buttons.join(" ") || `<span class="hint">等待容器启动</span>`;
+  };
+  const podRows = livePods.map((pod) => [
     td(esc(pod.name), "mono"),
     td(esc(pod.phase || "—")),
     td(pod.ready ? `<span class="badge ok">Ready</span>` : `<span class="badge muted">NotReady</span>`),
     td(esc(String(pod.restarts || 0)), "col-optional"),
-    td(esc((pod.containers || []).map((c) => `${c.name}:${c.ready ? "ready" : c.state || "waiting"}`).join(" · ") || "—"), "col-optional"),
+    td(esc(pod.node || "—"), "col-optional"),
+    td(esc((pod.containers || []).map((c) => `${c.name}:${c.ready ? "ready" : (c.reason || "waiting")}${c.restart_count ? ` (重启 ${c.restart_count})` : ""}`).join(" · ") || "—"), "col-optional"),
+    td(`<div class="actions">${podLogButtons(pod)}</div>`, "right"),
   ]);
+  const clusterEventRows = clusterEvents.map((event) => [
+    td(esc(fmtTime(event.last_seen)), "mono col-optional"),
+    td(`<span class="badge ${event.type === "Warning" ? "warn" : "muted"}">${esc(event.type || "—")}</span>`),
+    td(esc(event.reason || "—")),
+    td(esc(event.object || "—"), "col-optional"),
+    td(esc(event.message || "—")),
+  ]);
+  const replicas = live
+    ? `<div class="meta-grid">
+        <div class="meta-item"><div class="m-label">期望副本</div><div class="m-value">${esc(String(live.desired_replicas || 0))}</div></div>
+        <div class="meta-item"><div class="m-label">已更新</div><div class="m-value">${esc(String(live.updated_replicas || 0))}</div></div>
+        <div class="meta-item"><div class="m-label">就绪</div><div class="m-value">${esc(String(live.ready_replicas || 0))}</div></div>
+        <div class="meta-item"><div class="m-label">可用</div><div class="m-value">${esc(String(live.available_replicas || 0))}</div></div>
+        <div class="meta-item"><div class="m-label">未就绪</div><div class="m-value">${esc(String(live.unavailable_replicas || 0))}</div></div>
+        <div class="meta-item"><div class="m-label">状态条件</div><div class="m-value">${esc((live.conditions || []).join(" · ") || "—")}</div></div>
+      </div>`
+    : `<p class="hint">尚未读取集群实时状态。点击「读取实时状态」查看当前 Deployment 副本、Pod 与事件；部署记录里的 Pod 信息只是结束时的快照。</p>`;
+  const liveNotFound = live && !live.found ? notice("warn", "集群中还没有该 Deployment（可能已被删除或尚未 apply）；下面的 Pod 信息为空。") : "";
   const eventText = events.map((event) => `[${event.phase}] ${event.message}`).join("\n");
   const terminal = ["SUCCEEDED", "FAILED", "ROLLED_BACK"].includes(dep.status);
   const rollbackable = dep.revision >= 2;
@@ -2210,12 +2287,33 @@ function renderDeployment(route) {
       </div>
 
       <div class="card">
-        <div class="card-head"><div><div class="card-title">Pod 状态</div><div class="card-sub">readiness 未通过时会阻塞 rollout</div></div></div>
-        <div class="card-body tight">${table([th("Pod"), th("Phase"), th("Ready"), th("重启", "col-optional"), th("容器状态", "col-optional")], podRows, "暂无 Pod 信息。")}</div>
+        <div class="card-head">
+          <div><div class="card-title">运行状态</div><div class="card-sub">${live ? `集群实时快照 · ${esc(fmtTime(live.fetched_at))}` : "读取集群当前副本、就绪与事件"}</div></div>
+          <div class="right"><button class="btn sm" type="button" data-action="dep-status" data-id="${dep.id}" ${disabledAttr(can("deployment.read"), "deployment.read")}>读取实时状态</button></div>
+        </div>
+        <div class="card-body">${liveNotFound}${replicas}</div>
       </div>
 
       <div class="card">
-        <div class="card-head"><div><div class="card-title">事件与 Pod 日志</div><div class="card-sub">部署结束时采集一次快照</div></div><div class="right"><a class="btn sm" href="/api/v1/deployments/${dep.id}/manifest" target="_blank" rel="noreferrer">查看清单</a></div></div>
+        <div class="card-head"><div><div class="card-title">Pod 与日志</div><div class="card-sub">readiness 未通过会阻塞 rollout；逐个 Pod 可查看当前与上次崩溃日志</div></div></div>
+        <div class="card-body tight">${table([th("Pod"), th("Phase"), th("Ready"), th("重启", "col-optional"), th("节点", "col-optional"), th("容器状态", "col-optional"), th("", "right")], podRows, "暂无 Pod 信息。可点「读取实时状态」刷新。")}</div>
+      </div>
+
+      ${podLog ? `<div class="card">
+        <div class="card-head">
+          <div><div class="card-title">Pod 日志 · <span class="mono">${esc(podLog.pod)}</span>${podLog.container ? ` / ${esc(podLog.container)}` : ""}</div><div class="card-sub">最近 500 行${podLog.previous ? " · 上一次容器实例" : ""} · ${esc(fmtTime(podLog.at))}</div></div>
+          <div class="right"><button class="btn sm" type="button" data-action="pod-logs-close">关闭</button></div>
+        </div>
+        <div class="card-body"><pre class="log tall">${esc(podLog.text)}</pre></div>
+      </div>` : ""}
+
+      <div class="card">
+        <div class="card-head"><div><div class="card-title">集群事件</div><div class="card-sub">Deployment 与其 Pod 的 namespace 事件，按最近时间排序</div></div></div>
+        <div class="card-body tight">${table([th("时间", "col-optional"), th("类型"), th("原因"), th("对象", "col-optional"), th("消息")], clusterEventRows, live ? "没有与该应用相关的事件。" : "尚未读取实时状态。")}</div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><div><div class="card-title">部署事件与日志快照</div><div class="card-sub">平台执行过程记录；失败时附带一次 Pod 日志采集</div></div><div class="right"><a class="btn sm" href="/api/v1/deployments/${dep.id}/manifest" target="_blank" rel="noreferrer">查看清单</a></div></div>
         <div class="card-body"><pre id="dep-events" class="log tall">${esc(eventText)}</pre></div>
       </div>
     </div>`;
@@ -2392,12 +2490,12 @@ function wizardStepBasic(wizard, project, builds) {
         <div class="form-grid">
           <label class="field">应用名（只读）<input class="locked" name="app_name" value="${esc(app.name || "")}" readonly title="应用名由后端按项目固定，修改会被拒绝（APP_NAME_IMMUTABLE）"></label>
           <label class="field">镜像 digest（只读）<input class="locked" value="${esc((spec.image && spec.image.digest) || "")}" readonly></label>
-          <label class="field">副本数<input name="replicas" type="number" min="1" max="50" value="${esc(spec.replicas || 1)}"></label>
+          <label class="field">副本数<span class="req-badge">必填</span><input name="replicas" type="number" min="1" max="50" value="${esc(spec.replicas || 1)}"></label>
           <label class="field">更新策略<select name="strategy">
             <option value="RollingUpdate" ${(!spec.strategy || spec.strategy.type === "RollingUpdate") ? "selected" : ""}>RollingUpdate</option>
             <option value="Recreate" ${spec.strategy && spec.strategy.type === "Recreate" ? "selected" : ""}>Recreate</option>
           </select></label>
-          <label class="field">容器端口<input name="container_port" type="number" min="1" max="65535" value="${esc(ports.container_port || "")}" required></label>
+          <label class="field">容器端口<span class="req-badge">必填</span><input name="container_port" type="number" min="1" max="65535" value="${esc(ports.container_port || "")}" required></label>
           <label class="field">Service 端口<input name="service_port" type="number" min="1" max="65535" value="${esc(ports.service_port || ports.container_port || "")}"></label>
         </div>
       </div>
@@ -2448,6 +2546,18 @@ function wizardStepNetwork(wizard) {
         <summary>高级：编辑环境变量 JSON</summary>
         <div class="advanced-body">
           <label class="field">env（JSON 数组，敏感值请使用 secret_ref）<textarea name="env" rows="7">${esc(JSON.stringify(spec.env || [], null, 2))}</textarea><span class="field-error" id="wizard-env-error"></span></label>
+        </div>
+      </details>
+    </div>
+    <div class="form-section">
+      <div class="form-section-title">配置与密钥</div>
+      <details class="advanced">
+        <summary>高级：声明 ConfigMap / Secret（JSON）</summary>
+        <div class="advanced-body">
+          <label class="field">config_maps（JSON 数组）<textarea name="config_maps" rows="6">${esc(JSON.stringify(spec.config_maps || [], null, 2))}</textarea>
+            <span class="hint">名称必须等于应用名或以「应用名-」开头；mount_path 可选，填写后以只读目录挂载进容器。修改随 revision 一起生效并可随回滚一起回退。</span></label>
+          <label class="field">secrets（JSON 数组）<textarea name="secrets" rows="6">${esc(JSON.stringify(spec.secrets || [], null, 2))}</textarea>
+            <span class="hint">密钥值只写不读：接口返回时统一显示为 ******，原样提交表示保持已保存的值。Secret 可在 env 中用 secret_ref 按名引用，或通过 mount_path 挂载成文件。</span></label>
         </div>
       </details>
     </div>
@@ -2508,8 +2618,8 @@ function wizardStepHealth(wizard) {  const spec = wizard.raw;
     <div class="form-section">
       <div class="form-section-title">Readiness</div>
       <div class="form-grid">
-        <label class="field">HTTP 路径<input name="probe_path" value="${esc(readiness.path || "/healthz")}" placeholder="/healthz" required></label>
-        <label class="field">端口<input name="probe_port" type="number" min="1" max="65535" value="${esc(readiness.port || "")}" required></label>
+        <label class="field">HTTP 路径<span class="req-badge">必填</span><input name="probe_path" value="${esc(readiness.path || "/healthz")}" placeholder="/healthz" required></label>
+        <label class="field">端口<span class="req-badge">必填</span><input name="probe_port" type="number" min="1" max="65535" value="${esc(readiness.port || (spec.ports && spec.ports[0] && spec.ports[0].container_port) || "")}" required></label>
       </div>
       <details class="advanced">
         <summary>高级：探测时序与阈值</summary>
@@ -2547,8 +2657,22 @@ function storageSummary(spec) {
   }).join("；");
 }
 
-function wizardStepConfirm(wizard) {
-  const spec = wizard.raw;
+// 平台管理的 ConfigMap / Secret 摘要：名称、键数与挂载路径。
+function managedSummary(spec) {
+  const configMaps = Array.isArray(spec.config_maps) ? spec.config_maps : [];
+  const secrets = Array.isArray(spec.secrets) ? spec.secrets : [];
+  if (!configMaps.length && !secrets.length) return "未声明 ConfigMap / Secret";
+  const describe = (item, field) => {
+    const keys = Object.keys(item[field] || {}).length;
+    return `${item.name || "未命名"}（${keys} 项${item.mount_path ? ` → ${item.mount_path}` : ""}）`;
+  };
+  const parts = [];
+  if (configMaps.length) parts.push(`ConfigMap：${configMaps.map((item) => describe(item, "data")).join("、")}`);
+  if (secrets.length) parts.push(`Secret：${secrets.map((item) => describe(item, "string_data")).join("、")}`);
+  return parts.join("；");
+}
+
+function wizardStepConfirm(wizard) {  const spec = wizard.raw;
   if (!spec) return `<div class="empty-inline">请先在步骤 1 生成 AppSpec。</div>`;
   const ports = (spec.ports && spec.ports[0]) || {};
   const ingress = spec.ingress || {};
@@ -2589,6 +2713,7 @@ function wizardStepConfirm(wizard) {
           <div class="summary-row"><b>资源</b><span>requests ${esc(resources.requests.cpu || "—")} / ${esc(resources.requests.memory || "—")} · limits ${esc(resources.limits.cpu || "—")} / ${esc(resources.limits.memory || "—")}</span></div>
           <div class="summary-row"><b>Ingress</b><span>${ingress.enabled ? `${esc(ingress.host || "未填 host")}${esc(ingress.path || "/")} · ${ingress.tls ? "TLS" : "HTTP"}` : "未启用"}</span></div>
           <div class="summary-row"><b>存储</b><span>${esc(storageSummary(spec))}</span></div>
+          <div class="summary-row"><b>配置与密钥</b><span>${esc(managedSummary(spec))}</span></div>
           <div class="summary-row"><b>Readiness</b><span>${esc(readiness.path || "—")}:${esc(readiness.port || "—")}</span></div>
         </div>
         ${ready ? "" : notice("warn", "存在阻塞确认的问题，请返回修改字段或查看后端校验信息。")}
@@ -2721,6 +2846,8 @@ function scheduleDeploymentPoll(id) {
     if (state.route.name !== "deployment" || state.route.id !== id) return;
     try {
       await loadDeployment(id, true);
+      // 部署进行中同步刷新集群实时状态，便于看到副本逐步就绪。
+      await loadDeploymentStatus(id, true).catch(() => {});
       renderCurrent();
     } catch (err) {
       toast(err.message, "err");
@@ -4977,6 +5104,11 @@ function setFieldError(input, message) {
   if (!input) return;
   const label = input.closest("label") || input.parentElement;
   if (!label) return;
+  // 折叠面板里的字段出错时自动展开，否则用户看不到提示。
+  if (message) {
+    const panel = input.closest("details");
+    if (panel) panel.open = true;
+  }
   let node = label.querySelector(".field-error");
   if (!node) {
     node = document.createElement("span");
@@ -5032,8 +5164,10 @@ function syncWizardForm() {
   clearFieldErrors(form);
   const spec = JSON.parse(JSON.stringify(wizard.raw));
   const errors = [];
+  let firstErrorInput = null;
   const fail = (input, message) => {
     setFieldError(input, message);
+    if (!firstErrorInput && input) firstErrorInput = input;
     errors.push(message);
   };
   const toInt = (input, fallback, min, max) => {
@@ -5091,8 +5225,24 @@ function syncWizardForm() {
         fail(form.env, err.message || "env 不是合法 JSON");
       }
     }
-    // 存储卷：表单行与 spec.volumes / spec.volume_mounts 双向同步，空白行不写入 spec。
-    const dnsLabel = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+    // 平台管理的 ConfigMap / Secret：JSON 编辑，留空表示不声明。
+    const parseManaged = (input, label) => {
+      const raw = input ? input.value.trim() : "";
+      if (!raw) return [];
+      try {
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) throw new Error(`${label} 必须是 JSON 数组`);
+        return parsed;
+      } catch (err) {
+        if (input) fail(input, err.message || `${label} 不是合法 JSON`);
+        return [];
+      }
+    };
+    const configMaps = parseManaged(form.config_maps, "config_maps");
+    const secrets = parseManaged(form.secrets, "secrets");
+    if (configMaps.length) spec.config_maps = configMaps; else delete spec.config_maps;
+    if (secrets.length) spec.secrets = secrets; else delete spec.secrets;
+    // 存储卷：表单行与 spec.volumes / spec.volume_mounts 双向同步，空白行不写入 spec。    const dnsLabel = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
     const blockedPath = (path) => path === "/" || ["/proc", "/sys", "/dev"].some((blocked) => path === blocked || path.startsWith(blocked + "/"));
     const rows = Array.from(form.querySelectorAll("[data-volume-row]"));
     const volumes = [];
@@ -5164,6 +5314,13 @@ function syncWizardForm() {
     spec.probes = probes;
   }
   wizard.raw = spec;
+  // 错误定位：把焦点与视口移到第一个出错的字段，避免错误提示在折叠面板里看不到。
+  if (firstErrorInput) {
+    try {
+      firstErrorInput.focus({ preventScroll: true });
+      firstErrorInput.scrollIntoView({ block: "center", behavior: "smooth" });
+    } catch { /* 老浏览器忽略平滑滚动 */ }
+  }
   return errors;
 }
 
@@ -5787,6 +5944,9 @@ async function handleAction(action, element) {
     case "rebuild": await rebuild(element.dataset.project, element.dataset.ref, element.dataset.build || ""); break;
     case "rollback": await previewRollback(element.dataset.id); break;
     case "retry": await previewRetry(element.dataset.id); break;
+    case "dep-status": await refreshDeploymentStatus(element.dataset.id); break;
+    case "pod-logs": await showPodLogs(element.dataset.id, element.dataset.pod, element.dataset.container, element.dataset.previous === "1"); break;
+    case "pod-logs-close": state.podLog = null; renderCurrent(); break;
     case "do-retry": await applyRetry(element.dataset.id); break;
     case "do-rollback": await applyRollback(element.dataset.id); break;
     case "revoke-credential": confirmRevoke(element.dataset.id); break;
@@ -6248,6 +6408,8 @@ async function logout() {
   state.dockerScan = null;
   state.buildData = null;
   state.deployment = null;
+  state.depStatus = null;
+  state.podLog = null;
   showLogin();
   if (location.hash !== "#/overview") history.replaceState(null, "", "#/overview");
 }

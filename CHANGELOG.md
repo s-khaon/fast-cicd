@@ -5,6 +5,18 @@
 
 ## [Unreleased]
 
+## [0.1.22] - 2026-12-22
+
+### Added
+
+- **AppSpec 支持声明 ConfigMap / Secret**：`config_maps` 与 `secrets` 可声明平台管理的配置对象，名称需等于应用名或以「应用名-」开头，避免与同 namespace 其他应用冲突；`mount_path` 非空时以只读目录挂载进容器。两者随 Deployment/Service/Ingress 一起 server-side apply，参与 spec hash、plan diff、revision 与自动/手工回滚；Secret 值在清单中编码为 base64，接口返回统一替换为 `******`，PATCH 时原样回传表示保留服务端已保存的值。
+- **部署详情可读集群实时状态**：新增 `GET /api/v1/deployments/{id}/status`（Deployment 期望/已更新/就绪/可用副本、条件、Pod 列表与 namespace 事件）与 `GET /api/v1/deployments/{id}/pods/{pod}/logs`（单 Pod、可选容器、可看上一次崩溃日志）。部署详情页新增「运行状态」「Pod 与日志」「集群事件」三块，部署进行中随轮询同步刷新。
+
+### Changed
+
+- 部署详情页的 Pod 卡片改为按 Pod 展示容器状态并提供逐个 Pod 的日志入口，原「事件与 Pod 日志」快照卡片保留为「部署事件与日志快照」。
+- 部署向导第 2 步新增「配置与密钥」高级 JSON 编辑区，确认页展示 ConfigMap / Secret 摘要；第 1、3 步的必填字段加「必填」标识，表单校验失败时自动展开折叠面板并把焦点与视口移到第一个出错字段。
+
 ## [0.1.21] - 2026-12-22
 
 ### Added

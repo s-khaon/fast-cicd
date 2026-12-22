@@ -149,6 +149,8 @@ var manifestGVR = map[string]schema.GroupVersionResource{
 	"Deployment": {Group: "apps", Version: "v1", Resource: "deployments"},
 	"Service":    {Group: "", Version: "v1", Resource: "services"},
 	"Ingress":    {Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"},
+	"ConfigMap":  {Group: "", Version: "v1", Resource: "configmaps"},
+	"Secret":     {Group: "", Version: "v1", Resource: "secrets"},
 }
 
 // Apply 使用 server-side apply 应用多文档清单。
@@ -385,6 +387,127 @@ func (c *KubeCluster) podLog(ctx context.Context, namespace, pod, container stri
 		return ""
 	}
 	return string(body)
+}
+
+// Inspect 读取 Deployment / Pod / Event 的只读快照，供部署详情页展示。
+// Deployment 尚未创建时返回 Found=false，而不是让整个详情页报错。
+func (c *KubeCluster) Inspect(ctx context.Context, namespace, appName string) (WorkloadStatus, error) {
+	status := WorkloadStatus{Namespace: namespace, AppName: appName, FetchedAt: time.Now().UTC()}
+	dep, err := c.cs.AppsV1().Deployments(namespace).Get(ctx, appName, metav1.GetOptions{})
+	switch {
+	case err == nil:
+		status.Found = true
+		status.DesiredReplicas = 1
+		if dep.Spec.Replicas != nil {
+			status.DesiredReplicas = *dep.Spec.Replicas
+		}
+		status.UpdatedReplicas = dep.Status.UpdatedReplicas
+		status.ReadyReplicas = dep.Status.ReadyReplicas
+		status.AvailableReplicas = dep.Status.AvailableReplicas
+		status.UnavailableReplicas = dep.Status.UnavailableReplicas
+		status.Generation = dep.Generation
+		status.ObservedGeneration = dep.Status.ObservedGeneration
+		for _, cond := range dep.Status.Conditions {
+			status.Conditions = append(status.Conditions,
+				fmt.Sprintf("%s=%s(%s)", cond.Type, cond.Status, cond.Reason))
+		}
+	case apierrors.IsNotFound(err):
+		status.Found = false
+	case apierrors.IsForbidden(err):
+		return status, NewError(ErrRBACDenied, "无权读取 Deployment "+appName, "请在 target SA 的 Role 增加 deployments 的 get（只读）")
+	default:
+		return status, NewError(ErrPreflight, "读取 Deployment 状态失败")
+	}
+	// Pod 的致命状态（ImagePullBackOff 等）在这里不作为错误，详情页需要如实展示。
+	if pods, podErr := c.Pods(ctx, namespace, appName); podErr == nil || len(pods) > 0 {
+		status.Pods = pods
+	}
+	status.Events = c.listAppEvents(ctx, namespace, appName, status.Pods)
+	return status, nil
+}
+
+// listAppEvents 汇总 Deployment 与所属 Pod 的 namespace 事件，按最近时间倒序保留最近 50 条。
+func (c *KubeCluster) listAppEvents(ctx context.Context, namespace, appName string, pods []PodStatus) []Event {
+	names := map[string]bool{appName: true}
+	for _, pod := range pods {
+		names[pod.Name] = true
+	}
+	list, err := c.cs.CoreV1().Events(namespace).List(ctx, metav1.ListOptions{Limit: 500})
+	if err != nil {
+		return nil
+	}
+	out := []Event{}
+	for _, item := range list.Items {
+		if !names[item.InvolvedObject.Name] {
+			continue
+		}
+		last := item.LastTimestamp.Time
+		if last.IsZero() {
+			last = item.EventTime.Time
+		}
+		if last.IsZero() {
+			last = item.CreationTimestamp.Time
+		}
+		first := item.FirstTimestamp.Time
+		if first.IsZero() {
+			first = last
+		}
+		object := item.InvolvedObject.Kind
+		if item.InvolvedObject.Name != "" {
+			object += "/" + item.InvolvedObject.Name
+		}
+		if item.InvolvedObject.FieldPath != "" {
+			object += "." + item.InvolvedObject.FieldPath
+		}
+		out = append(out, Event{
+			Type:      item.Type,
+			Reason:    item.Reason,
+			Message:   truncateText(item.Message, 512),
+			Object:    object,
+			Count:     item.Count,
+			FirstSeen: first.UTC(),
+			LastSeen:  last.UTC(),
+		})
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].LastSeen.After(out[j].LastSeen) })
+	if len(out) > 50 {
+		out = out[:50]
+	}
+	return out
+}
+
+// PodLogs 读取单个 Pod 的日志；container 为空时读取第一个容器。
+func (c *KubeCluster) PodLogs(ctx context.Context, namespace, pod, container string, previous bool, tail int64) (string, error) {
+	if tail <= 0 || tail > 2000 {
+		tail = 500
+	}
+	opts := &corev1.PodLogOptions{Previous: previous, TailLines: &tail}
+	if container != "" {
+		opts.Container = container
+	}
+	stream, err := c.cs.CoreV1().Pods(namespace).GetLogs(pod, opts).Stream(ctx)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", NewError(ErrPreflight, "Pod "+pod+" 不存在或已被替换")
+		}
+		if apierrors.IsForbidden(err) {
+			return "", NewError(ErrRBACDenied, "无权读取 Pod 日志", "请在 target SA 的 Role 增加 pods/log 的 get")
+		}
+		return "", NewError(ErrPreflight, "读取 Pod 日志失败")
+	}
+	defer stream.Close()
+	body, err := io.ReadAll(io.LimitReader(stream, 256<<10))
+	if err != nil {
+		return "", NewError(ErrPreflight, "读取 Pod 日志失败")
+	}
+	return string(body), nil
+}
+
+func truncateText(text string, max int) string {
+	if max <= 0 || len(text) <= max {
+		return text
+	}
+	return text[:max] + "…"
 }
 
 func (c *KubeCluster) checkQuota(ctx context.Context, in PreflightInput) (map[string]string, error) {

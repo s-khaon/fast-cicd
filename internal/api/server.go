@@ -402,6 +402,8 @@ func (s *Server) Handler() http.Handler {
 			r.Post("/plans/{plan_hash}/deploy", s.handleDeployPlan)
 			r.Get("/deployments/{did}", s.handleGetDeployment)
 			r.Get("/deployments/{did}/logs", s.handleDeploymentLogs)
+			r.Get("/deployments/{did}/status", s.handleDeploymentStatus)
+			r.Get("/deployments/{did}/pods/{pod}/logs", s.handleDeploymentPodLogs)
 			r.Get("/deployments/{did}/manifest", s.handleDeploymentManifest)
 			r.Post("/deployments/{did}/rollback", s.handleRollbackDeployment)
 			r.Post("/deployments/{did}/retry", s.handleRetryDeployment)

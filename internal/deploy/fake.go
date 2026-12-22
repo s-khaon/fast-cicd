@@ -32,6 +32,13 @@ type FakeCluster struct {
 	AppliedCount    int
 	SecretEnsured   bool
 	PreflightCalls  int
+
+	// Status 是 Inspect 返回的快照；PodLogsText / PodLogsErr 用于单个 Pod 日志接口测试。
+	Status      WorkloadStatus
+	InspectErr  error
+	PodLogsText string
+	PodLogsErr  error
+	PodLogCalls []string
 }
 
 // FakeRollout 是一次脚本化 rollout 结果。
@@ -128,5 +135,37 @@ func (f *FakeCluster) Pods(context.Context, string, string) ([]PodStatus, error)
 func (f *FakeCluster) Logs(context.Context, string, string, int64) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	return f.LogsText, nil
+}
+
+func (f *FakeCluster) Inspect(_ context.Context, namespace, appName string) (WorkloadStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.InspectErr != nil {
+		return WorkloadStatus{}, f.InspectErr
+	}
+	status := f.Status
+	if status.Namespace == "" {
+		status.Namespace = namespace
+	}
+	if status.AppName == "" {
+		status.AppName = appName
+	}
+	if len(status.Pods) == 0 {
+		status.Pods = append([]PodStatus{}, f.PodsList...)
+	}
+	return status, nil
+}
+
+func (f *FakeCluster) PodLogs(_ context.Context, namespace, pod, container string, previous bool, _ int64) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.PodLogCalls = append(f.PodLogCalls, pod+"/"+container)
+	if f.PodLogsErr != nil {
+		return "", f.PodLogsErr
+	}
+	if f.PodLogsText != "" {
+		return f.PodLogsText, nil
+	}
 	return f.LogsText, nil
 }

@@ -4,6 +4,7 @@ package appspec
 
 import (
 	"bytes"
+	"encoding/base64"
 	"sort"
 	"strconv"
 	"strings"
@@ -53,7 +54,138 @@ func Render(spec AppSpec, opts RenderOptions) ([]byte, error) {
 			return nil, err
 		}
 	}
+	// 平台管理的 ConfigMap / Secret 固定排在最后，保证同一输入渲染字节一致。
+	for _, cm := range sortedConfigMaps(spec.ConfigMaps) {
+		if err := writeDoc(&buf, buildConfigMap(cm, meta, labels, annotations)); err != nil {
+			return nil, err
+		}
+	}
+	for _, secret := range sortedSecrets(spec.Secrets) {
+		if err := writeDoc(&buf, buildSecret(secret, meta, labels, annotations)); err != nil {
+			return nil, err
+		}
+	}
 	return buf.Bytes(), nil
+}
+
+// managedVolumePrefix 给平台管理的卷加前缀，避免与 PVC 卷同名。
+const (
+	configMapVolumePrefix = "cm-"
+	secretVolumePrefix    = "sec-"
+)
+
+// managedVolumeName 保证卷名是合法 DNS label（≤63）。
+func managedVolumeName(prefix, name string) string {
+	out := prefix + name
+	if len(out) > 63 {
+		out = strings.Trim(out[:63], "-")
+	}
+	return out
+}
+
+func sortedConfigMaps(items []ConfigMap) []ConfigMap {
+	out := append([]ConfigMap{}, items...)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func sortedSecrets(items []ManagedSecret) []ManagedSecret {
+	out := append([]ManagedSecret{}, items...)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+type configMapObject struct {
+	APIVersion string            `yaml:"apiVersion"`
+	Kind       string            `yaml:"kind"`
+	Metadata   k8sMetadata       `yaml:"metadata"`
+	Data       map[string]string `yaml:"data,omitempty"`
+}
+
+func buildConfigMap(cm ConfigMap, meta k8sMetadata, labels, annotations map[string]string) configMapObject {
+	item := meta
+	item.Name = cm.Name
+	item.Labels = labels
+	item.Annotations = annotations
+	out := configMapObject{APIVersion: "v1", Kind: "ConfigMap", Metadata: item}
+	if len(cm.Data) > 0 {
+		out.Data = cm.Data
+	}
+	return out
+}
+
+// secretObject 单独定义，因为 Secret 的 data 在 metadata 同级而不是 spec 下。
+type secretObject struct {
+	APIVersion string            `yaml:"apiVersion"`
+	Kind       string            `yaml:"kind"`
+	Metadata   k8sMetadata       `yaml:"metadata"`
+	Type       string            `yaml:"type"`
+	Data       map[string]string `yaml:"data,omitempty"`
+}
+
+// buildSecret 把明文值编码为 base64 写入 data，避免依赖 stringData 的服务端转换。
+func buildSecret(secret ManagedSecret, meta k8sMetadata, labels, annotations map[string]string) secretObject {
+	item := meta
+	item.Name = secret.Name
+	item.Labels = labels
+	item.Annotations = annotations
+	data := map[string]string{}
+	for key, value := range secret.StringData {
+		data[key] = base64.StdEncoding.EncodeToString([]byte(value))
+	}
+	out := secretObject{APIVersion: "v1", Kind: "Secret", Metadata: item, Type: "Opaque"}
+	if len(data) > 0 {
+		out.Data = data
+	}
+	return out
+}
+
+// buildManagedVolumes 生成 ConfigMap/Secret 的只读卷，供 mount_path 挂载使用。
+func buildManagedVolumes(spec AppSpec) []k8sVolume {
+	out := []k8sVolume{}
+	for _, cm := range sortedConfigMaps(spec.ConfigMaps) {
+		if cm.MountPath == "" {
+			continue
+		}
+		out = append(out, k8sVolume{
+			Name:      managedVolumeName(configMapVolumePrefix, cm.Name),
+			ConfigMap: &k8sConfigMapVolume{Name: cm.Name},
+		})
+	}
+	for _, secret := range sortedSecrets(spec.Secrets) {
+		if secret.MountPath == "" {
+			continue
+		}
+		out = append(out, k8sVolume{
+			Name:   managedVolumeName(secretVolumePrefix, secret.Name),
+			Secret: &k8sSecretVolume{SecretName: secret.Name},
+		})
+	}
+	return out
+}
+
+// buildManagedVolumeMounts 按挂载路径与卷名排序，生成只读挂载。
+func buildManagedVolumeMounts(spec AppSpec) []k8sVolumeMount {
+	out := []k8sVolumeMount{}
+	for _, cm := range sortedConfigMaps(spec.ConfigMaps) {
+		if cm.MountPath == "" {
+			continue
+		}
+		out = append(out, k8sVolumeMount{Name: managedVolumeName(configMapVolumePrefix, cm.Name), MountPath: cm.MountPath, ReadOnly: true})
+	}
+	for _, secret := range sortedSecrets(spec.Secrets) {
+		if secret.MountPath == "" {
+			continue
+		}
+		out = append(out, k8sVolumeMount{Name: managedVolumeName(secretVolumePrefix, secret.Name), MountPath: secret.MountPath, ReadOnly: true})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].MountPath != out[j].MountPath {
+			return out[i].MountPath < out[j].MountPath
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
 }
 
 func writeDoc(buf *bytes.Buffer, value any) error {
@@ -118,10 +250,21 @@ type k8sPodSpec struct {
 	ImagePullSecrets []k8sLocalObjectReference `yaml:"imagePullSecrets,omitempty"`
 }
 
-// k8sVolume 只渲染 persistentVolumeClaim，因此不会出现 hostPath 等宿主访问。
+// k8sVolume 只渲染 persistentVolumeClaim / configMap / secret，
+// 因此不会出现 hostPath 等宿主访问。
 type k8sVolume struct {
-	Name                  string                   `yaml:"name"`
-	PersistentVolumeClaim k8sPersistentVolumeClaim `yaml:"persistentVolumeClaim"`
+	Name                  string                    `yaml:"name"`
+	PersistentVolumeClaim *k8sPersistentVolumeClaim `yaml:"persistentVolumeClaim,omitempty"`
+	ConfigMap             *k8sConfigMapVolume       `yaml:"configMap,omitempty"`
+	Secret                *k8sSecretVolume          `yaml:"secret,omitempty"`
+}
+
+type k8sConfigMapVolume struct {
+	Name string `yaml:"name"`
+}
+
+type k8sSecretVolume struct {
+	SecretName string `yaml:"secretName"`
 }
 
 type k8sPersistentVolumeClaim struct {
@@ -251,7 +394,7 @@ func buildDeployment(spec AppSpec, meta k8sMetadata, labels, annotations map[str
 		ImagePullPolicy: spec.Image.ImagePullPolicy,
 		Ports:           containerPorts,
 		Env:             envVars,
-		VolumeMounts:    buildVolumeMounts(spec.VolumeMounts),
+		VolumeMounts:    append(buildVolumeMounts(spec.VolumeMounts), buildManagedVolumeMounts(spec)...),
 		Resources: k8sResources{
 			Requests: k8sResourceList{CPU: spec.Resources.Requests.CPU, Memory: spec.Resources.Requests.Memory},
 			Limits:   k8sResourceList{CPU: spec.Resources.Limits.CPU, Memory: spec.Resources.Limits.Memory},
@@ -270,7 +413,7 @@ func buildDeployment(spec AppSpec, meta k8sMetadata, labels, annotations map[str
 		progressDeadline = 300
 	}
 	podSpec := k8sPodSpec{
-		Volumes:         buildVolumes(spec.Volumes),
+		Volumes:         append(buildVolumes(spec.Volumes), buildManagedVolumes(spec)...),
 		Containers:      []k8sContainer{container},
 		SecurityContext: k8sPodSecurity{RunAsNonRoot: true, SeccompProfile: k8sSeccompProfile{Type: "RuntimeDefault"}},
 	}
@@ -309,7 +452,7 @@ func buildVolumes(volumes []Volume) []k8sVolume {
 	for _, v := range sorted {
 		out = append(out, k8sVolume{
 			Name: v.Name,
-			PersistentVolumeClaim: k8sPersistentVolumeClaim{
+			PersistentVolumeClaim: &k8sPersistentVolumeClaim{
 				ClaimName: v.PersistentVolumeClaim.ClaimName,
 				ReadOnly:  v.PersistentVolumeClaim.ReadOnly,
 			},

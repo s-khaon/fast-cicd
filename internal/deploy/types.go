@@ -139,6 +139,36 @@ type RolloutResult struct {
 	Conditions []string    `json:"conditions,omitempty"`
 }
 
+// WorkloadStatus 是部署详情页要展示的集群实时快照：
+// Deployment 副本与就绪情况、Pod 列表、以及与该应用相关的事件。
+type WorkloadStatus struct {
+	Namespace           string      `json:"namespace"`
+	AppName             string      `json:"app_name"`
+	Found               bool        `json:"found"`
+	DesiredReplicas     int32       `json:"desired_replicas"`
+	UpdatedReplicas     int32       `json:"updated_replicas"`
+	ReadyReplicas       int32       `json:"ready_replicas"`
+	AvailableReplicas   int32       `json:"available_replicas"`
+	UnavailableReplicas int32       `json:"unavailable_replicas"`
+	Generation          int64       `json:"generation"`
+	ObservedGeneration  int64       `json:"observed_generation"`
+	Conditions          []string    `json:"conditions,omitempty"`
+	Pods                []PodStatus `json:"pods,omitempty"`
+	Events              []Event     `json:"events,omitempty"`
+	FetchedAt           time.Time   `json:"fetched_at"`
+}
+
+// Event 是 namespace 事件中与该应用相关的一条记录。
+type Event struct {
+	Type      string    `json:"type"`
+	Reason    string    `json:"reason"`
+	Message   string    `json:"message"`
+	Object    string    `json:"object"`
+	Count     int32     `json:"count"`
+	FirstSeen time.Time `json:"first_seen"`
+	LastSeen  time.Time `json:"last_seen"`
+}
+
 // Cluster 是部署执行所需的集群能力，KubeCluster 为真实实现，FakeCluster 用于测试。
 type Cluster interface {
 	Preflight(ctx context.Context, in PreflightInput) (PreflightResult, error)
@@ -148,4 +178,8 @@ type Cluster interface {
 	WaitRollout(ctx context.Context, namespace, appName string, timeout, poll time.Duration) (RolloutResult, error)
 	Pods(ctx context.Context, namespace, appName string) ([]PodStatus, error)
 	Logs(ctx context.Context, namespace, appName string, maxBytes int64) (string, error)
+	// Inspect 只读获取 Deployment/Pod/Event 快照，用于部署详情页。
+	Inspect(ctx context.Context, namespace, appName string) (WorkloadStatus, error)
+	// PodLogs 读取单个 Pod（可选容器）的日志，供部署详情逐个 Pod 查看。
+	PodLogs(ctx context.Context, namespace, pod, container string, previous bool, tail int64) (string, error)
 }

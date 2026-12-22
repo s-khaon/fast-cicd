@@ -104,7 +104,7 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, &sid, "spec.generate", "deployment_spec", gen.Spec.ID.String(), "SUCCESS")
 
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"spec":          gen.Spec,
+		"spec":          maskDeploymentSpec(gen.Spec),
 		"validation":    gen.Validation,
 		"evidence":      gen.Evidence,
 		"fill_rate":     gen.Validation.FillRate,
@@ -453,13 +453,42 @@ func (s *Server) selectAIProvider(ctx context.Context, choice string) (ai.Provid
 	}
 }
 
+// maskSpecJSON 把 AppSpec 中的 Secret 值替换为占位符后再返回前端；
+// 数据库与渲染清单中的真实值保持不变。
+func maskSpecJSON(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	spec, err := appspec.ParseSpec(raw)
+	if err != nil || len(spec.Secrets) == 0 {
+		return raw
+	}
+	body, err := json.Marshal(spec.MaskSecrets())
+	if err != nil {
+		return raw
+	}
+	return body
+}
+
+// maskDeploymentSpec 返回打码后的 spec 副本，避免 Secret 明文出现在 API 响应里。
+func maskDeploymentSpec(spec model.DeploymentSpec) model.DeploymentSpec {
+	spec.AppSpecJSON = maskSpecJSON(spec.AppSpecJSON)
+	return spec
+}
+
+// maskDeployment 返回打码后的部署副本（部署记录里冗余保存了 spec 快照）。
+func maskDeployment(deployment model.Deployment) model.Deployment {
+	deployment.AppSpecJSON = maskSpecJSON(deployment.AppSpecJSON)
+	return deployment
+}
+
 func (s *Server) handleGetSpec(w http.ResponseWriter, r *http.Request) {
 	spec, project, _, ok := s.authorizeSpec(w, r, authz.DeploymentRead, "spec.read")
 	if !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"spec":    spec,
+		"spec":    maskDeploymentSpec(spec),
 		"project": project,
 	})
 }
@@ -501,6 +530,8 @@ func (s *Server) handlePatchSpec(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusConflict, CodeValidation, "当前 spec 无法解析，请重新生成")
 		return
 	}
+	// 前端回传的 Secret 值是占位符时，用服务端已保存的值补齐，避免「编辑其它字段清空密钥」。
+	newSpec = appspec.MergeMaskedSecrets(oldSpec, newSpec)
 	evidence := appspec.Evidence{}
 	if len(spec.EvidenceJSON) > 0 {
 		if err := json.Unmarshal(spec.EvidenceJSON, &evidence); err != nil {
@@ -564,7 +595,7 @@ func (s *Server) handlePatchSpec(w http.ResponseWriter, r *http.Request) {
 		s.transition(r, saved.SpaceID, "deployment_spec", saved.ID, "", saved.Status)
 		s.audit(r, &saved.SpaceID, "spec.update", "deployment_spec", saved.ID.String(), "SUCCESS")
 		writeJSON(w, http.StatusOK, map[string]any{
-			"spec": saved, "validation": validation, "evidence": evidence,
+			"spec": maskDeploymentSpec(saved), "validation": validation, "evidence": evidence,
 			"superseded_spec_id": spec.ID.String(), "revision": saved.Revision,
 		})
 		return
@@ -583,7 +614,7 @@ func (s *Server) handlePatchSpec(w http.ResponseWriter, r *http.Request) {
 		s.transition(r, saved.SpaceID, "deployment_spec", saved.ID, spec.Status, saved.Status)
 	}
 	s.audit(r, &saved.SpaceID, "spec.update", "deployment_spec", saved.ID.String(), "SUCCESS")
-	writeJSON(w, http.StatusOK, map[string]any{"spec": saved, "validation": validation, "evidence": evidence})
+	writeJSON(w, http.StatusOK, map[string]any{"spec": maskDeploymentSpec(saved), "validation": validation, "evidence": evidence})
 }
 
 func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
@@ -685,7 +716,7 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, &spec.SpaceID, "spec.confirm", "deploy_plan", savedPlan.PlanHash, "SUCCESS")
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"plan":     savedPlan,
-		"spec":     updated,
+		"spec":     maskDeploymentSpec(updated),
 		"manifest": savedPlan.ManifestYAML,
 		"diff":     savedPlan.DiffYAML,
 		"state":    appspec.EvaluatePlan(s.now(), savedPlan.ExpiresAt, savedPlan.InvalidatedAt, savedPlan.UsedAt),
