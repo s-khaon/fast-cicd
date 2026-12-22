@@ -404,6 +404,7 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/deployments/{did}/logs", s.handleDeploymentLogs)
 			r.Get("/deployments/{did}/manifest", s.handleDeploymentManifest)
 			r.Post("/deployments/{did}/rollback", s.handleRollbackDeployment)
+			r.Post("/deployments/{did}/retry", s.handleRetryDeployment)
 			r.Get("/spaces/{sid}/projects/{pid}/deployments", s.handleListDeployments)
 		})
 	})
@@ -751,4 +752,27 @@ func (s *Server) auditAs(r *http.Request, actor, spaceID *uuid.UUID, action, res
 		// 审计写入失败不应改变主流程结果，但必须留下错误日志。
 		s.log.Error("write audit event failed", "action", action, "error", err)
 	}
+}
+
+// auditContext 供后台任务（自动发布等无 HTTP 请求的场景）写审计事件。
+func (s *Server) auditContext(ctx context.Context, actor, spaceID *uuid.UUID, action, resourceType, resourceID, result string) {
+	event := model.AuditEvent{
+		SpaceID:      spaceID,
+		ActorID:      actor,
+		Action:       action,
+		ResourceType: resourceType,
+		ResourceID:   resourceID,
+		Result:       result,
+	}
+	if err := s.store.InsertAuditEvent(ctx, event); err != nil {
+		s.log.Error("write audit event failed", "action", action, "error", err)
+	}
+}
+
+// actorPtr 把可选的用户 ID 转成审计用的 actor 指针；uuid.Nil 视为系统触发。
+func actorPtr(id uuid.UUID) *uuid.UUID {
+	if id == uuid.Nil {
+		return nil
+	}
+	return &id
 }

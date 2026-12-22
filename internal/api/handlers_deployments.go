@@ -93,7 +93,7 @@ func (s *Server) handleDeployPlan(w http.ResponseWriter, r *http.Request) {
 		rollbackOf = &id
 	}
 	// plan 的占用与 revision 计算在 store 的 (target, namespace) 锁内原子完成。
-	deployment, err := s.createDeploymentRecord(r.Context(), project, spec, plan, target, rollbackOf, userFrom(r.Context()).ID)
+	deployment, err := s.createDeploymentRecord(r.Context(), project, spec, plan, target, rollbackOf, nil, userFrom(r.Context()).ID)
 	if err != nil {
 		s.writeDeployError(w, r, err)
 		return
@@ -115,7 +115,7 @@ func (s *Server) handleDeployPlan(w http.ResponseWriter, r *http.Request) {
 // errAppNameMismatch 表示 spec 中的应用名与项目应用名不一致（历史数据或绕过 PATCH 的写入）。
 var errAppNameMismatch = errors.New("spec 应用名与项目应用名不一致")
 
-func (s *Server) createDeploymentRecord(ctx context.Context, project model.Project, spec model.DeploymentSpec, plan model.DeployPlan, target model.Target, rollbackOf *uuid.UUID, actor uuid.UUID) (model.Deployment, error) {
+func (s *Server) createDeploymentRecord(ctx context.Context, project model.Project, spec model.DeploymentSpec, plan model.DeployPlan, target model.Target, rollbackOf, triggerBuild *uuid.UUID, actor uuid.UUID) (model.Deployment, error) {
 	appName := projectAppName(project)
 	if specApp := appNameFromSpec(spec.AppSpecJSON); specApp != "" && specApp != appName {
 		return model.Deployment{}, fmt.Errorf("%w: spec=%s project=%s", errAppNameMismatch, specApp, appName)
@@ -135,6 +135,8 @@ func (s *Server) createDeploymentRecord(ctx context.Context, project model.Proje
 		ManifestYAML: plan.ManifestYAML,
 		HealthResult: json.RawMessage(`{}`),
 		RollbackOf:   rollbackOf,
+		// TriggerBuildID 记录自动发布的来源构建，便于在部署详情追溯。
+		TriggerBuildID: triggerBuild,
 	})
 	if err != nil {
 		return model.Deployment{}, err
@@ -316,7 +318,7 @@ func (s *Server) autoRollback(ctx context.Context, failed model.Deployment, acto
 		s.addDeployEvent(ctx, failed.ID, "ROLLBACK", "生成回滚 DeployPlan 失败，转人工处理")
 		return
 	}
-	rollbackDeployment, err := s.createDeploymentRecord(ctx, project, previousSpec, plan, target, &failed.ID, derefUUID(actor))
+	rollbackDeployment, err := s.createDeploymentRecord(ctx, project, previousSpec, plan, target, &failed.ID, nil, derefUUID(actor))
 	if err != nil {
 		s.addDeployEvent(ctx, failed.ID, "ROLLBACK", "创建回滚部署记录失败，转人工处理")
 		return
@@ -385,7 +387,7 @@ func (s *Server) handleRollbackDeployment(w http.ResponseWriter, r *http.Request
 		})
 		return
 	}
-	rollbackDeployment, err := s.createDeploymentRecord(r.Context(), project, previousSpec, plan, target, &deployment.ID, user.ID)
+	rollbackDeployment, err := s.createDeploymentRecord(r.Context(), project, previousSpec, plan, target, &deployment.ID, nil, user.ID)
 	if err != nil {
 		s.writeDeployError(w, r, err)
 		return
@@ -401,6 +403,108 @@ func (s *Server) handleRollbackDeployment(w http.ResponseWriter, r *http.Request
 		rollbackDeployment = latest
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deployment": rollbackDeployment, "plan": plan, "previous_revision": previous.Revision})
+}
+
+type retryDeploymentRequest struct {
+	Apply bool `json:"apply"`
+}
+
+// handleRetryDeployment 沿用失败部署的同一 spec 重新生成 plan 并执行。
+// PATCH spec 会生成新 revision，因此重试必须走这里而不是让用户改 spec。
+func (s *Server) handleRetryDeployment(w http.ResponseWriter, r *http.Request) {
+	deployment, project, user, ok := s.authorizeDeployment(w, r, authz.DeploymentCreate, "deployment.retry")
+	if !ok {
+		return
+	}
+	var req retryDeploymentRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if deployment.Status != model.DeployFailed {
+		writeError(w, r, http.StatusConflict, "DEPLOYMENT_NOT_RETRYABLE", "只有失败（FAILED）的部署可以重试")
+		return
+	}
+	spec, err := s.store.GetDeploymentSpec(r.Context(), deployment.SpecID)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	target, err := s.store.GetTarget(r.Context(), deployment.SpaceID, deployment.TargetID)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	if project.TargetID == nil || *project.TargetID != target.ID {
+		writeError(w, r, http.StatusConflict, "TARGET_MISMATCH", "项目的 target 已变更，请重新生成 spec")
+		return
+	}
+	var current appspec.AppSpec
+	if err := json.Unmarshal(spec.AppSpecJSON, &current); err != nil {
+		writeError(w, r, http.StatusConflict, CodeValidation, "spec 无法解析，请重新生成")
+		return
+	}
+	if current.App.Name != projectAppName(project) {
+		writeError(w, r, http.StatusUnprocessableEntity, "APP_NAME_IMMUTABLE",
+			"spec 的应用名与项目应用名不一致，请重新生成 spec")
+		return
+	}
+	allowedDigests, quota, existingHosts, err := s.validationContext(r.Context(), project, spec)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	var evidence appspec.Evidence
+	if len(spec.EvidenceJSON) > 0 {
+		_ = json.Unmarshal(spec.EvidenceJSON, &evidence)
+	}
+	if evidence.Fields == nil {
+		evidence.Fields = map[string]appspec.FieldMeta{}
+	}
+	rawSpec, _ := json.Marshal(current)
+	validation := appspec.Validate(appspec.ValidationInput{
+		Spec:           current,
+		Evidence:       evidence,
+		AllowedDigests: allowedDigests,
+		ExistingHosts:  existingHosts,
+		Quota:          quota,
+		RawJSON:        rawSpec,
+	})
+	if validation.Status != appspec.StatusPendingConfirm {
+		writeError(w, r, http.StatusUnprocessableEntity, model.ErrSpecNotConfirmable,
+			"spec 已不满足当前校验，请修正后重试", issueDetails(validation.Issues)...)
+		return
+	}
+	plan, err := s.planForSpec(r.Context(), user.ID, spec, project, target, deployment.Namespace, current)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	if !req.Apply {
+		s.audit(r, &deployment.SpaceID, "deployment.retry_plan", "deploy_plan", plan.PlanHash, "SUCCESS")
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"plan":            plan,
+			"manifest":        plan.ManifestYAML,
+			"deployment":      deployment,
+			"require_confirm": true,
+		})
+		return
+	}
+	retried, err := s.createDeploymentRecord(r.Context(), project, spec, plan, target, nil, nil, user.ID)
+	if err != nil {
+		s.writeDeployError(w, r, err)
+		return
+	}
+	s.audit(r, &retried.SpaceID, "deployment.retry", "deployment", retried.ID.String(), "SUCCESS")
+	if s.deployAsync {
+		go s.executeDeployment(context.Background(), retried, plan, spec, project, target, &user.ID, true)
+		writeJSON(w, http.StatusAccepted, map[string]any{"deployment": retried, "plan": plan})
+		return
+	}
+	s.executeDeployment(r.Context(), retried, plan, spec, project, target, &user.ID, true)
+	if latest, err := s.store.GetDeployment(r.Context(), retried.ID); err == nil {
+		retried = latest
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deployment": retried, "plan": plan})
 }
 
 func (s *Server) handleGetDeployment(w http.ResponseWriter, r *http.Request) {

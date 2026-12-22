@@ -602,6 +602,10 @@ func (f *fakeStore) InsertAuditEvent(_ context.Context, e model.AuditEvent) erro
 	return nil
 }
 
+func (f *fakeStore) GetAutoDeployAttemptByBuild(context.Context, uuid.UUID) (model.AutoDeployAttempt, error) {
+	return model.AutoDeployAttempt{}, store.ErrNotFound
+}
+
 func (f *fakeStore) ListSystemSettings(context.Context) ([]model.SystemSetting, error) {
 	out := make([]model.SystemSetting, 0, len(f.settings))
 	for _, item := range f.settings {

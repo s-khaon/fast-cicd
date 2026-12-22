@@ -1942,6 +1942,8 @@ function projectSettingsTab(project, projectId, detail) {
             <label class="field">Dockerfile 路径<input name="dockerfile_path" value="${esc(project.dockerfile_path || "Dockerfile")}" placeholder="Dockerfile"></label>
             <label class="field">镜像仓库<input name="image_repository" value="${esc(project.image_repository || "")}" placeholder="namespace/app"></label>
             <label class="field">构建超时（秒）<input name="build_timeout_seconds" type="number" min="60" max="14400" step="60" value="${esc(project.build_timeout_seconds || "")}" placeholder="留空使用全局默认"><span class="hint">留空回退全局 runtime.build_timeout；范围 60-14400 秒</span></label>
+            <label class="check-field"><input type="checkbox" name="auto_deploy_enabled" ${project.auto_deploy_enabled ? "checked" : ""}><span>构建成功后自动发布</span></label>
+            <label class="field">自动发布分支 / tag<input name="auto_deploy_refs" value="${esc((project.auto_deploy_refs || []).join(", "))}" placeholder="留空表示所有分支"><span class="hint">逗号分隔、精确匹配；留空表示任意分支或 tag 的构建成功都自动发布</span></label>
             ${targetField}
             ${registryField}
           </div>
@@ -2020,6 +2022,7 @@ function renderBuild(route) {
   const timeline = data.timeline || [];
   const active = ["QUEUED", "BUILDING", "PUSHING"].includes(build.status);
   const buildArgsText = Object.entries(parseBuildArgsObject(build.build_args)).map(([key, value]) => `${key}=${value}`).join(" · ");
+  const autoDeploy = data.auto_deploy;
   const artifactRows = artifacts.map((artifact) => [
     td(`<span class="mono">${esc(shortDigest(artifact.digest, 28))}</span>`),
     td(esc(artifact.registry || "—"), "col-optional"),
@@ -2044,6 +2047,7 @@ function renderBuild(route) {
       ${project ? `<button class="btn sm primary" type="button" data-action="rebuild" data-project="${project.id}" data-build="${build.id}" data-ref="${esc(build.ref || "")}" ${project.status !== "READY" ? `disabled title="项目尚未通过校验，请先重新校验"` : ""}>重新构建</button>` : ""}
       ${project ? `<a class="btn sm" href="#/projects/${project.id}">返回项目</a>` : `<a class="btn sm" href="#/builds">返回构建列表</a>`}
       ${helpErrorButton(build.error_code)}`) : ""}
+    ${autoDeploy ? autoDeployNotice(autoDeploy) : ""}
     <div class="stack">
       <div class="card">
         <div class="card-head"><div class="card-title">构建信息</div></div>
@@ -2079,6 +2083,25 @@ function renderBuild(route) {
         <div class="card-body tight">${table([th("从"), th("到"), th("时间", "col-optional")], timelineRows, "暂无状态记录。")}</div>
       </div>
     </div>`;
+}
+
+// autoDeployNotice 把「构建成功后自动发布」的记录渲染成构建详情页的站内提醒。
+function autoDeployNotice(attempt) {
+  const labels = {
+    STARTED: "自动发布已开始",
+    SUCCEEDED: "自动发布成功",
+    FAILED: "自动发布失败",
+    SKIPPED: "自动发布已跳过",
+  };
+  const tones = { STARTED: "info", SUCCEEDED: "ok", FAILED: "warn", SKIPPED: "warn" };
+  const label = labels[attempt.status] || "自动发布";
+  const reason = attempt.reason ? ` · ${esc(attempt.reason)}` : "";
+  const reasonCode = attempt.reason_code ? `（${esc(attempt.reason_code)}）` : "";
+  const link = attempt.deployment_id
+    ? ` <a class="btn sm" href="#/deployments/${attempt.deployment_id}">查看部署</a>`
+    : "";
+  const hint = attempt.status === "STARTED" ? " · 部署进行中，打开部署详情可看实时进度" : "";
+  return notice(tones[attempt.status] || "info", `<b>${esc(label)}</b>${reasonCode}${reason}${hint}${link}`);
 }
 
 // ---------- 部署列表 ----------
@@ -2158,11 +2181,12 @@ function renderDeployment(route) {
       <span id="dep-live" class="badge ${statusTone(dep.status)}">${esc(dep.status)}</span>
       <button class="btn" type="button" data-action="refresh">刷新</button>
       <a class="btn" href="#/projects/${dep.project_id}/deployments">项目部署</a>
+      <button class="btn primary" type="button" data-action="retry" data-id="${dep.id}" ${dep.status === "FAILED" && can("deployment.create") ? "" : "hidden"}>重试部署</button>
       <button class="btn danger" type="button" data-action="rollback" data-id="${dep.id}" ${rollbackable && can("deployment.rollback") ? "" : `disabled title="${esc(can("deployment.rollback") ? "没有可回滚的上一 revision" : permissionTip("deployment.rollback"))}"`}>回滚到上一 revision</button>
     `)}
     ${dep.error_code ? errorNotice(dep.error_code, dep.error_detail || "部署失败", `
       <a class="btn sm" href="#/projects/${dep.project_id}">返回项目</a>
-      <a class="btn sm primary" href="#/deploy?project=${dep.project_id}">重试部署</a>
+      ${dep.status === "FAILED" && can("deployment.create") ? `<button class="btn sm primary" type="button" data-action="retry" data-id="${dep.id}">沿用当前 spec 重试</button>` : `<a class="btn sm" href="#/deploy?project=${dep.project_id}">重新生成 spec</a>`}
       ${rollbackable && can("deployment.rollback") ? `<button class="btn sm" type="button" data-action="rollback" data-id="${dep.id}">回滚到上一 revision</button>` : ""}
       ${helpErrorButton(dep.error_code)}`) : ""}
     ${!terminal ? notice("info", "部署正在执行，页面每 2 秒自动刷新；离开页面会停止轮询。") : ""}
@@ -2180,6 +2204,7 @@ function renderDeployment(route) {
             <div class="meta-item"><div class="m-label">结束</div><div class="m-value">${esc(fmtTime(dep.finished_at))}</div></div>
             <div class="meta-item"><div class="m-label">耗时</div><div class="m-value">${esc(fmtDuration(dep.started_at, dep.finished_at))}</div></div>
             <div class="meta-item"><div class="m-label">回滚自</div><div class="m-value">${esc(dep.rollback_of || "—")}</div></div>
+            <div class="meta-item"><div class="m-label">触发方式</div><div class="m-value">${dep.trigger_build_id ? `构建成功后自动发布 · <a class="mono" href="#/builds/${dep.trigger_build_id}">${esc(dep.trigger_build_id.slice(0, 8))}</a>` : "手动部署"}</div></div>
           </div>
         </div>
       </div>
@@ -2672,6 +2697,12 @@ function openBuildStream(id) {
         return;
       }
       renderCurrent();
+      // 构建成功可能触发自动发布：稍等一次刷新，让站内提醒带上部署链接与结果。
+      setTimeout(async () => {
+        if (state.route.name !== "build" || state.route.id !== id) return;
+        await loadBuild(id, true).catch(() => {});
+        if (state.route.name === "build" && state.route.id === id) renderCurrent();
+      }, 6000);
     }).catch(() => {});
   });
   source.onerror = () => {
@@ -4270,6 +4301,15 @@ async function submitProjectEdit(form) {
   }
   const registrySelect = field(form, "registry_credential_id");
   if (registrySelect) body.registry_credential_id = registrySelect.value;
+  const autoDeployToggle = field(form, "auto_deploy_enabled");
+  if (autoDeployToggle) body.auto_deploy_enabled = autoDeployToggle.checked;
+  const autoDeployRefsInput = field(form, "auto_deploy_refs");
+  if (autoDeployRefsInput) {
+    body.auto_deploy_refs = autoDeployRefsInput.value
+      .split(/[,，\s]+/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
   if (!body.name) throw new Error("项目名称不能为空");
   await api(`/spaces/${state.space.id}/projects/${projectId}`, { method: "PATCH", body });
   toast("项目设置已更新", "ok");
@@ -5496,6 +5536,36 @@ async function applyRollback(id) {
   }
 }
 
+async function previewRetry(id) {
+  try {
+    const data = await api(`/deployments/${id}/retry`, { method: "POST", body: { apply: false } });
+    openModal("重试部署", `
+      <p>沿用该部署的同一 spec 重新生成 plan（不修改 spec、不新增 spec revision）：</p>
+      <p class="mono">plan ${esc(shortDigest(data.plan.plan_hash, 20))}</p>
+      ${notice("warn", "确认后立即执行，会创建新的 deployment revision。")}
+      <details class="advanced" ${data.plan.diff_yaml ? "open" : ""}><summary>与原清单的差异</summary><div class="advanced-body"><pre class="log">${esc(data.plan.diff_yaml || "无变更")}</pre></div></details>
+    `, `<button class="btn" type="button" data-action="close-modal">取消</button>
+      <button class="btn primary" type="button" data-action="do-retry" data-id="${esc(id)}">确认重试</button>`);
+  } catch (err) {
+    showApiError(err);
+  }
+}
+
+async function applyRetry(id) {
+  const button = $('[data-action="do-retry"]');
+  setBusy(button, true);
+  try {
+    const data = await api(`/deployments/${id}/retry`, { method: "POST", body: { apply: true } });
+    closeModal();
+    toast("重试已提交", "ok");
+    state.loadedAt.deps = {};
+    navigate(`#/deployments/${data.deployment.id}`);
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
+}
+
 async function probeTarget(id) {
   try {
     await api(`/spaces/${state.space.id}/targets/${id}/probe`, { method: "POST", body: {} });
@@ -5716,6 +5786,8 @@ async function handleAction(action, element) {
     case "cancel-build": await cancelBuild(element.dataset.id); break;
     case "rebuild": await rebuild(element.dataset.project, element.dataset.ref, element.dataset.build || ""); break;
     case "rollback": await previewRollback(element.dataset.id); break;
+    case "retry": await previewRetry(element.dataset.id); break;
+    case "do-retry": await applyRetry(element.dataset.id); break;
     case "do-rollback": await applyRollback(element.dataset.id); break;
     case "revoke-credential": confirmRevoke(element.dataset.id); break;
     case "do-revoke": await revokeCredential(element.dataset.id); break;

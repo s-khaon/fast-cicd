@@ -5,6 +5,17 @@
 
 ## [Unreleased]
 
+## [0.1.21] - 2026-12-22
+
+### Added
+
+- **构建成功后自动发布**：项目级开关 `project.auto_deploy_enabled`（默认关闭，不影响手动部署），`project.auto_deploy_refs` 可限定只在指定分支或 tag 的构建成功时触发（空表示全部）。触发后复用「生成 spec → 渲染 plan → 执行部署」流程，`deployment.trigger_build_id` 记录来源构建，`auto_deploy_attempt` 记录开始/成功/失败/跳过及原因；构建详情页新增站内提醒条，部署详情页标注「构建成功后自动发布」。
+- **失败部署重试**：新增 `POST /api/v1/deployments/{id}/retry`，沿用失败部署的同一 spec 重新生成 plan；`apply=false` 只返回 plan 供预览，`apply=true` 直接执行，部署详情页对应新增「重试部署」按钮。
+
+### Changed
+
+- 生成 AppSpec 的逻辑抽成 `Server.generateSpec`，手动生成与自动发布共用同一实现；`planForSpec` 改为接受 `context` 与 actor，支持后台任务（无 HTTP 请求）生成 plan。
+
 ## [0.1.20] - 2026-12-22
 
 ### Fixed

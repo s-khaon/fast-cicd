@@ -151,7 +151,7 @@ type Store interface {
 	GetProject(ctx context.Context, spaceID, projectID uuid.UUID) (model.Project, error)
 	ListProjects(ctx context.Context, spaceID uuid.UUID) ([]model.Project, error)
 	UpdateProjectValidated(ctx context.Context, projectID uuid.UUID, status string, validatedAt time.Time) (model.Project, error)
-	UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, defaultBranch string, status string, validatedAt *time.Time) (model.Project, error)
+	UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, autoDeployEnabled bool, autoDeployRefs []string, defaultBranch string, status string, validatedAt *time.Time) (model.Project, error)
 	GetSourceConnection(ctx context.Context, projectID uuid.UUID) (model.SourceConnection, error)
 
 	// v3 引导层：跳过/完成状态与内置示例项目清理。
@@ -202,6 +202,11 @@ type Store interface {
 	LatestSuccessfulDeployment(ctx context.Context, targetID uuid.UUID, namespace, appName string, beforeRevision int) (model.Deployment, error)
 	AppendDeploymentEvent(ctx context.Context, event model.DeploymentEvent) (model.DeploymentEvent, error)
 	ListDeploymentEvents(ctx context.Context, deploymentID uuid.UUID, afterID int64, limit int) ([]model.DeploymentEvent, error)
+
+	// 构建成功后自动发布的尝试记录（一个构建最多一条）。
+	CreateAutoDeployAttempt(ctx context.Context, a model.AutoDeployAttempt) (model.AutoDeployAttempt, error)
+	UpdateAutoDeployAttempt(ctx context.Context, id uuid.UUID, status, reasonCode, reason string, deploymentID *uuid.UUID) (model.AutoDeployAttempt, error)
+	GetAutoDeployAttemptByBuild(ctx context.Context, buildID uuid.UUID) (model.AutoDeployAttempt, error)
 
 	// P1-lite 平台镜像自升级。
 	CreateSystemUpgrade(ctx context.Context, u model.SystemUpgrade) (model.SystemUpgrade, error)

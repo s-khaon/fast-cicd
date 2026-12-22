@@ -414,11 +414,19 @@ func (s *Server) handleGetBuild(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	// 自动发布记录：构建成功后由服务端产生，用于站内提醒与追溯；没有记录时返回 null。
+	var autoDeploy *model.AutoDeployAttempt
+	if attempt, err := s.store.GetAutoDeployAttemptByBuild(r.Context(), build.ID); err == nil {
+		autoDeploy = &attempt
+	} else if !errors.Is(err, store.ErrNotFound) {
+		s.log.Warn("load auto deploy attempt failed", "build_id", build.ID, "error", err)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"build":     build,
-		"project":   project,
-		"artifacts": artifacts,
-		"timeline":  timeline,
+		"build":       build,
+		"project":     project,
+		"artifacts":   artifacts,
+		"timeline":    timeline,
+		"auto_deploy": autoDeploy,
 	})
 }
 

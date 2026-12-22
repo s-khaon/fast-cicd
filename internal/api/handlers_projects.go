@@ -365,6 +365,10 @@ type updateProjectRequest struct {
 	DefaultBranch        *string `json:"default_branch"`
 	// BuildTimeoutSeconds 项目级构建超时；0 表示清除（回退全局 runtime.build_timeout）。
 	BuildTimeoutSeconds *int `json:"build_timeout_seconds"`
+	// AutoDeployEnabled 构建成功后自动发布；默认关闭，不改变手动部署行为。
+	AutoDeployEnabled *bool `json:"auto_deploy_enabled"`
+	// AutoDeployRefs 限定触发自动发布的分支或 tag；空数组表示所有 ref 都触发。
+	AutoDeployRefs *[]string `json:"auto_deploy_refs"`
 }
 
 func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
@@ -479,6 +483,22 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 			defaultBranch = trimmed
 		}
 	}
+	autoDeployEnabled := project.AutoDeployEnabled
+	if req.AutoDeployEnabled != nil {
+		autoDeployEnabled = *req.AutoDeployEnabled
+	}
+	autoDeployRefs := project.AutoDeployRefs
+	if req.AutoDeployRefs != nil {
+		refs, err := normalizeAutoDeployRefs(*req.AutoDeployRefs)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, err.Error())
+			return
+		}
+		autoDeployRefs = refs
+	}
+	if autoDeployRefs == nil {
+		autoDeployRefs = []string{}
+	}
 	needValidate := dockerfilePath != project.DockerfilePath || defaultBranch != sc.DefaultBranch
 	status := project.Status
 	validatedAt := sc.LastValidatedAt
@@ -510,7 +530,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		validatedAt = &now
 	}
 	updated, err := s.store.UpdateProjectConfig(r.Context(), sid, pid, name, dockerfilePath, imageRepo,
-		targetID, registryCredID, buildTimeout, defaultBranch, status, validatedAt)
+		targetID, registryCredID, buildTimeout, autoDeployEnabled, autoDeployRefs, defaultBranch, status, validatedAt)
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return

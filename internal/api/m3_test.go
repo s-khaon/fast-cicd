@@ -168,6 +168,43 @@ func (m *m2Store) ListDeploymentEvents(_ context.Context, deploymentID uuid.UUID
 	return out, nil
 }
 
+func (m *m2Store) CreateAutoDeployAttempt(_ context.Context, a model.AutoDeployAttempt) (model.AutoDeployAttempt, error) {
+	for _, existing := range m.autoDeploys {
+		if existing.BuildID == a.BuildID {
+			return model.AutoDeployAttempt{}, store.ErrConflict
+		}
+	}
+	a.CreatedAt = time.Unix(1000, 0)
+	a.UpdatedAt = a.CreatedAt
+	m.autoDeploys[a.ID] = a
+	return a, nil
+}
+
+func (m *m2Store) UpdateAutoDeployAttempt(_ context.Context, id uuid.UUID, status, reasonCode, reason string, deploymentID *uuid.UUID) (model.AutoDeployAttempt, error) {
+	a, ok := m.autoDeploys[id]
+	if !ok {
+		return model.AutoDeployAttempt{}, store.ErrNotFound
+	}
+	a.Status = status
+	a.ReasonCode = reasonCode
+	a.Reason = reason
+	if deploymentID != nil {
+		a.DeploymentID = deploymentID
+	}
+	a.UpdatedAt = time.Unix(1000, 0)
+	m.autoDeploys[id] = a
+	return a, nil
+}
+
+func (m *m2Store) GetAutoDeployAttemptByBuild(_ context.Context, buildID uuid.UUID) (model.AutoDeployAttempt, error) {
+	for _, a := range m.autoDeploys {
+		if a.BuildID == buildID {
+			return a, nil
+		}
+	}
+	return model.AutoDeployAttempt{}, store.ErrNotFound
+}
+
 func newM3Server(t *testing.T, st *m2Store, files map[string]string) (*Server, string, uuid.UUID, seededProject, *deploy.FakeCluster) {
 	t.Helper()
 	srv, token, spaceID, seeded := newM2Server(t, st, files)
@@ -578,5 +615,250 @@ func TestM3PVCNotBoundAbortsBeforeApply(t *testing.T) {
 	}
 	if fake.SecretEnsured {
 		t.Fatal("imagePullSecret must not be written before PVC preflight passes")
+	}
+}
+
+// TestM3RetryFailedDeployment 覆盖「失败后沿用同一 spec 重试」：
+// 重试重新生成 plan，不新增 spec revision，也不会触发新构建。
+func TestM3RetryFailedDeployment(t *testing.T) {
+	st := newM2Store()
+	srv, token, spaceID, seeded, fake := newM3Server(t, st, map[string]string{
+		"Dockerfile": "FROM node:20\nEXPOSE 3000\n",
+	})
+	h := srv.Handler()
+	digest := "sha256:" + strings.Repeat("7", 64)
+	setArtifactDigest(st, seeded, digest)
+	generated, plan := preparePlan(t, h, token, spaceID, seeded.project.ID)
+
+	fake.PreflightErr = deploy.NewError(deploy.ErrRBACDenied, "凭证在 namespace app-a 内权限不足")
+	failed := deployPlan(t, h, token, plan.PlanHash)
+	if failed.Status != model.DeployFailed || failed.ErrorCode != deploy.ErrRBACDenied {
+		t.Fatalf("deployment = %+v", failed)
+	}
+	fake.PreflightErr = nil
+
+	buildCount := len(st.builds)
+	rec := doRequest(t, h, http.MethodPost, "/api/v1/deployments/"+failed.ID.String()+"/retry",
+		map[string]any{"apply": false}, token)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("retry plan = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var preview struct {
+		Plan       model.DeployPlan `json:"plan"`
+		RequireOK  bool             `json:"require_confirm"`
+		Deployment model.Deployment `json:"deployment"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &preview); err != nil {
+		t.Fatal(err)
+	}
+	if !preview.RequireOK || preview.Plan.SpecID != generated.Spec.ID {
+		t.Fatalf("preview = %+v", preview)
+	}
+
+	rec = doRequest(t, h, http.MethodPost, "/api/v1/deployments/"+failed.ID.String()+"/retry",
+		map[string]any{"apply": true}, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("retry = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var retried struct {
+		Deployment model.Deployment `json:"deployment"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &retried); err != nil {
+		t.Fatal(err)
+	}
+	if retried.Deployment.Status != model.DeploySucceeded || retried.Deployment.ImageDigest != digest {
+		t.Fatalf("retried = %+v", retried.Deployment)
+	}
+	if retried.Deployment.SpecID != failed.SpecID || retried.Deployment.Revision != failed.Revision+1 {
+		t.Fatalf("retried spec/revision = %s/%d", retried.Deployment.SpecID, retried.Deployment.Revision)
+	}
+	if len(st.builds) != buildCount {
+		t.Fatalf("retry should not create builds")
+	}
+	// 已成功的部署不允许重试。
+	rec = doRequest(t, h, http.MethodPost, "/api/v1/deployments/"+retried.Deployment.ID.String()+"/retry",
+		map[string]any{"apply": true}, token)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("retry succeeded deployment = %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// seedQueuedBuild 造一个等待 Runner 回传结果的构建，用于触发自动发布。
+func seedQueuedBuild(st *m2Store, seeded seededProject, ref string) model.Build {
+	build := model.Build{
+		ID:         uuid.New(),
+		SpaceID:    seeded.project.SpaceID,
+		ProjectID:  seeded.project.ID,
+		CommitSHA:  "89abcdef0123456789abcdef0123456789abcdef",
+		Ref:        ref,
+		Status:     model.BuildQueued,
+		ConfigJSON: json.RawMessage(`{}`),
+		CreatedAt:  time.Unix(1100, 0),
+		UpdatedAt:  time.Unix(1100, 0),
+	}
+	st.builds[build.ID] = build
+	return build
+}
+
+// reportBuildResult 模拟 Runner 回传构建结果。
+func reportBuildResult(t *testing.T, h http.Handler, build model.Build, status, digest string) {
+	t.Helper()
+	raw, _ := json.Marshal(map[string]any{
+		"status":     status,
+		"error_code": "",
+		"digest":     digest,
+		"tags":       []string{"main-0123456"},
+		"registry":   "harbor.example.com",
+		"repository": "team/web",
+	})
+	req := newRunnerRequest(t, http.MethodPost, "/internal/v1/builds/"+build.ID.String()+"/result", raw)
+	rec := newResponseRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("build result = %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// enableAutoDeploy 通过项目 PATCH 打开自动发布并设置 ref 白名单。
+func enableAutoDeploy(t *testing.T, h http.Handler, token string, spaceID, projectID uuid.UUID, refs []string) {
+	t.Helper()
+	rec := doRequest(t, h, http.MethodPatch,
+		"/api/v1/spaces/"+spaceID.String()+"/projects/"+projectID.String(),
+		map[string]any{"auto_deploy_enabled": true, "auto_deploy_refs": refs}, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("enable auto deploy = %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestM3AutoDeployOnBuildSuccess(t *testing.T) {
+	st := newM2Store()
+	srv, token, spaceID, seeded, _ := newM3Server(t, st, map[string]string{
+		"Dockerfile": "FROM node:20\nEXPOSE 3000\n",
+	})
+	h := srv.Handler()
+
+	// 1. 默认关闭：构建成功也不触发自动发布。
+	if seeded.project.AutoDeployEnabled || len(seeded.project.AutoDeployRefs) != 0 {
+		t.Fatalf("auto deploy should default to off: %+v", seeded.project)
+	}
+	disabledBuild := seedQueuedBuild(st, seeded, "main")
+	reportBuildResult(t, h, disabledBuild, model.BuildSucceeded, "sha256:"+strings.Repeat("b", 64))
+	if len(st.autoDeploys) != 0 || len(st.deployments) != 0 {
+		t.Fatalf("disabled auto deploy must not deploy: attempts=%d deployments=%d", len(st.autoDeploys), len(st.deployments))
+	}
+
+	// 2. 只允许 release 分支：main 上的成功构建不触发。
+	enableAutoDeploy(t, h, token, spaceID, seeded.project.ID, []string{"release"})
+	otherRefBuild := seedQueuedBuild(st, seeded, "main")
+	reportBuildResult(t, h, otherRefBuild, model.BuildSucceeded, "sha256:"+strings.Repeat("c", 64))
+	if len(st.autoDeploys) != 0 {
+		t.Fatalf("ref mismatch must not trigger auto deploy")
+	}
+
+	// 3. 命中 ref 但构建失败：不触发。
+	failedBuild := seedQueuedBuild(st, seeded, "release")
+	reportBuildResult(t, h, failedBuild, model.BuildFailed, "")
+	if len(st.autoDeploys) != 0 || len(st.deployments) != 0 {
+		t.Fatalf("failed build must not trigger auto deploy")
+	}
+
+	// 4. 开关打开 + ref 命中 + 构建成功：自动生成 spec、部署，并留下站内记录。
+	enableAutoDeploy(t, h, token, spaceID, seeded.project.ID, []string{"release"})
+	digest := "sha256:" + strings.Repeat("d", 64)
+	autoBuild := seedQueuedBuild(st, seeded, "release")
+	reportBuildResult(t, h, autoBuild, model.BuildSucceeded, digest)
+	if len(st.autoDeploys) != 1 || len(st.deployments) != 1 {
+		t.Fatalf("auto deploy attempts=%d deployments=%d", len(st.autoDeploys), len(st.deployments))
+	}
+	var attempt model.AutoDeployAttempt
+	for _, item := range st.autoDeploys {
+		attempt = item
+	}
+	if attempt.Status != model.AutoDeploySucceeded || attempt.BuildID != autoBuild.ID || attempt.DeploymentID == nil {
+		t.Fatalf("attempt = %+v", attempt)
+	}
+	deployment := st.deployments[*attempt.DeploymentID]
+	if deployment.Status != model.DeploySucceeded || deployment.ImageDigest != digest {
+		t.Fatalf("deployment = %+v", deployment)
+	}
+	if deployment.TriggerBuildID == nil || *deployment.TriggerBuildID != autoBuild.ID {
+		t.Fatalf("deployment trigger build = %v", deployment.TriggerBuildID)
+	}
+
+	// 构建详情页据此渲染站内提醒。
+	rec := doRequest(t, h, http.MethodGet, "/api/v1/builds/"+autoBuild.ID.String(), nil, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get build = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var detail struct {
+		AutoDeploy *model.AutoDeployAttempt `json:"auto_deploy"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.AutoDeploy == nil || detail.AutoDeploy.Status != model.AutoDeploySucceeded {
+		t.Fatalf("build detail auto_deploy = %+v", detail.AutoDeploy)
+	}
+
+	// 关闭开关后不再触发。
+	rec = doRequest(t, h, http.MethodPatch,
+		"/api/v1/spaces/"+spaceID.String()+"/projects/"+seeded.project.ID.String(),
+		map[string]any{"auto_deploy_enabled": false}, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable auto deploy = %d body=%s", rec.Code, rec.Body.String())
+	}
+	afterOff := seedQueuedBuild(st, seeded, "release")
+	reportBuildResult(t, h, afterOff, model.BuildSucceeded, "sha256:"+strings.Repeat("e", 64))
+	if len(st.autoDeploys) != 1 {
+		t.Fatalf("auto deploy off must not trigger again, attempts=%d", len(st.autoDeploys))
+	}
+}
+
+func TestM3AutoDeploySkipsWithoutTarget(t *testing.T) {
+	st := newM2Store()
+	srv, token, spaceID, seeded, _ := newM3Server(t, st, map[string]string{
+		"Dockerfile": "FROM node:20\nEXPOSE 3000\n",
+	})
+	h := srv.Handler()
+	enableAutoDeploy(t, h, token, spaceID, seeded.project.ID, nil)
+
+	// 未绑定 target 时自动发布必须跳过，并把原因留在站内记录里。
+	project, err := st.GetProject(context.Background(), spaceID, seeded.project.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	project.TargetID = nil
+	st.projects[project.ID] = project
+
+	build := seedQueuedBuild(st, seeded, "main")
+	reportBuildResult(t, h, build, model.BuildSucceeded, "sha256:"+strings.Repeat("f", 64))
+	if len(st.autoDeploys) != 1 {
+		t.Fatalf("auto deploy attempts = %d", len(st.autoDeploys))
+	}
+	var attempt model.AutoDeployAttempt
+	for _, item := range st.autoDeploys {
+		attempt = item
+	}
+	if attempt.Status != model.AutoDeploySkipped || attempt.ReasonCode != "NO_TARGET" {
+		t.Fatalf("attempt = %+v", attempt)
+	}
+	if attempt.Reason == "" {
+		t.Fatal("skipped attempt must explain why")
+	}
+	if len(st.deployments) != 0 {
+		t.Fatalf("skipped auto deploy must not create deployments, got %d", len(st.deployments))
+	}
+}
+
+func TestM3AutoDeploySkipReasonForNeedsInput(t *testing.T) {
+	gen := specGeneration{
+		Spec: model.DeploymentSpec{Status: model.SpecNeedsInput},
+		Validation: appspec.ValidationResult{Issues: []appspec.Issue{
+			{Field: "ports[0].container_port", Message: "置信度 0.50 低于阈值 0.60"},
+		}},
+	}
+	reason := autoDeploySkipReason(gen)
+	if !strings.Contains(reason, "人工补全") || !strings.Contains(reason, "ports[0].container_port") {
+		t.Fatalf("skip reason = %q", reason)
 	}
 }

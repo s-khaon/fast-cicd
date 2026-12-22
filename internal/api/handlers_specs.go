@@ -47,6 +47,15 @@ type confirmSpecRequest struct {
 	IngressHost string `json:"ingress_host"`
 }
 
+// specGeneration 是一次 AppSpec 生成的结果；手动生成与自动发布共用。
+type specGeneration struct {
+	Spec          model.DeploymentSpec
+	Validation    appspec.ValidationResult
+	Evidence      appspec.Evidence
+	AdoptedFields []string
+	IngressClass  string
+}
+
 func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 	sid, ok := pathUUID(w, r, "sid", "资源不存在")
 	if !ok {
@@ -85,7 +94,32 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 		s.writeSourceError(w, r, err)
 		return
 	}
+	gen, err := s.generateSpec(r.Context(), project, build, artifact, files, target, hasTarget,
+		req.IngressHost, req.AIProvider, userFrom(r.Context()).ID)
+	if err != nil {
+		s.writeSpecError(w, r, err)
+		return
+	}
+	s.transition(r, sid, "deployment_spec", gen.Spec.ID, "", gen.Spec.Status)
+	s.audit(r, &sid, "spec.generate", "deployment_spec", gen.Spec.ID.String(), "SUCCESS")
 
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"spec":          gen.Spec,
+		"validation":    gen.Validation,
+		"evidence":      gen.Evidence,
+		"fill_rate":     gen.Validation.FillRate,
+		"ai":            map[string]any{"provider": gen.Evidence.Provider, "model": gen.Evidence.Model, "fallback": gen.Evidence.AIFallback, "adopted_fields": gen.AdoptedFields},
+		"build":         map[string]any{"id": build.ID, "commit_sha": build.CommitSHA},
+		"artifact":      artifact,
+		"ingress_class": gen.IngressClass,
+	})
+}
+
+// generateSpec 依据构建、镜像产物与仓库文件生成并保存 AppSpec（规则 + AI 补全 + 语义校验）。
+// 手动生成与「构建成功后自动发布」共用同一实现，保证两条路径产出的 spec 一致。
+// actor 为 uuid.Nil 表示系统触发（无登录用户）。
+func (s *Server) generateSpec(ctx context.Context, project model.Project, build model.Build, artifact model.ImageArtifact,
+	files map[string][]byte, target model.Target, hasTarget bool, ingressHost, aiChoice string, actor uuid.UUID) (specGeneration, error) {
 	baseDomain := ""
 	namespace := ""
 	quota := map[string]string{}
@@ -110,7 +144,7 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 		ImageDigest:     artifact.Digest,
 		ImageArtifactID: artifact.ID.String(),
 	})
-	if host := strings.TrimSpace(req.IngressHost); host != "" {
+	if host := strings.TrimSpace(ingressHost); host != "" {
 		facts.ManifestIngress = &appspec.Ingress{Enabled: true, Host: host, Path: "/", PathType: "Prefix", TLS: true}
 	}
 	baseline := appspec.BuildBaseline(facts)
@@ -118,7 +152,7 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 	evidence := baseline.Evidence
 	evidence.PromptVersion = specPromptVersion
 
-	provider, aiTimeout, providerErr := s.selectAIProvider(r.Context(), req.AIProvider)
+	provider, aiTimeout, providerErr := s.selectAIProvider(ctx, aiChoice)
 	fallback := false
 	adopted := []string{}
 	switch {
@@ -135,8 +169,8 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 		evidence.Model = provider.Model()
 		missing := ai.MissingFields(spec, evidence)
 		if len(missing) > 0 {
-			ctx, cancel := context.WithTimeout(r.Context(), aiTimeout)
-			resp, aiErr := provider.Complete(ctx, ai.Request{Facts: facts, Skeleton: spec, Missing: missing})
+			aiCtx, cancel := context.WithTimeout(ctx, aiTimeout)
+			resp, aiErr := provider.Complete(aiCtx, ai.Request{Facts: facts, Skeleton: spec, Missing: missing})
 			cancel()
 			if aiErr != nil {
 				fallback = true
@@ -162,15 +196,13 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 	// 应用名由项目决定，AI 与用户都不能改写；部署与回滚按项目归属同一工作负载。
 	spec.App.Name = projectAppName(project)
 
-	allowedDigests, err := s.projectDigests(r.Context(), project.ID, artifact)
+	allowedDigests, err := s.projectDigests(ctx, project.ID, artifact)
 	if err != nil {
-		s.writeStoreError(w, r, err)
-		return
+		return specGeneration{}, err
 	}
-	existingHosts, err := s.existingHosts(r.Context(), project, target, hasTarget)
+	existingHosts, err := s.existingHosts(ctx, project, target, hasTarget)
 	if err != nil {
-		s.writeStoreError(w, r, err)
-		return
+		return specGeneration{}, err
 	}
 	rawSpec, _ := json.Marshal(spec)
 	validation := appspec.Validate(appspec.ValidationInput{
@@ -183,17 +215,20 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 	})
 
 	revision := 1
-	if latest, err := s.store.LatestDeploymentSpec(r.Context(), project.ID); err == nil {
+	if latest, err := s.store.LatestDeploymentSpec(ctx, project.ID); err == nil {
 		revision = latest.Revision + 1
 	} else if !errors.Is(err, store.ErrNotFound) {
-		s.writeStoreError(w, r, err)
-		return
+		return specGeneration{}, err
 	}
 	evidenceJSON, _ := json.Marshal(evidence)
 	validationJSON, _ := json.Marshal(validation)
-	createdBy := userFrom(r.Context()).ID
-	created, err := s.store.CreateDeploymentSpec(r.Context(), model.DeploymentSpec{
-		SpaceID:         sid,
+	var createdBy *uuid.UUID
+	if actor != uuid.Nil {
+		id := actor
+		createdBy = &id
+	}
+	created, err := s.store.CreateDeploymentSpec(ctx, model.DeploymentSpec{
+		SpaceID:         project.SpaceID,
 		ProjectID:       project.ID,
 		ImageArtifactID: artifact.ID,
 		Revision:        revision,
@@ -205,30 +240,23 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 		Status:          validation.Status,
 		AIProvider:      evidence.Provider,
 		AIModel:         evidence.Model,
-		CreatedBy:       &createdBy,
+		CreatedBy:       createdBy,
 	})
 	if err != nil {
-		s.writeStoreError(w, r, err)
-		return
+		return specGeneration{}, err
 	}
-	if superseded, err := s.store.SupersedeOpenSpecs(r.Context(), project.ID, created.ID); err == nil {
+	if superseded, err := s.store.SupersedeOpenSpecs(ctx, project.ID, created.ID); err == nil {
 		for _, oldID := range superseded {
-			_, _ = s.store.InvalidateOpenPlansForSpec(r.Context(), oldID, "superseded_by_new_spec")
+			_, _ = s.store.InvalidateOpenPlansForSpec(ctx, oldID, "superseded_by_new_spec")
 		}
 	}
-	s.transition(r, sid, "deployment_spec", created.ID, "", created.Status)
-	s.audit(r, &sid, "spec.generate", "deployment_spec", created.ID.String(), "SUCCESS")
-
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"spec":          created,
-		"validation":    validation,
-		"evidence":      evidence,
-		"fill_rate":     validation.FillRate,
-		"ai":            map[string]any{"provider": evidence.Provider, "model": evidence.Model, "fallback": fallback, "adopted_fields": adopted},
-		"build":         map[string]any{"id": build.ID, "commit_sha": build.CommitSHA},
-		"artifact":      artifact,
-		"ingress_class": ingressClass,
-	})
+	return specGeneration{
+		Spec:          created,
+		Validation:    validation,
+		Evidence:      evidence,
+		AdoptedFields: adopted,
+		IngressClass:  ingressClass,
+	}, nil
 }
 
 // resolveSpecBuild 选择用于生成 AppSpec 的成功构建与镜像产物。
@@ -559,7 +587,7 @@ func (s *Server) handlePatchSpec(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
-	spec, project, user, ok := s.authorizeSpec(w, r, authz.DeploymentConfirm, "spec.confirm")
+	spec, project, _, ok := s.authorizeSpec(w, r, authz.DeploymentConfirm, "spec.confirm")
 	if !ok {
 		return
 	}
@@ -639,73 +667,12 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	imagePullSecret := ""
-	if project.RegistryCredentialID != nil {
-		imagePullSecret = imagePullSecretName
-	}
-	manifest, err := appspec.Render(current, appspec.RenderOptions{
-		Namespace:              namespace,
-		IngressClass:           target.IngressClass,
-		SpecHash:               spec.AppSpecHash,
-		ImagePullSecret:        imagePullSecret,
-		ProgressDeadlineSecond: int(s.deployTimeoutFor(r.Context()).Seconds()),
-	})
+	plan, err := s.planForSpec(r.Context(), userFrom(r.Context()).ID, spec, project, target, namespace, current)
 	if err != nil {
-		s.log.Error("render manifest failed", "spec_id", spec.ID, "error", err)
-		writeError(w, r, http.StatusInternalServerError, CodeInternal, "渲染清单失败")
-		return
-	}
-	previous := ""
-	if prevPlan, err := s.store.GetLatestPlanForProject(r.Context(), project.ID, target.ID, namespace); err == nil {
-		previous = prevPlan.ManifestYAML
-	} else if !errors.Is(err, store.ErrNotFound) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	diff := appspec.Diff([]byte(previous), manifest)
-	now := s.now()
-	expiresAt := now.Add(s.planTTLFor(r.Context()))
-	planHash := appspec.ComputePlanHash(appspec.PlanInput{
-		SpecHash:    spec.AppSpecHash,
-		TargetID:    target.ID.String(),
-		Namespace:   namespace,
-		ImageDigest: current.Image.Digest,
-		IssuedAt:    now.UTC().Format(time.RFC3339Nano),
-		Nonce:       uuid.NewString(),
-	})
-	// 新的确认会作废同一 spec 之前未使用的 plan。
-	if n, err := s.store.InvalidateOpenPlansForSpec(r.Context(), spec.ID, "reconfirmed"); err == nil && n > 0 {
-		s.audit(r, &spec.SpaceID, "plan.invalidate", "deployment_spec", spec.ID.String(), "SUCCESS")
-	}
-	plan := model.DeployPlan{
-		SpaceID:      spec.SpaceID,
-		SpecID:       spec.ID,
-		PlanHash:     planHash,
-		AppSpecHash:  spec.AppSpecHash,
-		ImageDigest:  current.Image.Digest,
-		TargetID:     target.ID,
-		Namespace:    namespace,
-		IngressHost:  current.Ingress.Host,
-		ManifestYAML: string(manifest),
-		ManifestHash: appspec.ManifestHash(manifest),
-		DiffYAML:     diff,
-		ExpiresAt:    expiresAt,
-		ConfirmedBy:  user.ID,
-	}
-	savedPlan, err := s.store.CreateDeployPlan(r.Context(), plan)
-	if err != nil {
-		if errors.Is(err, store.ErrConflict) {
-			if existing, getErr := s.store.GetDeployPlanByHash(r.Context(), planHash); getErr == nil {
-				savedPlan = existing
-			} else {
-				s.writeStoreError(w, r, err)
-				return
-			}
-		} else {
-			s.writeStoreError(w, r, err)
-			return
-		}
-	}
+	savedPlan := plan
 	updated := spec
 	updated.Status = model.SpecConfirmed
 	validationJSON, _ := json.Marshal(validation)
@@ -719,10 +686,73 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"plan":     savedPlan,
 		"spec":     updated,
-		"manifest": string(manifest),
-		"diff":     diff,
-		"state":    appspec.EvaluatePlan(now, savedPlan.ExpiresAt, savedPlan.InvalidatedAt, savedPlan.UsedAt),
+		"manifest": savedPlan.ManifestYAML,
+		"diff":     savedPlan.DiffYAML,
+		"state":    appspec.EvaluatePlan(s.now(), savedPlan.ExpiresAt, savedPlan.InvalidatedAt, savedPlan.UsedAt),
 	})
+}
+
+// planForSpec 基于 spec 重新渲染清单并生成 DeployPlan。
+// confirm、「重试部署」与自动发布共用：重试不需要重新确认 spec，但同样要重算 manifest、diff 与 TTL。
+// actor 为 uuid.Nil 表示系统触发（自动发布）。
+func (s *Server) planForSpec(ctx context.Context, actor uuid.UUID, spec model.DeploymentSpec, project model.Project, target model.Target, namespace string, current appspec.AppSpec) (model.DeployPlan, error) {
+	imagePullSecret := ""
+	if project.RegistryCredentialID != nil {
+		imagePullSecret = imagePullSecretName
+	}
+	manifest, err := appspec.Render(current, appspec.RenderOptions{
+		Namespace:              namespace,
+		IngressClass:           target.IngressClass,
+		SpecHash:               spec.AppSpecHash,
+		ImagePullSecret:        imagePullSecret,
+		ProgressDeadlineSecond: int(s.deployTimeoutFor(ctx).Seconds()),
+	})
+	if err != nil {
+		return model.DeployPlan{}, err
+	}
+	previous := ""
+	if prevPlan, err := s.store.GetLatestPlanForProject(ctx, project.ID, target.ID, namespace); err == nil {
+		previous = prevPlan.ManifestYAML
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return model.DeployPlan{}, err
+	}
+	now := s.now()
+	plan := model.DeployPlan{
+		SpaceID: spec.SpaceID,
+		SpecID:  spec.ID,
+		PlanHash: appspec.ComputePlanHash(appspec.PlanInput{
+			SpecHash:    spec.AppSpecHash,
+			TargetID:    target.ID.String(),
+			Namespace:   namespace,
+			ImageDigest: current.Image.Digest,
+			IssuedAt:    now.UTC().Format(time.RFC3339Nano),
+			Nonce:       uuid.NewString(),
+		}),
+		AppSpecHash:  spec.AppSpecHash,
+		ImageDigest:  current.Image.Digest,
+		TargetID:     target.ID,
+		Namespace:    namespace,
+		IngressHost:  current.Ingress.Host,
+		ManifestYAML: string(manifest),
+		ManifestHash: appspec.ManifestHash(manifest),
+		DiffYAML:     appspec.Diff([]byte(previous), manifest),
+		ExpiresAt:    now.Add(s.planTTLFor(ctx)),
+		ConfirmedBy:  actor,
+	}
+	// 同一 spec 只保留一个未使用的 plan。
+	if n, err := s.store.InvalidateOpenPlansForSpec(ctx, spec.ID, "replanned"); err == nil && n > 0 {
+		s.auditContext(ctx, actorPtr(actor), &spec.SpaceID, "plan.invalidate", "deployment_spec", spec.ID.String(), "SUCCESS")
+	}
+	saved, err := s.store.CreateDeployPlan(ctx, plan)
+	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			if existing, getErr := s.store.GetDeployPlanByHash(ctx, plan.PlanHash); getErr == nil {
+				return existing, nil
+			}
+		}
+		return model.DeployPlan{}, err
+	}
+	return saved, nil
 }
 
 func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request) {

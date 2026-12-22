@@ -31,6 +31,7 @@ type m2Store struct {
 	order            []string
 	deployments      map[uuid.UUID]model.Deployment
 	deploymentEvents map[uuid.UUID][]model.DeploymentEvent
+	autoDeploys      map[uuid.UUID]model.AutoDeployAttempt
 	eventSeq         int64
 	createDeployErr  error
 }
@@ -43,6 +44,7 @@ func newM2Store() *m2Store {
 		plans:            map[string]model.DeployPlan{},
 		deployments:      map[uuid.UUID]model.Deployment{},
 		deploymentEvents: map[uuid.UUID][]model.DeploymentEvent{},
+		autoDeploys:      map[uuid.UUID]model.AutoDeployAttempt{},
 	}
 }
 

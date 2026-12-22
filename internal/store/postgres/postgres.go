@@ -1052,13 +1052,14 @@ func (p *Postgres) ListStateTransitions(ctx context.Context, resourceType string
 }
 
 const projectColumns = `id, space_id, name, app_name, source_kind, repo_ref, dockerfile_path, target_id,
-	source_credential_id, registry_credential_id, image_repository, build_timeout_seconds, status, created_at, updated_at`
+	source_credential_id, registry_credential_id, image_repository, build_timeout_seconds,
+	auto_deploy_enabled, auto_deploy_refs, status, created_at, updated_at`
 
 func scanProject(row pgx.Row) (model.Project, error) {
 	var p model.Project
 	err := row.Scan(&p.ID, &p.SpaceID, &p.Name, &p.AppName, &p.SourceKind, &p.RepoRef, &p.DockerfilePath,
 		&p.TargetID, &p.SourceCredentialID, &p.RegistryCredentialID, &p.ImageRepository,
-		&p.BuildTimeoutSeconds, &p.Status, &p.CreatedAt, &p.UpdatedAt)
+		&p.BuildTimeoutSeconds, &p.AutoDeployEnabled, &p.AutoDeployRefs, &p.Status, &p.CreatedAt, &p.UpdatedAt)
 	return p, mapErr(err)
 }
 
@@ -1130,7 +1131,7 @@ func (p *Postgres) UpdateProjectValidated(ctx context.Context, projectID uuid.UU
 	return project, nil
 }
 
-func (p *Postgres) UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, defaultBranch string, status string, validatedAt *time.Time) (model.Project, error) {
+func (p *Postgres) UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, autoDeployEnabled bool, autoDeployRefs []string, defaultBranch string, status string, validatedAt *time.Time) (model.Project, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return model.Project{}, err
@@ -1138,10 +1139,12 @@ func (p *Postgres) UpdateProjectConfig(ctx context.Context, spaceID, projectID u
 	defer func() { _ = tx.Rollback(ctx) }()
 	row := tx.QueryRow(ctx, `
 		UPDATE project SET name=$3, dockerfile_path=$4, image_repository=$5, target_id=$6,
-			registry_credential_id=$7, build_timeout_seconds=$8, status=$9, updated_at=now()
+			registry_credential_id=$7, build_timeout_seconds=$8, auto_deploy_enabled=$9,
+			auto_deploy_refs=$10, status=$11, updated_at=now()
 		WHERE space_id=$1 AND id=$2
 		RETURNING `+projectColumns,
-		spaceID, projectID, name, dockerfilePath, imageRepo, targetID, registryCredentialID, buildTimeoutSeconds, status)
+		spaceID, projectID, name, dockerfilePath, imageRepo, targetID, registryCredentialID, buildTimeoutSeconds,
+		autoDeployEnabled, autoDeployRefs, status)
 	project, err := scanProject(row)
 	if err != nil {
 		return model.Project{}, err
@@ -1738,7 +1741,7 @@ func (p *Postgres) UseDeployPlan(ctx context.Context, planID uuid.UUID) (bool, e
 
 const deploymentColumns = `id, space_id, project_id, spec_id, plan_id, plan_hash, target_id,
 	namespace, app_name, revision, image_digest, status, error_code, error_detail,
-	app_spec_json, manifest_yaml, health_result, log_ref, rollback_of, started_at,
+	app_spec_json, manifest_yaml, health_result, log_ref, rollback_of, trigger_build_id, started_at,
 	finished_at, created_at, updated_at`
 
 func scanDeployment(row pgx.Row) (model.Deployment, error) {
@@ -1746,7 +1749,7 @@ func scanDeployment(row pgx.Row) (model.Deployment, error) {
 	var appSpec, health []byte
 	err := row.Scan(&d.ID, &d.SpaceID, &d.ProjectID, &d.SpecID, &d.PlanID, &d.PlanHash, &d.TargetID,
 		&d.Namespace, &d.AppName, &d.Revision, &d.ImageDigest, &d.Status, &d.ErrorCode, &d.ErrorDetail,
-		&appSpec, &d.ManifestYAML, &health, &d.LogRef, &d.RollbackOf, &d.StartedAt, &d.FinishedAt,
+		&appSpec, &d.ManifestYAML, &health, &d.LogRef, &d.RollbackOf, &d.TriggerBuildID, &d.StartedAt, &d.FinishedAt,
 		&d.CreatedAt, &d.UpdatedAt)
 	if err != nil {
 		return model.Deployment{}, mapErr(err)
@@ -1766,12 +1769,12 @@ func (p *Postgres) CreateDeployment(ctx context.Context, d model.Deployment) (mo
 	row := p.pool.QueryRow(ctx, `
 		INSERT INTO deployment (space_id, project_id, spec_id, plan_id, plan_hash, target_id,
 			namespace, app_name, revision, image_digest, status, error_code, error_detail,
-			app_spec_json, manifest_yaml, health_result, log_ref, rollback_of)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+			app_spec_json, manifest_yaml, health_result, log_ref, rollback_of, trigger_build_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
 		RETURNING `+deploymentColumns,
 		d.SpaceID, d.ProjectID, d.SpecID, d.PlanID, d.PlanHash, d.TargetID, d.Namespace, d.AppName,
 		d.Revision, d.ImageDigest, d.Status, d.ErrorCode, d.ErrorDetail, d.AppSpecJSON, d.ManifestYAML,
-		d.HealthResult, d.LogRef, d.RollbackOf)
+		d.HealthResult, d.LogRef, d.RollbackOf, d.TriggerBuildID)
 	return scanDeployment(row)
 }
 
@@ -1857,12 +1860,12 @@ func (p *Postgres) CreateDeploymentFromPlan(ctx context.Context, d model.Deploym
 	row := tx.QueryRow(ctx, `
 		INSERT INTO deployment (space_id, project_id, spec_id, plan_id, plan_hash, target_id,
 			namespace, app_name, revision, image_digest, status, error_code, error_detail,
-			app_spec_json, manifest_yaml, health_result, log_ref, rollback_of)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+			app_spec_json, manifest_yaml, health_result, log_ref, rollback_of, trigger_build_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
 		RETURNING `+deploymentColumns,
 		d.SpaceID, d.ProjectID, d.SpecID, d.PlanID, d.PlanHash, d.TargetID, d.Namespace, d.AppName,
 		d.Revision, d.ImageDigest, d.Status, d.ErrorCode, d.ErrorDetail, d.AppSpecJSON, d.ManifestYAML,
-		d.HealthResult, d.LogRef, d.RollbackOf)
+		d.HealthResult, d.LogRef, d.RollbackOf, d.TriggerBuildID)
 	created, err := scanDeployment(row)
 	if err != nil {
 		return model.Deployment{}, err
@@ -2140,4 +2143,38 @@ func (p *Postgres) ListDeploymentEvents(ctx context.Context, deploymentID uuid.U
 		out = append(out, event)
 	}
 	return out, rows.Err()
+}
+
+const autoDeployAttemptColumns = `id, space_id, project_id, build_id, ref, status, reason_code, reason,
+	deployment_id, created_at, updated_at`
+
+func scanAutoDeployAttempt(row pgx.Row) (model.AutoDeployAttempt, error) {
+	var a model.AutoDeployAttempt
+	err := row.Scan(&a.ID, &a.SpaceID, &a.ProjectID, &a.BuildID, &a.Ref, &a.Status, &a.ReasonCode,
+		&a.Reason, &a.DeploymentID, &a.CreatedAt, &a.UpdatedAt)
+	return a, mapErr(err)
+}
+
+func (p *Postgres) CreateAutoDeployAttempt(ctx context.Context, a model.AutoDeployAttempt) (model.AutoDeployAttempt, error) {
+	row := p.pool.QueryRow(ctx, `
+		INSERT INTO auto_deploy_attempt (id, space_id, project_id, build_id, ref, status, reason_code, reason, deployment_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		RETURNING `+autoDeployAttemptColumns,
+		a.ID, a.SpaceID, a.ProjectID, a.BuildID, a.Ref, a.Status, a.ReasonCode, a.Reason, a.DeploymentID)
+	return scanAutoDeployAttempt(row)
+}
+
+func (p *Postgres) UpdateAutoDeployAttempt(ctx context.Context, id uuid.UUID, status, reasonCode, reason string, deploymentID *uuid.UUID) (model.AutoDeployAttempt, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE auto_deploy_attempt
+		SET status=$2, reason_code=$3, reason=$4, deployment_id=COALESCE($5, deployment_id), updated_at=now()
+		WHERE id=$1
+		RETURNING `+autoDeployAttemptColumns,
+		id, status, reasonCode, reason, deploymentID)
+	return scanAutoDeployAttempt(row)
+}
+
+func (p *Postgres) GetAutoDeployAttemptByBuild(ctx context.Context, buildID uuid.UUID) (model.AutoDeployAttempt, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+autoDeployAttemptColumns+` FROM auto_deploy_attempt WHERE build_id=$1`, buildID)
+	return scanAutoDeployAttempt(row)
 }

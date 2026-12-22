@@ -228,10 +228,14 @@ type Project struct {
 	RegistryCredentialID *uuid.UUID `json:"registry_credential_id,omitempty"`
 	ImageRepository      string     `json:"image_repository"`
 	// BuildTimeoutSeconds 是项目级构建超时；为空时回退全局 runtime.build_timeout。
-	BuildTimeoutSeconds *int      `json:"build_timeout_seconds,omitempty"`
-	Status              string    `json:"status"`
-	CreatedAt           time.Time `json:"created_at"`
-	UpdatedAt           time.Time `json:"updated_at"`
+	BuildTimeoutSeconds *int `json:"build_timeout_seconds,omitempty"`
+	// AutoDeployEnabled 是项目级「构建成功后自动发布」开关，默认关闭，不影响手动部署。
+	AutoDeployEnabled bool `json:"auto_deploy_enabled"`
+	// AutoDeployRefs 限定触发自动发布的分支或 tag；为空表示任意 ref 都触发。
+	AutoDeployRefs []string  `json:"auto_deploy_refs"`
+	Status         string    `json:"status"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 // SourceConnection 对应 source_connection 表。
@@ -446,10 +450,12 @@ type Deployment struct {
 	HealthResult json.RawMessage `json:"health_result"`
 	LogRef       string          `json:"log_ref"`
 	RollbackOf   *uuid.UUID      `json:"rollback_of,omitempty"`
-	StartedAt    *time.Time      `json:"started_at,omitempty"`
-	FinishedAt   *time.Time      `json:"finished_at,omitempty"`
-	CreatedAt    time.Time       `json:"created_at"`
-	UpdatedAt    time.Time       `json:"updated_at"`
+	// TriggerBuildID 非空表示该部署由对应构建成功后自动触发。
+	TriggerBuildID *uuid.UUID `json:"trigger_build_id,omitempty"`
+	StartedAt      *time.Time `json:"started_at,omitempty"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
 // DeploymentEvent 是部署时间线与 Pod 日志快照。
@@ -459,6 +465,29 @@ type DeploymentEvent struct {
 	Phase        string    `json:"phase"`
 	Message      string    `json:"message"`
 	CreatedAt    time.Time `json:"created_at"`
+}
+
+// 自动发布尝试状态。
+const (
+	AutoDeployStarted   = "STARTED"
+	AutoDeploySucceeded = "SUCCEEDED"
+	AutoDeployFailed    = "FAILED"
+	AutoDeploySkipped   = "SKIPPED"
+)
+
+// AutoDeployAttempt 记录一次「构建成功后自动发布」的尝试与结果，用于站内提醒与追溯。
+type AutoDeployAttempt struct {
+	ID           uuid.UUID  `json:"id"`
+	SpaceID      uuid.UUID  `json:"space_id"`
+	ProjectID    uuid.UUID  `json:"project_id"`
+	BuildID      uuid.UUID  `json:"build_id"`
+	Ref          string     `json:"ref"`
+	Status       string     `json:"status"`
+	ReasonCode   string     `json:"reason_code,omitempty"`
+	Reason       string     `json:"reason,omitempty"`
+	DeploymentID *uuid.UUID `json:"deployment_id,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
 // P1-lite 平台镜像自升级状态。
