@@ -211,7 +211,7 @@ kubectl -n fast-cicd delete pvc -l app.kubernetes.io/name=fast-cicd
 | `FAST_CICD_BOOTSTRAP_EMAIL` | 否 | - | 初始管理员邮箱；与密码同时配置才生效 |
 | `FAST_CICD_BOOTSTRAP_PASSWORD` | 否 | - | 初始管理员密码（≥ 12 字符），仅在用户表为空时创建 |
 | `FAST_CICD_RUNNER_TOKEN` | 否 | - | 内部 Runner API 令牌（≥ 24 字符）；未配置时内部 API 返回 503 |
-| `FAST_CICD_BUILD_TIMEOUT` | 否 | `20m` | 单个构建默认超时（1m–2h） |
+| `FAST_CICD_BUILD_TIMEOUT` | 否 | `40m` | 构建超时全局兜底（项目级 `build_timeout_seconds` 优先，1m–4h） |
 | `FAST_CICD_MAX_SNAPSHOT_BYTES` | 否 | `209715200` | 只读快照上限（1MiB–2GiB） |
 | `FAST_CICD_RUNNER_LEASE` | 否 | `10m` | Runner 心跳租约（1m–1h） |
 | `FAST_CICD_AI_ENDPOINT` | 否 | - | OpenAI 兼容 AI 网关地址；留空使用内置规则 Provider，不发起外网请求 |

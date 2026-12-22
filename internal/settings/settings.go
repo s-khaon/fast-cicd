@@ -314,9 +314,9 @@ var Definitions = []Definition{
 		Description: "每次生成计划时读取；范围 5m-24h。",
 	},
 	{
-		Key: KeyBuildTimeout, Group: "runtime", Label: "构建超时", Type: "duration",
-		Default: "20m", EnvVar: "FAST_CICD_BUILD_TIMEOUT", validate: durationValue(time.Minute, 2*time.Hour),
-		Description: "每次创建构建时读取；范围 1m-2h。",
+		Key: KeyBuildTimeout, Group: "runtime", Label: "构建超时（全局兜底）", Type: "duration",
+		Default: "40m", EnvVar: "FAST_CICD_BUILD_TIMEOUT", validate: durationValue(time.Minute, 4*time.Hour),
+		Description: "项目未设置 build_timeout_seconds 时生效；范围 1m-4h。",
 	},
 	{
 		Key: KeyDeployTimeout, Group: "runtime", Label: "部署超时", Type: "duration",

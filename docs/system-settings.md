@@ -40,7 +40,7 @@
 | `ai.api_key` | AI | 密码（secret） | 空 | `FAST_CICD_AI_API_KEY` | 只写不读 |
 | `ai.timeout` | AI | 时长 | `20s` | `FAST_CICD_AI_TIMEOUT` | 5s–2m |
 | `runtime.plan_ttl` | 运行限制 | 时长 | `30m` | `FAST_CICD_PLAN_TTL` | DeployPlan 有效期，5m–24h |
-| `runtime.build_timeout` | 运行限制 | 时长 | `20m` | `FAST_CICD_BUILD_TIMEOUT` | 构建默认超时，1m–2h |
+| `runtime.build_timeout` | 运行限制 | 时长 | `40m` | `FAST_CICD_BUILD_TIMEOUT` | 构建超时全局兜底（项目未设 `build_timeout_seconds` 时生效），1m–4h |
 | `runtime.deploy_timeout` | 运行限制 | 时长 | `5m` | `FAST_CICD_DEPLOY_TIMEOUT` | 部署等待上限，30s–15m |
 | `retention.audit_days` | 数据保留 | 整数 | `365` | `FAST_CICD_RETENTION_AUDIT_DAYS` | `fast-cicd maintenance` 清理审计事件的天数；`0` 不清理 |
 | `retention.build_log_days` | 数据保留 | 整数 | `30` | `FAST_CICD_RETENTION_BUILD_LOG_DAYS` | 清理 `build_log` 的天数；`0` 不清理 |

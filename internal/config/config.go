@@ -22,7 +22,7 @@ const (
 	defaultAddr            = ":8080"
 	defaultSessionTTL      = 12 * time.Hour
 	defaultShutdownTimeout = 15 * time.Second
-	defaultBuildTimeout    = 20 * time.Minute
+	defaultBuildTimeout    = 40 * time.Minute
 	defaultSnapshotLimit   = 200 << 20
 	defaultRunnerLease     = 10 * time.Minute
 	defaultAITimeout       = 20 * time.Second
@@ -213,8 +213,8 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if v := strings.TrimSpace(getenv("FAST_CICD_BUILD_TIMEOUT")); v != "" {
 		d, err := time.ParseDuration(v)
-		if err != nil || d < time.Minute || d > 2*time.Hour {
-			return Config{}, errors.New("FAST_CICD_BUILD_TIMEOUT 必须在 1m 到 2h 之间")
+		if err != nil || d < time.Minute || d > 4*time.Hour {
+			return Config{}, errors.New("FAST_CICD_BUILD_TIMEOUT 必须在 1m 到 4h 之间")
 		}
 		cfg.BuildTimeout = d
 	}

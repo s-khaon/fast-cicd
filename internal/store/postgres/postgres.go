@@ -1052,13 +1052,13 @@ func (p *Postgres) ListStateTransitions(ctx context.Context, resourceType string
 }
 
 const projectColumns = `id, space_id, name, app_name, source_kind, repo_ref, dockerfile_path, target_id,
-	source_credential_id, registry_credential_id, image_repository, status, created_at, updated_at`
+	source_credential_id, registry_credential_id, image_repository, build_timeout_seconds, status, created_at, updated_at`
 
 func scanProject(row pgx.Row) (model.Project, error) {
 	var p model.Project
 	err := row.Scan(&p.ID, &p.SpaceID, &p.Name, &p.AppName, &p.SourceKind, &p.RepoRef, &p.DockerfilePath,
 		&p.TargetID, &p.SourceCredentialID, &p.RegistryCredentialID, &p.ImageRepository,
-		&p.Status, &p.CreatedAt, &p.UpdatedAt)
+		&p.BuildTimeoutSeconds, &p.Status, &p.CreatedAt, &p.UpdatedAt)
 	return p, mapErr(err)
 }
 
@@ -1130,7 +1130,7 @@ func (p *Postgres) UpdateProjectValidated(ctx context.Context, projectID uuid.UU
 	return project, nil
 }
 
-func (p *Postgres) UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, defaultBranch string, status string, validatedAt *time.Time) (model.Project, error) {
+func (p *Postgres) UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, defaultBranch string, status string, validatedAt *time.Time) (model.Project, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return model.Project{}, err
@@ -1138,10 +1138,10 @@ func (p *Postgres) UpdateProjectConfig(ctx context.Context, spaceID, projectID u
 	defer func() { _ = tx.Rollback(ctx) }()
 	row := tx.QueryRow(ctx, `
 		UPDATE project SET name=$3, dockerfile_path=$4, image_repository=$5, target_id=$6,
-			registry_credential_id=$7, status=$8, updated_at=now()
+			registry_credential_id=$7, build_timeout_seconds=$8, status=$9, updated_at=now()
 		WHERE space_id=$1 AND id=$2
 		RETURNING `+projectColumns,
-		spaceID, projectID, name, dockerfilePath, imageRepo, targetID, registryCredentialID, status)
+		spaceID, projectID, name, dockerfilePath, imageRepo, targetID, registryCredentialID, buildTimeoutSeconds, status)
 	project, err := scanProject(row)
 	if err != nil {
 		return model.Project{}, err

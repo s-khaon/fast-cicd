@@ -117,7 +117,7 @@ func TestLoadM1Defaults(t *testing.T) {
 	if cfg.RunnerToken != "" {
 		t.Errorf("runner token should be empty by default")
 	}
-	if cfg.BuildTimeout != 20*time.Minute {
+	if cfg.BuildTimeout != 40*time.Minute {
 		t.Errorf("build timeout = %v", cfg.BuildTimeout)
 	}
 	if cfg.MaxSnapshotSize != 200<<20 {
@@ -151,7 +151,7 @@ func TestLoadRejectsInvalidRunnerSettings(t *testing.T) {
 	}{
 		{"FAST_CICD_RUNNER_TOKEN", "too-short"},
 		{"FAST_CICD_BUILD_TIMEOUT", "10s"},
-		{"FAST_CICD_BUILD_TIMEOUT", "3h"},
+		{"FAST_CICD_BUILD_TIMEOUT", "5h"},
 		{"FAST_CICD_MAX_SNAPSHOT_BYTES", "1024"},
 		{"FAST_CICD_MAX_SNAPSHOT_BYTES", "3GiB"},
 		{"FAST_CICD_RUNNER_LEASE", "10s"},

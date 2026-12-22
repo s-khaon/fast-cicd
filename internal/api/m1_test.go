@@ -124,7 +124,7 @@ func (m *m1Store) GetSourceConnection(_ context.Context, projectID uuid.UUID) (m
 	return sc, nil
 }
 
-func (m *m1Store) UpdateProjectConfig(_ context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, defaultBranch, status string, validatedAt *time.Time) (model.Project, error) {
+func (m *m1Store) UpdateProjectConfig(_ context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, defaultBranch, status string, validatedAt *time.Time) (model.Project, error) {
 	p, ok := m.projects[projectID]
 	if !ok || p.SpaceID != spaceID {
 		return model.Project{}, store.ErrNotFound
@@ -134,6 +134,7 @@ func (m *m1Store) UpdateProjectConfig(_ context.Context, spaceID, projectID uuid
 	p.ImageRepository = imageRepo
 	p.TargetID = targetID
 	p.RegistryCredentialID = registryCredentialID
+	p.BuildTimeoutSeconds = buildTimeoutSeconds
 	p.Status = status
 	if validatedAt != nil {
 		p.UpdatedAt = *validatedAt

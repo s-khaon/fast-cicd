@@ -293,10 +293,15 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 
 	timeoutSeconds := req.TimeoutSeconds
 	if timeoutSeconds == 0 {
-		timeoutSeconds = int(s.buildTimeoutFor(r.Context()).Seconds())
+		// 项目级超时优先，未设置时回退全局 runtime.build_timeout。
+		if project.BuildTimeoutSeconds != nil {
+			timeoutSeconds = *project.BuildTimeoutSeconds
+		} else {
+			timeoutSeconds = int(s.buildTimeoutFor(r.Context()).Seconds())
+		}
 	}
-	if timeoutSeconds < 60 || timeoutSeconds > 7200 {
-		writeError(w, r, http.StatusBadRequest, CodeValidation, "timeout_seconds 必须在 60 到 7200 之间")
+	if timeoutSeconds < 60 || timeoutSeconds > 14400 {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "timeout_seconds 必须在 60 到 14400 之间")
 		return
 	}
 

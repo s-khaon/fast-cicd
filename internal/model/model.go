@@ -227,9 +227,11 @@ type Project struct {
 	SourceCredentialID   *uuid.UUID `json:"source_credential_id,omitempty"`
 	RegistryCredentialID *uuid.UUID `json:"registry_credential_id,omitempty"`
 	ImageRepository      string     `json:"image_repository"`
-	Status               string     `json:"status"`
-	CreatedAt            time.Time  `json:"created_at"`
-	UpdatedAt            time.Time  `json:"updated_at"`
+	// BuildTimeoutSeconds 是项目级构建超时；为空时回退全局 runtime.build_timeout。
+	BuildTimeoutSeconds *int      `json:"build_timeout_seconds,omitempty"`
+	Status              string    `json:"status"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
 }
 
 // SourceConnection 对应 source_connection 表。

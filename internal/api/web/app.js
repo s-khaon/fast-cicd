@@ -1941,6 +1941,7 @@ function projectSettingsTab(project, projectId, detail) {
             <label class="field">默认分支<input name="default_branch" value="${esc(sc.default_branch || "")}" list="${esc(branchListID)}" placeholder="main">${branchDatalist}${branchHint}</label>
             <label class="field">Dockerfile 路径<input name="dockerfile_path" value="${esc(project.dockerfile_path || "Dockerfile")}" placeholder="Dockerfile"></label>
             <label class="field">镜像仓库<input name="image_repository" value="${esc(project.image_repository || "")}" placeholder="namespace/app"></label>
+            <label class="field">构建超时（秒）<input name="build_timeout_seconds" type="number" min="60" max="14400" step="60" value="${esc(project.build_timeout_seconds || "")}" placeholder="留空使用全局默认"><span class="hint">留空回退全局 runtime.build_timeout；范围 60-14400 秒</span></label>
             ${targetField}
             ${registryField}
           </div>
@@ -4261,6 +4262,12 @@ async function submitProjectEdit(form) {
   };
   const targetSelect = field(form, "target_id");
   if (targetSelect) body.target_id = targetSelect.value;
+  const timeoutInput = field(form, "build_timeout_seconds");
+  if (timeoutInput) {
+    const raw = timeoutInput.value.trim();
+    // 留空提交 0，后端据此清除项目级超时并回退全局默认。
+    body.build_timeout_seconds = raw === "" ? 0 : Number(raw);
+  }
   const registrySelect = field(form, "registry_credential_id");
   if (registrySelect) body.registry_credential_id = registrySelect.value;
   if (!body.name) throw new Error("项目名称不能为空");

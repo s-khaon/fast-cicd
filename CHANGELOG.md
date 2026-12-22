@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+## [0.1.18] - 2026-12-22
+
+### Added
+
+- **项目级构建超时**：`project.build_timeout_seconds`（60-14400，`0` 表示清除），创建构建时按「请求 > 项目 > 全局」取值；全局 `runtime.build_timeout` 默认由 20m 调大到 40m，范围放宽到 1m-4h。
+
+### Changed
+
+- `config.buildTimeout` 默认由 20m 调大到 40m；`runner.accelerate.registryCache.enabled` 默认改为开启（`mode=max`）。
+
 ## [0.1.17] - 2026-12-22
 
 ### Changed

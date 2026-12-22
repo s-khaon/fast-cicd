@@ -363,6 +363,8 @@ type updateProjectRequest struct {
 	TargetID             *string `json:"target_id"`
 	RegistryCredentialID *string `json:"registry_credential_id"`
 	DefaultBranch        *string `json:"default_branch"`
+	// BuildTimeoutSeconds 项目级构建超时；0 表示清除（回退全局 runtime.build_timeout）。
+	BuildTimeoutSeconds *int `json:"build_timeout_seconds"`
 }
 
 func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
@@ -419,6 +421,19 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		if !validImageRepository(imageRepo) {
 			writeError(w, r, http.StatusBadRequest, CodeValidation, "image_repository 只能包含小写字母、数字、点、下划线和斜杠")
 			return
+		}
+	}
+	buildTimeout := project.BuildTimeoutSeconds
+	if req.BuildTimeoutSeconds != nil {
+		value := *req.BuildTimeoutSeconds
+		if value == 0 {
+			buildTimeout = nil
+		} else {
+			if value < 60 || value > 14400 {
+				writeError(w, r, http.StatusBadRequest, CodeValidation, "build_timeout_seconds 必须在 60 到 14400 之间（0 表示回退全局默认）")
+				return
+			}
+			buildTimeout = &value
 		}
 	}
 	targetID := project.TargetID
@@ -495,7 +510,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		validatedAt = &now
 	}
 	updated, err := s.store.UpdateProjectConfig(r.Context(), sid, pid, name, dockerfilePath, imageRepo,
-		targetID, registryCredID, defaultBranch, status, validatedAt)
+		targetID, registryCredID, buildTimeout, defaultBranch, status, validatedAt)
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return

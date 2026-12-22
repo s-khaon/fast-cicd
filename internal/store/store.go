@@ -151,7 +151,7 @@ type Store interface {
 	GetProject(ctx context.Context, spaceID, projectID uuid.UUID) (model.Project, error)
 	ListProjects(ctx context.Context, spaceID uuid.UUID) ([]model.Project, error)
 	UpdateProjectValidated(ctx context.Context, projectID uuid.UUID, status string, validatedAt time.Time) (model.Project, error)
-	UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, defaultBranch string, status string, validatedAt *time.Time) (model.Project, error)
+	UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, defaultBranch string, status string, validatedAt *time.Time) (model.Project, error)
 	GetSourceConnection(ctx context.Context, projectID uuid.UUID) (model.SourceConnection, error)
 
 	// v3 引导层：跳过/完成状态与内置示例项目清理。

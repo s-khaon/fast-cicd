@@ -34,7 +34,7 @@ config:
   sessionTTL: 12h
   bootstrapEmail: admin@example.com
   # 单个构建的最长时长；Runner 超时后按 TIMEOUT 失败分类回传。
-  buildTimeout: 20m
+  buildTimeout: 40m
   # 只读快照 tar 的最大字节数（默认 200MiB）。
   maxSnapshotBytes: "209715200"
   # Runner 心跳租约；超时后可被重新领取。
@@ -279,7 +279,7 @@ runner:
     # registry 级缓存：把层缓存导入导出到镜像仓库（<registry>/<repo>:buildcache），
     # 冷 Pod 或多节点也能命中；需要 Runner 对镜像仓库有 push 权限。
     registryCache:
-      enabled: false
+      enabled: true
       # min 只缓存最终层，max 缓存全部中间层（推荐）。
       mode: max
     # 语言生态就近源：作为默认 build-arg 注入，项目 build_args 同名键优先。

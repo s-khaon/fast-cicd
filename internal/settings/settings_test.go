@@ -258,7 +258,7 @@ func TestAIConfigAndRuntimeDurations(t *testing.T) {
 	if cfg.Endpoint != "" || cfg.Timeout != 30*time.Second {
 		t.Fatalf("ai config = %+v", cfg)
 	}
-	if d, err := svc.Duration(ctx, KeyBuildTimeout); err != nil || d != 20*time.Minute {
+	if d, err := svc.Duration(ctx, KeyBuildTimeout); err != nil || d != 40*time.Minute {
 		t.Fatalf("build timeout = %v, %v", d, err)
 	}
 

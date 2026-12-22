@@ -82,7 +82,7 @@ helm install fast-cicd ./deploy/helm/fast-cicd \
 | `runner.env.noProxy` | `localhost,127.0.0.1,.svc,.cluster.local` | 推送 Harbor 时 Runner 会自动追加 registry 主机 |
 | `runner.mirrors` | `{}` | 例：`--set 'runner.mirrors.docker\.io[0]=https://mirror.example.com'` |
 | `runner.insecureRegistry` | `false` | Harbor 自签证书调试用，生产应安装 CA |
-| `config.buildTimeout` | `20m` | 单构建默认超时 |
+| `config.buildTimeout` | `40m` | 构建超时全局兜底（项目级 `build_timeout_seconds` 优先） |
 | `config.maxSnapshotBytes` | `209715200` | 只读快照上限 |
 | `config.runnerLease` | `10m` | Runner 心跳租约 |
 | `config.allowedOutboundHosts` | 空 | 出站白名单，`host:port` 或 `CIDR:port`；自建 GitLab/SSH 必须加入，详见 [security.md](security.md) |
