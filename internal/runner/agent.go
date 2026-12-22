@@ -35,6 +35,23 @@ type Config struct {
 	RegistryInsecure bool
 	// RegistryMirrors 按 host 指定拉取镜像的镜像源，用于受限网络下的依赖拉取。
 	RegistryMirrors map[string][]string
+	// BuildProxyHTTP/BuildProxyHTTPS/BuildProxyNoProxy 是构建期出网代理，
+	// 注入 buildkitd 与每个 RUN 步骤，用于 npm/pip/go 等依赖下载。
+	BuildProxyHTTP    string
+	BuildProxyHTTPS   string
+	BuildProxyNoProxy string
+	// BuildkitRoot 是 buildkitd 的状态目录（通常挂 PVC），用于跨任务复用层缓存；
+	// 为空时每个任务使用工作目录下的临时目录，缓存随任务结束丢失。
+	BuildkitRoot string
+	// RegistryCache 开启 registry 级构建缓存，跨 Pod/节点复用层缓存。
+	RegistryCache bool
+	// CacheMode 是 registry 缓存模式（min/max），默认 max。
+	CacheMode string
+	// BuildMirrorNPM/PIP/GO 是语言生态就近源，作为默认 build-arg 注入，
+	// 项目显式配置同名 build-arg 时以项目为准。
+	BuildMirrorNPM string
+	BuildMirrorPIP string
+	BuildMirrorGO  string
 	// HealthAddr 是探针监听地址；为空表示不启动探针端口。
 	HealthAddr string
 }
@@ -296,7 +313,7 @@ func (a *Agent) runTask(parent context.Context, task *Task) {
 	pushing := false
 	for i, target := range targets {
 		metaFile := filepath.Join(ws, fmt.Sprintf("build-metadata-%d.json", i))
-		args := buildctlArgsForTarget(socket, task, target, secretArgs, metaFile)
+		args := buildctlArgsForTarget(socket, task, target, secretArgs, metaFile, a.buildExtras(task, target))
 		cmd := exec.CommandContext(ctx, a.cfg.BuildctlBin, args...)
 		cmd.Dir = ws
 		cmd.Env = append(os.Environ(), "DOCKER_CONFIG="+dockerConfigDir)
@@ -383,6 +400,10 @@ type buildkitProc struct {
 func (a *Agent) startBuildkit(ctx context.Context, ws string, task *Task, sink *logSink) (*buildkitProc, string, error) {
 	socket := filepath.Join(ws, "buildkitd.sock")
 	root := filepath.Join(ws, "buildkit-root")
+	if a.cfg.BuildkitRoot != "" {
+		// 持久 root：层缓存与依赖缓存跨任务/重启复用，PVC 由 Helm 挂载。
+		root = filepath.Join(a.cfg.BuildkitRoot, "buildkit-root")
+	}
 	home := filepath.Join(ws, "home")
 	runDir := filepath.Join(ws, "run")
 	for _, dir := range []string{root, home, runDir} {
@@ -403,12 +424,21 @@ func (a *Agent) startBuildkit(ctx context.Context, ws string, task *Task, sink *
 		"--oci-worker-no-process-sandbox",
 	}
 	cmd := exec.CommandContext(ctx, a.cfg.BuildkitdBin, args...)
-	cmd.Env = append(os.Environ(),
+	buildNoProxy := mergeNoProxy(firstNonEmpty(a.cfg.BuildProxyNoProxy, os.Getenv("NO_PROXY"), os.Getenv("no_proxy")), task.Registry)
+	env := append(os.Environ(),
 		"HOME="+home,
 		"XDG_RUNTIME_DIR="+runDir,
-		"NO_PROXY="+mergeNoProxy(os.Getenv("NO_PROXY"), task.Registry),
-		"no_proxy="+mergeNoProxy(os.Getenv("no_proxy"), task.Registry),
+		"NO_PROXY="+buildNoProxy,
+		"no_proxy="+buildNoProxy,
 	)
+	// 构建代理：buildkitd 拉取基础镜像时生效（镜像层仍优先走 registry mirror）。
+	if a.cfg.BuildProxyHTTP != "" {
+		env = append(env, "HTTP_PROXY="+a.cfg.BuildProxyHTTP, "http_proxy="+a.cfg.BuildProxyHTTP)
+	}
+	if a.cfg.BuildProxyHTTPS != "" {
+		env = append(env, "HTTPS_PROXY="+a.cfg.BuildProxyHTTPS, "https_proxy="+a.cfg.BuildProxyHTTPS)
+	}
+	cmd.Env = env
 	cmd.Stdout = sink
 	cmd.Stderr = sink
 	if err := cmd.Start(); err != nil {
@@ -541,15 +571,22 @@ func (a *Agent) reportFailure(ctx context.Context, task *Task, code, detail stri
 	a.log.Warn("build failed", "build_id", task.BuildID, "code", code)
 }
 
-func buildctlArgs(socket string, task *Task, secretArgs []string, metaFile string) []string {
+// buildExtras 是平台注入到 buildctl 的额外参数：buildArgs 以 --opt build-arg 形式
+// 传入（代理/就近源），args 是原始参数（registry 缓存导入导出）。
+type buildExtras struct {
+	buildArgs []string
+	args      []string
+}
+
+func buildctlArgs(socket string, task *Task, secretArgs []string, metaFile string, extras buildExtras) []string {
 	return buildctlArgsForTarget(socket, task, TaskTarget{
 		DockerfilePath: task.DockerfilePath,
 		Repository:     task.Repository,
 		Tags:           task.Tags,
-	}, secretArgs, metaFile)
+	}, secretArgs, metaFile, extras)
 }
 
-func buildctlArgsForTarget(socket string, task *Task, target TaskTarget, secretArgs []string, metaFile string) []string {
+func buildctlArgsForTarget(socket string, task *Task, target TaskTarget, secretArgs []string, metaFile string, extras buildExtras) []string {
 	args := []string{
 		"--addr", "unix://" + socket,
 		"build",
@@ -569,6 +606,10 @@ func buildctlArgsForTarget(socket string, task *Task, target TaskTarget, secretA
 	for _, s := range secretArgs {
 		args = append(args, "--secret", s)
 	}
+	for _, kv := range extras.buildArgs {
+		args = append(args, "--opt", "build-arg:"+kv)
+	}
+	args = append(args, extras.args...)
 	names := make([]string, 0, len(target.Tags))
 	for _, tag := range target.Tags {
 		names = append(names, "name="+task.Registry+"/"+target.Repository+":"+tag)
@@ -645,6 +686,88 @@ func valuesOf(m map[string]string) []string {
 		out = append(out, v)
 	}
 	return out
+}
+
+// proxyBuildArgs 把构建代理注入每个 RUN 步骤（npm/pip/go 等依赖下载），
+// 与 registry mirror 互补：镜像层就近拉取，构建期外网请求走代理。
+// 优先用 FAST_CICD_BUILD_PROXY_*，未配置时回退到 Runner 继承的 HTTP(S)_PROXY。
+func (c Config) proxyBuildArgs(registry string) []string {
+	httpProxy := firstNonEmpty(c.BuildProxyHTTP, os.Getenv("HTTP_PROXY"), os.Getenv("http_proxy"))
+	httpsProxy := firstNonEmpty(c.BuildProxyHTTPS, os.Getenv("HTTPS_PROXY"), os.Getenv("https_proxy"))
+	if httpProxy == "" && httpsProxy == "" {
+		return nil
+	}
+	noProxy := c.BuildProxyNoProxy
+	if noProxy == "" {
+		noProxy = firstNonEmpty(os.Getenv("NO_PROXY"), os.Getenv("no_proxy"))
+	}
+	out := make([]string, 0, 6)
+	add := func(key, value string) {
+		if value != "" {
+			out = append(out, key+"="+value)
+		}
+	}
+	add("HTTP_PROXY", httpProxy)
+	add("http_proxy", httpProxy)
+	add("HTTPS_PROXY", httpsProxy)
+	add("https_proxy", httpsProxy)
+	merged := mergeNoProxy(noProxy, registry)
+	add("NO_PROXY", merged)
+	add("no_proxy", merged)
+	return out
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// buildExtras 汇总单个 target 的注入参数：构建代理、语言就近源、registry 缓存。
+func (a *Agent) buildExtras(task *Task, target TaskTarget) buildExtras {
+	extras := buildExtras{buildArgs: a.cfg.proxyBuildArgs(task.Registry)}
+	extras.buildArgs = append(extras.buildArgs, a.cfg.mirrorBuildArgs(task.BuildArgs)...)
+	extras.args = a.cfg.cacheArgs(task.Registry, target.Repository)
+	return extras
+}
+
+// mirrorBuildArgs 注入语言生态就近源；项目显式配置同名 build-arg 时以项目为准。
+func (c Config) mirrorBuildArgs(project map[string]string) []string {
+	pairs := [][2]string{
+		{"NPM_CONFIG_REGISTRY", c.BuildMirrorNPM},
+		{"PIP_INDEX_URL", c.BuildMirrorPIP},
+		{"GOPROXY", c.BuildMirrorGO},
+	}
+	out := make([]string, 0, len(pairs))
+	for _, pair := range pairs {
+		if pair[1] == "" {
+			continue
+		}
+		if _, ok := project[pair[0]]; ok {
+			continue
+		}
+		out = append(out, pair[0]+"="+pair[1])
+	}
+	return out
+}
+
+// cacheArgs 把层缓存导入/导出到镜像仓库，没有 PVC 的冷 Pod 也能复用缓存。
+func (c Config) cacheArgs(registry, repository string) []string {
+	if !c.RegistryCache {
+		return nil
+	}
+	mode := c.CacheMode
+	if mode == "" {
+		mode = "max"
+	}
+	ref := strings.TrimSuffix(registry, "/") + "/" + strings.Trim(repository, "/") + ":buildcache"
+	return []string{
+		"--import-cache", "type=registry,ref=" + ref,
+		"--export-cache", "type=registry,ref=" + ref + ",mode=" + mode,
+	}
 }
 
 func mergeNoProxy(current, host string) string {

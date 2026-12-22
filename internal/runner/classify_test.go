@@ -108,6 +108,72 @@ func TestBuildkitConfigTOML(t *testing.T) {
 	}
 }
 
+func TestBuildctlArgsInjectBuildProxy(t *testing.T) {
+	for _, key := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"} {
+		t.Setenv(key, "")
+	}
+	cfg := Config{BuildProxyHTTP: "http://proxy:3128", BuildProxyHTTPS: "http://proxy:3128", BuildProxyNoProxy: "localhost"}
+	args := buildctlArgs("/run/buildkit.sock", &Task{
+		Registry:       "harbor.example.com",
+		Repository:     "team/app",
+		Tags:           []string{"main-abc1234"},
+		DockerfilePath: "Dockerfile",
+	}, nil, "/tmp/meta.json", buildExtras{buildArgs: cfg.proxyBuildArgs("harbor.example.com")})
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--opt build-arg:HTTP_PROXY=http://proxy:3128",
+		"--opt build-arg:HTTPS_PROXY=http://proxy:3128",
+		"--opt build-arg:NO_PROXY=localhost,harbor.example.com",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("缺少 %s: %s", want, joined)
+		}
+	}
+	if got := (Config{}).proxyBuildArgs("harbor.example.com"); got != nil {
+		t.Fatalf("未配置代理时不应注入构建参数: %v", got)
+	}
+	// 未显式配置时回退到 Runner 继承的 HTTP(S)_PROXY。
+	t.Setenv("HTTPS_PROXY", "http://env-proxy:8080")
+	fallback := strings.Join((Config{}).proxyBuildArgs("harbor.example.com"), " ")
+	if !strings.Contains(fallback, "HTTPS_PROXY=http://env-proxy:8080") {
+		t.Fatalf("未回退到环境代理: %s", fallback)
+	}
+}
+
+func TestBuildCacheAndMirrorArgs(t *testing.T) {
+	cfg := Config{
+		RegistryCache:  true,
+		CacheMode:      "max",
+		BuildMirrorNPM: "https://registry.npmmirror.com",
+		BuildMirrorPIP: "https://mirrors.aliyun.com/pypi/simple",
+		BuildMirrorGO:  "https://goproxy.cn,direct",
+	}
+	args := buildctlArgs("/run/buildkit.sock", &Task{
+		Registry:       "harbor.example.com",
+		Repository:     "team/app",
+		Tags:           []string{"main-abc1234"},
+		DockerfilePath: "Dockerfile",
+		BuildArgs:      map[string]string{"GOPROXY": "off"},
+	}, nil, "/tmp/meta.json", buildExtras{buildArgs: cfg.mirrorBuildArgs(map[string]string{"GOPROXY": "off"}), args: cfg.cacheArgs("harbor.example.com", "team/app")})
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--opt build-arg:NPM_CONFIG_REGISTRY=https://registry.npmmirror.com",
+		"--opt build-arg:PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple",
+		"--import-cache type=registry,ref=harbor.example.com/team/app:buildcache",
+		"--export-cache type=registry,ref=harbor.example.com/team/app:buildcache,mode=max",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("缺少 %s: %s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "build-arg:GOPROXY=https://goproxy.cn") {
+		t.Fatalf("项目已配置 GOPROXY 时不应被平台覆盖: %s", joined)
+	}
+	if got := (Config{}).cacheArgs("harbor.example.com", "team/app"); got != nil {
+		t.Fatalf("未开启 registry 缓存时不应注入缓存参数: %v", got)
+	}
+}
+
 func TestBuildctlArgsHideSecrets(t *testing.T) {
 	args := buildctlArgs("/run/buildkit.sock", &Task{
 		Registry:       "harbor.example.com",
@@ -115,7 +181,7 @@ func TestBuildctlArgsHideSecrets(t *testing.T) {
 		Tags:           []string{"main-abc1234"},
 		DockerfilePath: "Dockerfile",
 		BuildArgs:      map[string]string{"VERSION": "1.2.3"},
-	}, []string{"id=npm_token,src=/tmp/secrets/npm_token"}, "/tmp/meta.json")
+	}, []string{"id=npm_token,src=/tmp/secrets/npm_token"}, "/tmp/meta.json", buildExtras{})
 	joined := strings.Join(args, " ")
 	if !strings.Contains(joined, "--secret id=npm_token,src=/tmp/secrets/npm_token") {
 		t.Fatalf("secret args missing: %s", joined)

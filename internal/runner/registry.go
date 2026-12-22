@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -57,6 +58,21 @@ func (c *RegistryClient) ManifestDigest(ctx context.Context, repository, referen
 	if err != nil {
 		return "", &Error{Code: model.ErrRegistryUnreachable, Message: "Harbor 不可达: " + err.Error()}
 	}
+	// CCR/Harbor 的 /v2/ 不认 Basic，需要按 Bearer challenge 换取令牌后重试。
+	if resp.StatusCode == http.StatusUnauthorized {
+		challenge := resp.Header.Get("WWW-Authenticate")
+		resp.Body.Close()
+		token, terr := c.bearerToken(ctx, challenge, repository)
+		if terr != nil {
+			return "", terr
+		}
+		retry := req.Clone(ctx)
+		retry.Header.Set("Authorization", "Bearer "+token)
+		resp, err = c.HTTP.Do(retry)
+		if err != nil {
+			return "", &Error{Code: model.ErrRegistryUnreachable, Message: "Harbor 不可达: " + err.Error()}
+		}
+	}
 	defer resp.Body.Close()
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized:
@@ -82,4 +98,75 @@ func (c *RegistryClient) ManifestDigest(ctx context.Context, repository, referen
 		return "", &Error{Code: model.ErrRegistryUnreachable, Message: "Harbor 未返回合法 digest"}
 	}
 	return digest, nil
+}
+
+// bearerToken 按 WWW-Authenticate: Bearer realm=...,service=... 换取访问令牌。
+func (c *RegistryClient) bearerToken(ctx context.Context, challenge, repository string) (string, error) {
+	scheme, params := parseAuthChallenge(challenge)
+	if !strings.EqualFold(scheme, "Bearer") {
+		return "", &Error{Code: model.ErrRegistryAuth, Message: "Harbor 401：robot 账号或权限错误"}
+	}
+	realm := params["realm"]
+	if realm == "" {
+		return "", &Error{Code: model.ErrRegistryAuth, Message: "Harbor 401：缺少 token realm"}
+	}
+	query := url.Values{}
+	if service := params["service"]; service != "" {
+		query.Set("service", service)
+	}
+	scope := params["scope"]
+	if scope == "" {
+		scope = "repository:" + strings.Trim(repository, "/") + ":pull"
+	}
+	query.Set("scope", scope)
+	sep := "?"
+	if strings.Contains(realm, "?") {
+		sep = "&"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, realm+sep+query.Encode(), nil)
+	if err != nil {
+		return "", &Error{Code: model.ErrRegistryAuth, Message: "Harbor 401：token 请求构造失败"}
+	}
+	if c.Username != "" {
+		req.SetBasicAuth(c.Username, c.Password)
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return "", &Error{Code: model.ErrRegistryUnreachable, Message: "Harbor 不可达: " + err.Error()}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", &Error{Code: model.ErrRegistryAuth, Message: fmt.Sprintf("Harbor 401：token 接口返回 HTTP %d", resp.StatusCode)}
+	}
+	var body struct {
+		Token       string `json:"token"`
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
+		return "", &Error{Code: model.ErrRegistryAuth, Message: "Harbor 401：token 响应非法"}
+	}
+	if body.Token == "" {
+		body.Token = body.AccessToken
+	}
+	if body.Token == "" {
+		return "", &Error{Code: model.ErrRegistryAuth, Message: "Harbor 401：token 响应为空"}
+	}
+	return body.Token, nil
+}
+
+// parseAuthChallenge 解析 `Bearer realm="...",service="..."` 形式的认证挑战。
+func parseAuthChallenge(header string) (string, map[string]string) {
+	params := map[string]string{}
+	parts := strings.SplitN(strings.TrimSpace(header), " ", 2)
+	if len(parts) < 2 {
+		return "", params
+	}
+	for _, kv := range strings.Split(parts[1], ",") {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		params[strings.ToLower(strings.TrimSpace(k))] = strings.Trim(strings.TrimSpace(v), `"`)
+	}
+	return parts[0], params
 }

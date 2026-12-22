@@ -165,6 +165,59 @@ func TestGitHubProvider(t *testing.T) {
 	}
 }
 
+// GitHub 的 tarball 接口固定 302 到 codeload，快照下载必须能跟随该重定向。
+func TestGitHubSnapshotFollowsRedirect(t *testing.T) {
+	archive := tarGz(t, map[string]string{"acme-main/Dockerfile": "FROM scratch\n"})
+	var forwardedAuth string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/app/tarball/abc123def456":
+			http.Redirect(w, r, "https://codeload.test/acme/app.tar.gz?token=signed", http.StatusFound)
+		case "/acme/app.tar.gz":
+			forwardedAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/x-gzip")
+			_, _ = w.Write(archive)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p, err := New(Config{Kind: "github", Endpoint: "https://api.github.com", RepoRef: "acme/app",
+		Credential: []byte(`{"token":"test-token"}`), Validator: testGuard(t, srv.Listener.Addr().String(), "")})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	rc, err := p.OpenSnapshot(context.Background(), "abc123def456")
+	if err != nil {
+		t.Fatalf("OpenSnapshot: %v", err)
+	}
+	defer rc.Close()
+	hdr, err := tar.NewReader(rc).Next()
+	if err != nil || hdr.Name != "acme-main/Dockerfile" {
+		t.Fatalf("snapshot header = %v err=%v", hdr, err)
+	}
+	if forwardedAuth != "" {
+		t.Fatalf("令牌不能转发给重定向目标，got %q", forwardedAuth)
+	}
+}
+
+// 重定向目标仍必须通过出站校验，不能被用来访问云元数据等受限地址。
+func TestGitHubSnapshotRedirectBlocked(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	p, err := New(Config{Kind: "github", Endpoint: "https://api.github.com", RepoRef: "acme/app",
+		Credential: []byte(`{"token":"test-token"}`), Validator: testGuard(t, srv.Listener.Addr().String(), "")})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = p.OpenSnapshot(context.Background(), "abc123def456")
+	requireSourceCode(t, err, CodeOutboundDenied)
+}
+
 func TestGitHubProviderAuthError(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad credentials", http.StatusUnauthorized)

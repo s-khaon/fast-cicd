@@ -70,6 +70,42 @@ func TestManifestDigestFromBodyAndDigestRef(t *testing.T) {
 	}
 }
 
+// CCR/Harbor 的 /v2/ 以 Bearer 挑战返回 401，必须换令牌后重试才能回读 digest。
+func TestManifestDigestBearerChallenge(t *testing.T) {
+	const digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	var srvURL string
+	var tokenAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			tokenAuth = r.Header.Get("Authorization")
+			_, _ = w.Write([]byte(`{"token":"tk-1"}`))
+		default:
+			if r.Header.Get("Authorization") != "Bearer tk-1" {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="`+srvURL+`/token",service="token-service"`)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Docker-Content-Digest", digest)
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	c := &RegistryClient{Host: strings.TrimPrefix(srv.URL, "http://"), Username: "robot", Password: "pw", Insecure: true}
+	got, err := c.ManifestDigest(context.Background(), "team/app", "main-abc1234")
+	if err != nil {
+		t.Fatalf("ManifestDigest: %v", err)
+	}
+	if got != digest {
+		t.Fatalf("digest = %q want %q", got, digest)
+	}
+	if tokenAuth == "" {
+		t.Fatal("token 请求必须带 registry 凭证")
+	}
+}
+
 func TestManifestDigestErrorMapping(t *testing.T) {
 	cases := []struct {
 		status int

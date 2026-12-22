@@ -256,6 +256,47 @@ runner:
       memory: 2Gi
   cache:
     emptyDirSizeLimit: 10Gi
+  # 构建加速（默认面向国内网络）。三项能力都与 runner.mirrors / runner.env 互补：
+  # - mirrors 决定“基础镜像层从哪个仓库拉”，命中后不走代理；
+  # - accelerate.languageMirrors 决定“npm/pip/go 依赖从哪个源下”，注入 build-arg；
+  # - accelerate.registryCache 复用层缓存，减少重复拉取与重复构建；
+  # - runner.env 代理只作为 mirror/就近源都覆盖不到时的兜底，registry 主机始终在 NO_PROXY。
+  accelerate:
+    # buildkit 状态目录挂持久卷：层缓存与依赖缓存跨任务/重启复用（建议 replicas=1 + RWO）。
+    persistence:
+      enabled: true
+      # 非空时直接用宿主目录（单节点/本地盘，或 StorageClass 不可用时），忽略下面的 PVC 字段。
+      hostPath: ""
+      size: 20Gi
+      # 留空使用集群默认 StorageClass。
+      storageClass: ""
+      accessMode: ReadWriteOnce
+      # 复用已有 PVC 时填写，忽略 size/storageClass/accessMode。
+      existingClaim: ""
+      mountPath: /var/cache/buildkit
+    # registry 级缓存：把层缓存导入导出到镜像仓库（<registry>/<repo>:buildcache），
+    # 冷 Pod 或多节点也能命中；需要 Runner 对镜像仓库有 push 权限。
+    registryCache:
+      enabled: false
+      # min 只缓存最终层，max 缓存全部中间层（推荐）。
+      mode: max
+    # 语言生态就近源：作为默认 build-arg 注入，项目 build_args 同名键优先。
+    # 注意 Dockerfile 需声明同名 ARG（如 ARG NPM_CONFIG_REGISTRY）才会进入构建环境。
+    languageMirrors:
+      enabled: true
+      npm: https://registry.npmmirror.com
+      pip: https://mirrors.aliyun.com/pypi/simple
+      go: https://goproxy.cn,direct
+  # buildkitd 可执行文件；需要包装脚本时覆盖（如去掉 rootful 不接受的参数）。
+  buildkitdBin: ""
+  # 覆盖 Pod / 容器安全上下文；留空时用内置默认值（非 root + Unconfined）。
+  # 注意：非空时整体替换默认值，请写全（如 runAsUser: 0 需要同时写 runAsNonRoot: false）。
+  podSecurityContext: {}
+  securityContext: {}
+  # 追加环境变量 / 卷 / 挂载，用于集群特定能力（如包装脚本、TMPDIR）。
+  extraEnv: []
+  extraVolumes: []
+  extraVolumeMounts: []
 
 serviceAccount:
   create: true

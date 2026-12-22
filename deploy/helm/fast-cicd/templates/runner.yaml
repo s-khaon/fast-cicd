@@ -30,6 +30,10 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with .Values.runner.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- else }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -38,6 +42,7 @@ spec:
         # rootless BuildKit 的 --oci-worker-no-process-sandbox 需要 Unconfined。
         seccompProfile:
           type: Unconfined
+      {{- end }}
       containers:
         - name: runner
           image: {{ printf "%s:%s" .Values.runner.image.repository (default (include "fast-cicd.imageTag" .) .Values.runner.image.tag) | quote }}
@@ -85,12 +90,40 @@ spec:
               value: {{ .Values.runner.env.noProxy | quote }}
             - name: no_proxy
               value: {{ .Values.runner.env.noProxy | quote }}
+            {{- with .Values.runner.buildkitdBin }}
+            - name: FAST_CICD_BUILDKITD_BIN
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.runner.accelerate.persistence.enabled }}
+            - name: FAST_CICD_BUILDKIT_ROOT
+              value: {{ .Values.runner.accelerate.persistence.mountPath | quote }}
+            {{- end }}
+            - name: FAST_CICD_BUILD_REGISTRY_CACHE
+              value: {{ .Values.runner.accelerate.registryCache.enabled | quote }}
+            - name: FAST_CICD_BUILD_CACHE_MODE
+              value: {{ .Values.runner.accelerate.registryCache.mode | quote }}
+            {{- if .Values.runner.accelerate.languageMirrors.enabled }}
+            - name: FAST_CICD_BUILD_MIRROR_NPM
+              value: {{ .Values.runner.accelerate.languageMirrors.npm | quote }}
+            - name: FAST_CICD_BUILD_MIRROR_PIP
+              value: {{ .Values.runner.accelerate.languageMirrors.pip | quote }}
+            - name: FAST_CICD_BUILD_MIRROR_GO
+              value: {{ .Values.runner.accelerate.languageMirrors.go | quote }}
+            {{- end }}
+            {{- with .Values.runner.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.runner.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- else }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop:
                 - ALL
+          {{- end }}
           # liveness 只看进程存活，避免长构建被误杀；readiness 在 2 分钟内无法
           # 接触控制面时转 NotReady，提示调度/网络异常，避免假死 Pod 持续接任务。
           livenessProbe:
@@ -114,8 +147,29 @@ spec:
           volumeMounts:
             - name: work
               mountPath: /tmp
+            {{- if .Values.runner.accelerate.persistence.enabled }}
+            - name: buildkit-cache
+              mountPath: {{ .Values.runner.accelerate.persistence.mountPath }}
+            {{- end }}
+            {{- with .Values.runner.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: work
           emptyDir:
             sizeLimit: {{ .Values.runner.cache.emptyDirSizeLimit }}
+        {{- if .Values.runner.accelerate.persistence.enabled }}
+        - name: buildkit-cache
+          {{- with .Values.runner.accelerate.persistence.hostPath }}
+          hostPath:
+            path: {{ . | quote }}
+            type: DirectoryOrCreate
+          {{- else }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.runner.accelerate.persistence.existingClaim | default (printf "%s-runner-cache" (include "fast-cicd.fullname" .)) }}
+          {{- end }}
+        {{- end }}
+        {{- with .Values.runner.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
 {{- end }}

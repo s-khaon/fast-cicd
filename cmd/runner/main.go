@@ -32,16 +32,28 @@ func main() {
 	slog.SetDefault(log)
 
 	cfg := runner.Config{
-		ControlPlaneURL:  strings.TrimSpace(os.Getenv("FAST_CICD_CONTROL_PLANE_URL")),
-		Token:            os.Getenv("FAST_CICD_RUNNER_TOKEN"),
-		RunnerID:         runnerID(),
-		WorkDir:          strings.TrimSpace(os.Getenv("FAST_CICD_RUNNER_WORKDIR")),
-		BuildkitdBin:     envOr("FAST_CICD_BUILDKITD_BIN", "buildkitd"),
-		BuildctlBin:      envOr("FAST_CICD_BUILDCTL_BIN", "buildctl"),
-		BuildkitConfig:   strings.TrimSpace(os.Getenv("FAST_CICD_BUILDKIT_CONFIG")),
-		RegistryInsecure: envBool("FAST_CICD_REGISTRY_INSECURE"),
-		RegistryMirrors:  parseMirrors(os.Getenv("FAST_CICD_REGISTRY_MIRRORS")),
-		HealthAddr:       envOr("FAST_CICD_RUNNER_HEALTH_ADDR", ":8081"),
+		ControlPlaneURL:   strings.TrimSpace(os.Getenv("FAST_CICD_CONTROL_PLANE_URL")),
+		Token:             os.Getenv("FAST_CICD_RUNNER_TOKEN"),
+		RunnerID:          runnerID(),
+		WorkDir:           strings.TrimSpace(os.Getenv("FAST_CICD_RUNNER_WORKDIR")),
+		BuildkitdBin:      envOr("FAST_CICD_BUILDKITD_BIN", "buildkitd"),
+		BuildctlBin:       envOr("FAST_CICD_BUILDCTL_BIN", "buildctl"),
+		BuildkitConfig:    strings.TrimSpace(os.Getenv("FAST_CICD_BUILDKIT_CONFIG")),
+		RegistryInsecure:  envBool("FAST_CICD_REGISTRY_INSECURE"),
+		RegistryMirrors:   parseMirrors(os.Getenv("FAST_CICD_REGISTRY_MIRRORS")),
+		BuildProxyHTTP:    strings.TrimSpace(os.Getenv("FAST_CICD_BUILD_PROXY_HTTP")),
+		BuildProxyHTTPS:   strings.TrimSpace(os.Getenv("FAST_CICD_BUILD_PROXY_HTTPS")),
+		BuildProxyNoProxy: strings.TrimSpace(os.Getenv("FAST_CICD_BUILD_PROXY_NO_PROXY")),
+		BuildkitRoot:      strings.TrimSpace(os.Getenv("FAST_CICD_BUILDKIT_ROOT")),
+		RegistryCache:     envBool("FAST_CICD_BUILD_REGISTRY_CACHE"),
+		CacheMode:         envOr("FAST_CICD_BUILD_CACHE_MODE", "max"),
+		BuildMirrorNPM:    strings.TrimSpace(os.Getenv("FAST_CICD_BUILD_MIRROR_NPM")),
+		BuildMirrorPIP:    strings.TrimSpace(os.Getenv("FAST_CICD_BUILD_MIRROR_PIP")),
+		BuildMirrorGO:     strings.TrimSpace(os.Getenv("FAST_CICD_BUILD_MIRROR_GO")),
+		HealthAddr:        envOr("FAST_CICD_RUNNER_HEALTH_ADDR", ":8081"),
+	}
+	if cfg.CacheMode != "min" && cfg.CacheMode != "max" {
+		fatal("FAST_CICD_BUILD_CACHE_MODE 必须是 min 或 max: " + cfg.CacheMode)
 	}
 	if v := strings.TrimSpace(os.Getenv("FAST_CICD_MAX_SNAPSHOT_BYTES")); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)

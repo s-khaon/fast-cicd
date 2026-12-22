@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+{{- if eq .Values.runner.mode "internal" }}
+{{- $persistence := .Values.runner.accelerate.persistence }}
+{{- if and $persistence.enabled (not $persistence.existingClaim) (not $persistence.hostPath) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "fast-cicd.fullname" . }}-runner-cache
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fast-cicd.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+spec:
+  accessModes:
+    - {{ $persistence.accessMode }}
+  {{- with $persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $persistence.size }}
+{{- end }}
+{{- end }}

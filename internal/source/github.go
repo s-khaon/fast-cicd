@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fast-cicd/fast-cicd/internal/netguard"
 )
 
 type githubPayload struct {
@@ -34,6 +36,7 @@ type githubProvider struct {
 	repo    string
 	payload githubPayload
 	client  *http.Client
+	guard   *netguard.Validator
 
 	mu          sync.Mutex
 	token       string
@@ -75,6 +78,7 @@ func newGitHub(cfg Config) (Provider, error) {
 		repo:    repo,
 		payload: p,
 		client:  guard.NewHTTPClient(90 * time.Second),
+		guard:   guard,
 	}, nil
 }
 
@@ -303,24 +307,9 @@ func (g *githubProvider) ReadFile(ctx context.Context, ref, filePath string) ([]
 }
 
 func (g *githubProvider) OpenSnapshot(ctx context.Context, commit string) (io.ReadCloser, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		g.apiBase+"/repos/"+g.repo+"/tarball/"+url.PathEscape(commit), nil)
+	resp, err := g.getSnapshot(ctx, g.apiBase+"/repos/"+g.repo+"/tarball/"+url.PathEscape(commit))
 	if err != nil {
 		return nil, err
-	}
-	token, err := g.authToken(ctx)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return nil, transportError(err, CodeUnreachable, "下载 GitHub 快照失败: "+err.Error())
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		resp.Body.Close()
-		return nil, githubStatusError(resp.StatusCode, "下载 GitHub 快照")
 	}
 	zr, err := gzip.NewReader(resp.Body)
 	if err != nil {
@@ -328,6 +317,81 @@ func (g *githubProvider) OpenSnapshot(ctx context.Context, commit string) (io.Re
 		return nil, NewError(CodeUnreachable, "GitHub 快照不是 gzip")
 	}
 	return &gzipReadCloser{Reader: zr, closers: []io.Closer{zr, resp.Body}}, nil
+}
+
+// snapshotRedirectLimit 限制重定向跳数：官方 tarball 接口固定 302 到 codeload。
+const snapshotRedirectLimit = 3
+
+// getSnapshot 请求快照并显式跟随重定向。
+// netguard 的客户端不跟随重定向（防 SSRF），而 GitHub 的 tarball 接口必然 302 到
+// codeload，因此这里逐跳校验目标地址后才继续，且不把令牌转发给重定向目标。
+func (g *githubProvider) getSnapshot(ctx context.Context, rawURL string) (*http.Response, error) {
+	token, err := g.authToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	current := rawURL
+	for hop := 0; hop < snapshotRedirectLimit; hop++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
+		if err != nil {
+			return nil, NewError(CodeInvalidConfig, err.Error())
+		}
+		if hop == 0 {
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("Accept", "application/vnd.github+json")
+		}
+		resp, err := g.client.Do(req)
+		if err != nil {
+			return nil, transportError(err, CodeUnreachable, "下载 GitHub 快照失败: "+err.Error())
+		}
+		if !isSnapshotRedirect(resp.StatusCode) {
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				resp.Body.Close()
+				return nil, githubStatusError(resp.StatusCode, "下载 GitHub 快照")
+			}
+			return resp, nil
+		}
+		location := strings.TrimSpace(resp.Header.Get("Location"))
+		resp.Body.Close()
+		next, err := resolveSnapshotRedirect(current, location)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := g.guard.CheckURL(ctx, next.Scheme+"://"+next.Host); err != nil {
+			return nil, guardError(err)
+		}
+		current = next.String()
+	}
+	return nil, NewError(CodeUnreachable, "下载 GitHub 快照失败：重定向次数过多")
+}
+
+func isSnapshotRedirect(status int) bool {
+	switch status {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	}
+	return false
+}
+
+// resolveSnapshotRedirect 解析 Location（支持相对地址），并限制为 http(s)。
+func resolveSnapshotRedirect(current, location string) (*url.URL, error) {
+	if location == "" {
+		return nil, NewError(CodeUnreachable, "下载 GitHub 快照失败：重定向缺少 Location")
+	}
+	ref, err := url.Parse(location)
+	if err != nil {
+		return nil, NewError(CodeUnreachable, "下载 GitHub 快照失败：重定向地址非法")
+	}
+	base, err := url.Parse(current)
+	if err != nil {
+		return nil, NewError(CodeUnreachable, "下载 GitHub 快照失败：重定向地址非法")
+	}
+	next := base.ResolveReference(ref)
+	if next.Scheme != "https" && next.Scheme != "http" {
+		return nil, NewError(CodeUnreachable, "下载 GitHub 快照失败：重定向只支持 http(s) 地址")
+	}
+	return next, nil
 }
 
 type gzipReadCloser struct {
