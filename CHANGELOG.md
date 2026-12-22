@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-22
+
+### Fixed
+
+- **镜像 digest 回读直连仓库**：Runner 回读 manifest digest 时不再经过构建代理（代理对仓库 CONNECT 常返回 502，会被误判为 `REGISTRY_UNREACHABLE` 导致镜像已推送但构建判失败）。
+
 ## [0.1.15] - 2026-12-22
 
 ### Added

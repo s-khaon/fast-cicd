@@ -304,11 +304,15 @@ func (a *Agent) runTask(parent context.Context, task *Task) {
 		return
 	}
 
+	// registry 回读固定直连：仓库多为内网/同域，走构建代理会因为 CONNECT 限制返回 502。
+	registryTransport := http.DefaultTransport.(*http.Transport).Clone()
+	registryTransport.Proxy = nil
 	registry := &RegistryClient{
 		Host:     task.Registry,
 		Username: task.Username,
 		Password: task.Password,
 		Insecure: a.cfg.RegistryInsecure,
+		HTTP:     &http.Client{Timeout: 60 * time.Second, Transport: registryTransport},
 	}
 	results := make([]resultArtifact, 0, len(targets))
 	pushing := false
