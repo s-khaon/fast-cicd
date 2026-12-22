@@ -5,6 +5,18 @@
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-22
+
+### Fixed
+
+- **GitHub 快照下载**：GitHub 的 tarball 接口必然 302 跳转到 `codeload.github.com`，此前出站客户端为防 SSRF 不跟随重定向，导致快照请求被当成源不可达并上报 `SNAPSHOT_FAILED`（502）。现在按跳逐跳校验目标地址后跟随（最多 3 跳），且不把源码令牌转发给重定向目标。
+- **镜像 digest 回读**：Runner 推送后回读 manifest digest 只支持 Basic Auth，遇到 Bearer challenge 的仓库会误报 `REGISTRY_AUTH`，现按仓库 challenge 换取令牌后重试。
+
+### Added
+
+- **构建加速（Helm values + Runner env 双可配）**：buildkit 缓存持久化（PVC 或 hostPath）、registry 级层缓存、npm/pip/go 语言就近源、构建期出网代理；与既有 `runner.mirrors`、代理配置互补，registry 主机始终写入 `NO_PROXY`。
+- **Runner 运行形态可配**：新增 `runner.buildkitdBin`、`podSecurityContext`、`securityContext`、`extraEnv/extraVolumes/extraVolumeMounts`，便于在受限集群或用户命名空间不可用的环境运行 BuildKit。
+
 ## [0.1.12] - 2026-12-21
 
 ### Added
