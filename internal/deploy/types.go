@@ -184,6 +184,8 @@ type Cluster interface {
 	Logs(ctx context.Context, namespace, appName string, maxBytes int64) (string, error)
 	// Inspect 只读获取 Deployment/Pod/Event 快照，用于部署详情页。
 	Inspect(ctx context.Context, namespace, appName string) (WorkloadStatus, error)
+	// ReadLive 读取当前已部署的 Deployment/Service/Ingress 与平台托管配置对象，用于 AppSpec 生成时继承线上配置。
+	ReadLive(ctx context.Context, namespace, appName string) (appspec.LiveState, error)
 	// PodLogs 读取单个 Pod（可选容器）的日志，供部署详情逐个 Pod 查看。
 	PodLogs(ctx context.Context, namespace, pod, container string, previous bool, tail int64) (string, error)
 }

@@ -11,6 +11,8 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/fast-cicd/fast-cicd/internal/ai"
+	"github.com/fast-cicd/fast-cicd/internal/appspec"
 	"github.com/fast-cicd/fast-cicd/internal/mail"
 	"github.com/fast-cicd/fast-cicd/internal/settings"
 )
@@ -139,4 +141,104 @@ func validMailbox(value string) bool {
 	}
 	local, domain, ok := strings.Cut(value, "@")
 	return ok && local != "" && domain != "" && strings.Contains(domain, ".")
+}
+
+// handleAIStatus 返回当前 AI 补全状态（不暴露 endpoint/API Key），供所有登录用户了解 AppSpec 是否启用了 AI。
+func (s *Server) handleAIStatus(w http.ResponseWriter, r *http.Request) {
+	resp := map[string]any{
+		"ready":       false,
+		"mode":        "rules",
+		"provider":    "rules-only",
+		"model":       "",
+		"usage":       "AI 仅用于 AppSpec 生成阶段补全低置信度必填字段；只接收事实与骨架，输出结构化 AppSpec，不接触凭证、不生成或执行 YAML/命令。",
+		"config_path": "#/settings/system",
+	}
+	if s.settings == nil {
+		resp["reason"] = "系统设置未初始化，使用内置规则"
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	if s.aiProvider != nil {
+		resp["ready"] = true
+		resp["mode"] = "ai"
+		resp["provider"] = s.aiProvider.Name()
+		resp["model"] = s.aiProvider.Model()
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	cfg, err := s.settings.AIConfig(r.Context())
+	if err != nil {
+		resp["reason"] = "AI 设置读取或解密失败，生成时将回退规则模式"
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	switch {
+	case !cfg.Enabled:
+		resp["reason"] = "管理员已关闭 AI 补全（ai.enabled=false）"
+	case strings.TrimSpace(cfg.Endpoint) == "" || strings.TrimSpace(cfg.Model) == "":
+		resp["reason"] = "未配置 AI 网关 Endpoint 或模型，使用内置规则生成"
+	default:
+		resp["ready"] = true
+		resp["mode"] = "ai"
+		resp["provider"] = "openai-compatible"
+		resp["model"] = cfg.Model
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleTestSystemAI 使用已保存的 AI 网关配置发起一次最小补全请求，验证端点、模型与密钥可用。
+func (s *Server) handleTestSystemAI(w http.ResponseWriter, r *http.Request) {
+	if s.settings == nil {
+		writeError(w, r, http.StatusBadRequest, ai.CodeNotConfigured, "系统设置未初始化")
+		return
+	}
+	cfg, err := s.settings.AIConfig(r.Context())
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, ai.CodeNotConfigured, "读取 AI 设置失败，请重新保存 AI 配置")
+		return
+	}
+	if !cfg.Enabled || strings.TrimSpace(cfg.Endpoint) == "" || strings.TrimSpace(cfg.Model) == "" {
+		writeError(w, r, http.StatusBadRequest, ai.CodeNotConfigured, "AI 网关未启用或未配置 Endpoint / 模型，请先保存 AI 设置")
+		return
+	}
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
+	provider := s.aiProvider
+	if provider == nil {
+		cfg.HTTPClient = s.controlPlaneHTTPClient(timeout)
+		provider = s.aiFactory(cfg)
+	}
+	if _, ok := provider.(*ai.MockProvider); ok {
+		writeError(w, r, http.StatusBadRequest, ai.CodeNotConfigured, "AI Endpoint 未配置，当前仅有内置规则 Provider")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout+3*time.Second)
+	defer cancel()
+	skeleton := appspec.AppSpec{
+		SchemaVersion: appspec.SchemaVersion,
+		App:           appspec.AppInfo{Name: "ai-connectivity-check"},
+		Image:         appspec.ImageSpec{Repository: "example/ai-connectivity-check", Digest: "sha256:" + strings.Repeat("0", 64)},
+		Replicas:      1,
+		Ports:         []appspec.Port{{Name: "http", ContainerPort: 8080, ServicePort: 8080, Protocol: "TCP"}},
+	}
+	facts := appspec.Facts{AppName: "ai-connectivity-check", DetectedType: "go", HealthPath: "/healthz"}
+	if _, aiErr := provider.Complete(ctx, ai.Request{Facts: facts, Skeleton: skeleton, Missing: []string{"replicas"}}); aiErr != nil {
+		code := ai.AsError(aiErr)
+		s.audit(r, nil, "system_setting.test_ai", "system_setting", "ai", "FAILURE")
+		s.log.Warn("ai connectivity test failed", "code", code.Code, "provider", provider.Name())
+		status := http.StatusBadGateway
+		if code.Code == ai.CodeTimeout {
+			status = http.StatusGatewayTimeout
+		}
+		writeError(w, r, status, code.Code, "AI 连接测试失败："+code.Message)
+		return
+	}
+	s.audit(r, nil, "system_setting.test_ai", "system_setting", "ai", "SUCCESS")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   "ok",
+		"provider": provider.Name(),
+		"model":    provider.Model(),
+	})
 }

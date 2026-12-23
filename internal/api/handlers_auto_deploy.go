@@ -156,7 +156,8 @@ func (s *Server) runAutoDeploy(ctx context.Context, attempt model.AutoDeployAtte
 		finish(model.AutoDeployFailed, "SOURCE_READ_FAILED", "读取仓库文件失败："+err.Error())
 		return
 	}
-	gen, err := s.generateSpec(runCtx, project, build, artifact, files, target, true, "", "", uuid.Nil)
+	live := s.readLiveStateForSpec(runCtx, project, target, true, nil)
+	gen, err := s.generateSpec(runCtx, project, build, artifact, files, target, true, "", "", uuid.Nil, live)
 	if err != nil {
 		finish(model.AutoDeployFailed, "SPEC_GENERATE_FAILED", "生成部署 spec 失败："+err.Error())
 		return

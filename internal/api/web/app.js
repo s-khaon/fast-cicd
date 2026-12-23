@@ -377,6 +377,8 @@ const state = {
   system: null,
   systemError: "",
   systemTest: null,
+  systemAITest: null,
+  aiStatus: null,
   notifications: null,
   projectNotifications: null,
   invite: null,
@@ -1077,7 +1079,7 @@ async function loadRouteData(route) {
     return;
   }
   if (route.name === "deploy") {
-    await initWizard(route.query);
+    await Promise.all([initWizard(route.query), loadAIStatus()]);
     if (route.query.get("demo") === "1" && state.wizard && state.wizard.buildId && !state.wizard.raw) {
       await autoDemoWizard();
     }
@@ -2377,6 +2379,14 @@ function renderDeployment(route) {
 }
 
 // ---------- 部署向导 ----------
+async function loadAIStatus() {
+  try {
+    state.aiStatus = await api("/ai/status");
+  } catch {
+    state.aiStatus = null;
+  }
+}
+
 async function initWizard(query) {
   const requested = query.get("project") || "";
   const buildId = query.get("build") || "";
@@ -2396,6 +2406,10 @@ async function initWizard(query) {
       plan: null,
       planState: null,
       artifact: null,
+      ai: null,
+      clusterSync: null,
+      syncCluster: true,
+      aiProvider: "auto",
       dirty: false,
       error: "",
       volumeRowsExtra: 0,
@@ -2502,6 +2516,37 @@ function wizardPreflight(project) {
   </div>`;
 }
 
+// wizardGenerationNotices 展示本次生成读取了哪些线上配置、是否使用 AI，避免“黑盒生成”。
+function wizardGenerationNotices(wizard) {
+  const notices = [];
+  const sync = wizard.clusterSync;
+  if (sync) {
+    if (sync.found) {
+      const resources = (sync.resources || []).join("、") || "deployment";
+      notices.push(notice("info", `已从集群同步当前部署（${esc(sync.namespace || "")}/${esc(sync.app_name || "")}）：继承 ${sync.synced_fields || 0} 个字段，来源资源 ${esc(resources)}；镜像 digest 仍以本次构建产物为准。`));
+    } else if ((sync.warnings || []).length) {
+      notices.push(notice("warn", `未能从集群读取已部署资源，已降级为仓库规则生成：${esc(sync.warnings.join("；"))}`));
+    } else {
+      notices.push(notice("info", "集群中尚未发现该应用的同名 Deployment，本次由仓库规则生成。"));
+    }
+    if (sync.found && (sync.warnings || []).length) {
+      notices.push(notice("warn", `集群同步提示：${esc(sync.warnings.join("；"))}`));
+    }
+  }
+  const ai = wizard.ai;
+  if (ai) {
+    if (ai.mode === "ai") {
+      const adopted = (ai.adopted_fields || []).join("、");
+      notices.push(notice("info", `本次使用 AI 补全：${esc(ai.provider || "")}${ai.model ? ` / ${esc(ai.model)}` : ""}；采纳字段：${esc(adopted || "（未覆盖规则高置信度字段）")}。AI 只输出结构化 AppSpec，不接触凭证、不执行命令。`));
+    } else if (ai.fallback) {
+      notices.push(notice("warn", "AI 调用失败，已回退内置规则生成；可在字段来源中看到回退结果。"));
+    } else {
+      notices.push(notice("info", `本次未调用 AI：${esc(ai.configured ? "规则已填满必填字段，无需 AI 补全" : "未启用/未配置 AI 网关，使用内置规则")}（provider=${esc(ai.provider || "rules-only")}）。`));
+    }
+  }
+  return notices.join("");
+}
+
 function wizardStepBasic(wizard, project, builds) {
   const spec = wizard.raw;
   const projectOptions = state.projects.map((item) => `<option value="${item.id}" ${item.id === wizard.projectId ? "selected" : ""}>${esc(item.name)} · ${esc(item.status)}</option>`).join("");
@@ -2524,9 +2569,19 @@ function wizardStepBasic(wizard, project, builds) {
     : !can("project.build")
       ? permissionTip("project.build")
       : registryBlocked ? "缺少 registry 凭证，构建无法推送镜像" : "";
+  const target = project && project.target_id ? state.targets.find((item) => item.id === project.target_id) : null;
+  const targetNamespace = (target && target.namespace) || "目标 namespace";
+  const aiStatus = state.aiStatus || {};
+  const aiReady = !!aiStatus.ready;
+  const aiSummary = aiReady
+    ? `AI 已启用：${aiStatus.provider || "openai-compatible"}${aiStatus.model ? " / " + aiStatus.model : ""}`
+    : `规则模式（${aiStatus.reason || "未配置 AI 网关"}）`;
+  const aiConfigHint = state.user && state.user.is_platform_admin
+    ? ` <a class="help-inline-link" href="#/settings/system">去 设置 → 系统配置 → AI 修改</a>`
+    : "（由平台管理员在 设置 → 系统配置 → AI 配置）";
   const base = `<div class="form-section"><div class="form-section-title">部署前置检查</div>
       ${wizardPreflight(project)}
-      <div class="notice info"><b>「生成 AppSpec」是什么：</b>读取所选成功构建的只读源码快照（Dockerfile、.env.example、K8s 清单），抽取端口、探针、资源与环境变量，生成一份可编辑的部署规格；<b>不会修改集群</b>。后续步骤补全字段并点击「确认并生成 DeployPlan」后才会进入部署。</div>
+      <div class="notice info"><b>「生成 AppSpec」是什么：</b>读取所选成功构建的只读源码快照（Dockerfile、.env.example、K8s 清单），并读取目标集群中当前已部署的 Deployment/Service/Ingress 与平台托管的配置对象，继承线上访问地址、副本、端口、环境变量与探针，生成一份可编辑的部署规格；<b>不会修改集群</b>。后续步骤补全字段并点击「确认并生成 DeployPlan」后才会进入部署。</div>
     </div>
     <div class="form-section"><div class="form-section-title">来源</div>
       <div class="form-grid">
@@ -2539,6 +2594,17 @@ function wizardStepBasic(wizard, project, builds) {
         ${wizard.artifact && wizard.artifact.digest ? `<span class="hint mono">digest ${esc(shortDigest(wizard.artifact.digest, 24))}</span>` : `<span class="hint">会重新读取只读快照并抽取证据</span>`}
       </div>
       ${generateReason ? `<p class="preflight-reason" role="note">生成 AppSpec 暂不可用：${esc(generateReason)}${project && !wizard.buildId ? ` <a class="help-inline-link" href="#/projects/${project.id}/builds">去项目构建页触发构建</a>` : ""}</p>` : ""}
+    </div>
+    <div class="form-section"><div class="form-section-title">同步与 AI</div>
+      <div class="form-grid">
+        <label class="check-field"><input type="checkbox" data-wizard-sync ${wizard.syncCluster === false ? "" : "checked"}><span>生成时同步集群当前部署（${esc(targetNamespace)}）</span></label>
+        <label class="field">AI 补全方式<select data-wizard-ai>
+          <option value="auto" ${wizard.aiProvider !== "rules" ? "selected" : ""}>跟随系统配置（${aiReady ? "AI 已启用" : "规则模式"}）</option>
+          <option value="rules" ${wizard.aiProvider === "rules" ? "selected" : ""}>仅使用内置规则（不调用 AI）</option>
+        </select></label>
+      </div>
+      <p class="hint">集群同步：读取 ${esc(targetNamespace)} 中同名 Deployment/Service/Ingress 与平台托管的 ConfigMap/Secret，继承线上已生效配置；线上尚无资源或读取失败时自动降级为仓库规则，不影响生成。<br>
+      AI 状态：${esc(aiSummary)}${aiConfigHint}。AI 仅用于 AppSpec 生成阶段补全低置信度必填字段，只接收事实与骨架，不接触凭证、不执行命令。</p>
     </div>`;
   if (!spec) {
     return `${base}<div class="empty-inline">尚未生成 AppSpec。选择项目与成功构建后点击「生成 AppSpec」。</div>`;
@@ -2557,7 +2623,7 @@ function wizardStepBasic(wizard, project, builds) {
   const issueNotice = pendingIssues.length
     ? notice("warn", `生成的 AppSpec 还有 ${pendingIssues.length} 个字段需要补全：${esc(pendingIssues.slice(0, 6).map((item) => `${issueLabel(item)}（${item.message}）`).join("；"))}${pendingIssues.length > 6 ? " 等" : ""}。空的环境变量请在步骤 2 的「环境变量」中补值；ConfigMap / Secret 请在步骤 2 的「配置与密钥」声明，并通过 envFrom 整组注入或 secret_ref 单项引用。`)
     : "";
-  return `${base}${issueNotice}
+  return `${base}${wizardGenerationNotices(wizard)}${issueNotice}
     <form id="wizard-form" data-form="wizard">
       <div class="form-section">
         <div class="form-section-title">应用</div>
@@ -2623,7 +2689,7 @@ function wizardStepNetwork(wizard) {
       <details class="advanced">
         <summary>高级：编辑环境变量 JSON</summary>
         <div class="advanced-body">
-          <label class="field">env（JSON 数组，敏感值请使用 secret_ref）<textarea name="env" rows="7">${esc(JSON.stringify(spec.env || [], null, 2))}</textarea><span class="field-error" id="wizard-env-error"></span></label>
+          <label class="field">env（JSON 数组，敏感值请使用 secret_ref，ConfigMap 单键使用 config_map_ref）<textarea name="env" rows="7">${esc(JSON.stringify(spec.env || [], null, 2))}</textarea><span class="field-error" id="wizard-env-error"></span></label>
         </div>
       </details>
     </div>
@@ -2859,6 +2925,7 @@ function wizardStepConfirm(wizard) {  const spec = wizard.raw;
     const meta = fields[path];
     const classes = [];
     if (meta.origin === "ai") classes.push("ai");
+    if (meta.origin === "cluster") classes.push("cluster");
     if ((meta.confidence || 0) < 0.6) classes.push("low");
     const bits = [path, meta.source || "unknown", `${Math.round((meta.confidence || 0) * 100)}%`, meta.origin || ""];
     if (meta.required) bits.push("必填");
@@ -2897,7 +2964,7 @@ function wizardStepConfirm(wizard) {  const spec = wizard.raw;
 
     <div class="grid g2">
       <div class="card">
-        <div class="card-head"><div><div class="card-title">字段来源与置信度</div><div class="card-sub">灰色规则 / 紫色 AI / 橙色低置信度</div></div></div>
+        <div class="card-head"><div><div class="card-title">字段来源与置信度</div><div class="card-sub">灰色规则 / 紫色 AI / 蓝色集群同步 / 橙色低置信度</div></div></div>
         <div class="card-body"><ul class="evidence-list scroll-panel">${evidenceItems}</ul></div>
       </div>
       <div class="card">
@@ -3841,19 +3908,30 @@ function renderSystemGroup(group) {
     general: ["通用", "对外访问地址与邀请链接"],
     security: ["安全", "出站白名单、可信代理与登录限流"],
     mail: ["邮件", "SMTP 邀请邮件与测试邮件"],
-    ai: ["AI", "AppSpec 补全网关；留空使用内置规则 Provider"],
+    ai: ["AI", "仅用于 AppSpec 生成阶段补全低置信度必填字段；只接收事实与骨架，不接触凭证/不执行命令"],
     runtime: ["运行限制", "每次操作读取并校验范围"],
     retention: ["数据保留", "maintenance 清理审计与构建日志；0 表示不清理"],
   }[group.id] || [group.label, ""];
   let status = "";
+  let extra = "";
   if (group.id === "mail") {
     status = `<span class="badge ${state.system && state.system.mail_ready ? "ok" : "muted"}">${state.system && state.system.mail_ready ? "可发信" : "未就绪"}</span>`;
   } else if (group.id === "ai") {
-    status = `<span class="badge ${state.system && state.system.ai_ready ? "ok" : "muted"}">${state.system && state.system.ai_ready ? "已配置" : "规则模式"}</span>`;
+    const aiReady = !!(state.system && state.system.ai_ready);
+    const modelItem = (group.items || []).find((item) => item.key === "ai.model");
+    const model = (modelItem && modelItem.value) || "";
+    status = `<span class="badge ${aiReady ? "ok" : "muted"}">${aiReady ? `AI 已启用${model ? ` · ${esc(model)}` : ""}` : "规则模式"}</span>`;
+    const testResult = state.systemAITest ? notice(state.systemAITest.tone, esc(state.systemAITest.message)) : "";
+    extra = `${notice("info", "<b>AI 使用位置：</b>仅在「新建部署 → 生成 AppSpec」阶段补全规则置信度不足的必填字段（replicas / ports / ingress / probes）。发送内容仅为 AppSpec 事实与骨架，不包含 kubeconfig、镜像仓库凭证、API Key 或源码；模型输出按固定 Schema 校验，不执行任何命令，也不会覆盖规则/清单的高置信度字段。未启用、未配置或调用失败时自动回退为内置规则。")}
+      <div class="inline-form" style="margin:10px 0 12px">
+        <span class="hint grow">当前状态：${aiReady ? `AI 已启用（${esc(model || "模型")}）` : "规则模式（未启用或未配置 Endpoint / 模型）"}。修改下方配置后需点击「保存设置」；保存后可点击右侧按钮实际发起一次最小补全验证连通性。</span>
+        <button class="btn" type="button" data-action="system-test-ai" ${aiReady ? "" : "disabled"}>测试 AI 连接</button>
+      </div>
+      ${testResult}`;
   }
   return `<div class="card">
     <div class="card-head"><div><div class="card-title">${esc(meta[0])}</div><div class="card-sub">${esc(meta[1])}</div></div><div class="right">${status}</div></div>
-    <div class="card-body"><div class="form-grid">${(group.items || []).map((item) => `<div class="${item.type === "boolean" ? "wide" : ""}">${systemField(item)}</div>`).join("")}</div></div>
+    <div class="card-body">${extra}<div class="form-grid">${(group.items || []).map((item) => `<div class="${item.type === "boolean" ? "wide" : ""}">${systemField(item)}</div>`).join("")}</div></div>
   </div>`;
 }
 
@@ -3905,6 +3983,7 @@ function renderSystemSettingsForbidden() {
 async function loadSystemSettings() {
   state.systemError = "";
   state.systemTest = null;
+  state.systemAITest = null;
   try {
     state.system = await api("/system/settings");
   } catch (err) {
@@ -3954,6 +4033,7 @@ async function submitSystemSettings(form) {
   const data = await api("/system/settings", { method: "PUT", body: payload });
   applySystemResponse(data);
   state.systemTest = null;
+  state.systemAITest = null;
   renderCurrent();
   const count = (data.updated || []).length;
   toast(count ? `已保存 ${count} 项设置` : "没有变更", "ok");
@@ -3974,6 +4054,23 @@ async function clearSystemSetting(key) {
   state.systemTest = null;
   renderCurrent();
   toast("已清除", "ok");
+}
+
+async function submitSystemTestAI(button) {
+  state.systemAITest = { tone: "info", message: "正在测试 AI 连接…" };
+  renderCurrent();
+  const btn = button && button.isConnected ? button : null;
+  if (btn) setBusy(btn, true);
+  try {
+    const data = await api("/system/settings/test-ai", { method: "POST", body: {} });
+    state.systemAITest = { tone: "ok", message: `AI 连接正常：${data.provider || "openai-compatible"} / ${data.model || ""}（已通过最小补全验证）` };
+    toast("AI 连接测试通过", "ok");
+  } catch (err) {
+    state.systemAITest = { tone: "err", message: `AI 连接测试失败：${err.message}${err.code ? `（${err.code}）` : ""}` };
+    toast(err.message, "err");
+  } finally {
+    renderCurrent();
+  }
 }
 
 async function submitSystemTestEmail(form) {
@@ -6069,16 +6166,20 @@ async function wizardGenerate(button) {
   const projectSelect = $("[data-wizard-project]");
   const buildSelect = $("[data-wizard-build]");
   const artifactSelect = $("[data-wizard-artifact]");
+  const syncInput = $("[data-wizard-sync]");
+  const aiSelect = $("[data-wizard-ai]");
   const projectId = projectSelect ? projectSelect.value : wizard.projectId;
   const buildId = buildSelect ? buildSelect.value : wizard.buildId;
   const artifactId = artifactSelect ? artifactSelect.value : (wizard.artifactId || "");
+  const syncCluster = syncInput ? syncInput.checked : wizard.syncCluster !== false;
+  const aiProvider = aiSelect ? aiSelect.value : (wizard.aiProvider || "auto");
   if (!projectId || (!buildId && !artifactId)) {
     toast("请选择项目与成功构建", "warn");
     return;
   }
   setBusy(button, true);
   try {
-    await generateWizardSpec(projectId, buildId, artifactId);
+    await generateWizardSpec(projectId, buildId, artifactId, { syncCluster, aiProvider });
     toast(`AppSpec 已生成（填充率 ${Math.round((state.wizard.flowFillRate || 0) * 100)}%）`, "ok");
     renderCurrent();
   } catch (err) {
@@ -6090,10 +6191,12 @@ async function wizardGenerate(button) {
   }
 }
 
-async function generateWizardSpec(projectId, buildId, artifactId = "") {
+async function generateWizardSpec(projectId, buildId, artifactId = "", options = {}) {
   const body = {};
   if (buildId) body.build_id = buildId;
   if (artifactId) body.artifact_id = artifactId;
+  if (options.syncCluster === false) body.sync_cluster = false;
+  if (options.aiProvider && options.aiProvider !== "auto") body.ai_provider = options.aiProvider;
   const data = await api(`/spaces/${state.space.id}/projects/${projectId}/specs/generate`, {
     method: "POST",
     body,
@@ -6110,6 +6213,9 @@ async function generateWizardSpec(projectId, buildId, artifactId = "") {
     validation: data.validation,
     artifact: data.artifact,
     ai: data.ai,
+    clusterSync: data.cluster_sync || (data.evidence && data.evidence.cluster_sync) || null,
+    syncCluster: options.syncCluster !== false,
+    aiProvider: options.aiProvider || "auto",
     plan: null,
     planState: null,
     dirty: false,
@@ -6634,6 +6740,7 @@ async function handleAction(action, element) {
     case "self-abort": await abortSelfUpgrade(element.dataset.id); break;
     case "system-clear": confirmSystemClear(element.dataset.key); break;
     case "do-system-clear": await clearSystemSetting(element.dataset.key); break;
+    case "system-test-ai": await submitSystemTestAI(element); break;
     case "member-drawer": openMemberModal(); break;
     case "notify-create": openNotificationDrawer(null, element.dataset.project || ""); break;
     case "notify-edit": openNotificationDrawer(findNotificationChannel(element.dataset.id), element.dataset.project || ""); break;
@@ -6782,6 +6889,14 @@ async function onChange(event) {
   }
   if (element.matches("[data-wizard-project]")) {
     await wizardChangeProject(element.value);
+    return;
+  }
+  if (element.matches("[data-wizard-sync]")) {
+    if (state.wizard) state.wizard.syncCluster = element.checked;
+    return;
+  }
+  if (element.matches("[data-wizard-ai]")) {
+    if (state.wizard) state.wizard.aiProvider = element.value;
     return;
   }
   if (element.matches("[data-notify-kind]")) {

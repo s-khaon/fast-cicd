@@ -284,6 +284,17 @@ func TestAIConfigAndRuntimeDurations(t *testing.T) {
 	if !view.AIReady {
 		t.Fatal("ai_ready should be true")
 	}
+	if _, err := svc.Update(ctx, map[string]*string{KeyAIEnabled: strPtr("false")}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ = svc.AIConfig(ctx)
+	if cfg.Enabled {
+		t.Fatalf("ai.enabled=false should disable AI: %+v", cfg)
+	}
+	view, _ = svc.Snapshot(ctx)
+	if view.AIReady {
+		t.Fatal("ai_ready should be false when disabled")
+	}
 }
 
 func TestCorruptSecretDoesNotBreakUnrelatedSettings(t *testing.T) {

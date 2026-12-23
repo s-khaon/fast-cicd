@@ -3,7 +3,19 @@
 本文件记录 fast-cicd 的所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.1.25] - 2026-12-23
+
+### Added
+
+- **AppSpec 生成同步集群线上部署**：生成时读取目标 namespace 中同名 `Deployment`、`Service`、`Ingress` 以及平台托管且被引用的 `ConfigMap` / `Secret`，以集群当前部署为最高优先级证据继承副本数、Service 端口、Ingress 访问地址/TLS、环境变量（含 `envFrom`、`secretRef`、`configMapKeyRef`）、资源配置、探针、更新策略、PVC 挂载与平台托管配置对象；镜像 digest 仍以本次构建产物为准。集群中尚无同名部署或读取失败（含 RBAC/网络）时自动降级为仓库规则生成，并在响应 `cluster_sync` 与 `evidence.cluster_sync` 中返回资源列表、同步字段数与警告；生成请求支持 `sync_cluster=false` 关闭同步，向导步骤 1 提供开关。
+- **AppSpec env 支持 `config_map_ref`**：`env` 可引用目标 namespace 中已有 ConfigMap 的单个键，渲染为 `configMapKeyRef`，与 `value` / `secret_ref` 三选一。
+- **AI 能力透明化**：新增 `GET /api/v1/ai/status`（登录用户可见当前为规则模式或 AI 模式、provider/model 与使用边界，不暴露 endpoint/API Key）；新增系统设置项 `ai.enabled`（默认开启，关闭后不发起任何外部 AI 请求）与 `POST /api/v1/system/settings/test-ai`（管理员测试 AI 连通性，每次最小补全验证并限流）；「系统配置 → AI」卡片补充使用位置说明与测试按钮。
+- 生成 AppSpec 响应新增 `cluster_sync` 与更完整的 `ai` 摘要（`mode` / `configured` / `used` / `fallback` / `adopted_fields`）；未配置 AI 网关时明确返回规则模式，不再将内置 mock 结果标记为 AI。
+
+### Changed
+
+- 部署向导步骤 1 新增「同步与 AI」区域：可开关集群同步、选择跟随系统配置或仅规则、展示当前 AI 状态；生成后展示集群同步摘要（资源、字段数、警告）与本次 AI 使用/未使用原因；字段来源图例新增蓝色「集群同步」。
+- AI 网关未配置时 `selectAIProvider` 返回纯规则模式；`ai_provider=rules/none/disabled` 明确禁用 AI 补全。
 
 ## [0.1.24] - 2026-12-23
 

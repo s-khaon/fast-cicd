@@ -322,6 +322,7 @@ func (s *Server) Handler() http.Handler {
 			r.Use(s.requireAuth)
 			r.Post("/auth/logout", s.handleLogout)
 			r.Get("/me", s.handleMe)
+			r.Get("/ai/status", s.handleAIStatus)
 
 			r.Get("/spaces", s.handleListSpaces)
 			r.Post("/spaces", s.handleCreateSpace)
@@ -396,6 +397,8 @@ func (s *Server) Handler() http.Handler {
 			r.With(s.requirePlatformAdmin).Put("/system/settings", s.handleUpdateSystemSettings)
 			r.With(s.requirePlatformAdmin, s.rateLimit("system-test-email", 5, time.Minute)).
 				Post("/system/settings/test-email", s.handleTestSystemEmail)
+			r.With(s.requirePlatformAdmin, s.rateLimit("system-test-ai", 5, time.Minute)).
+				Post("/system/settings/test-ai", s.handleTestSystemAI)
 
 			r.Get("/specs/{spec_id}", s.handleGetSpec)
 			r.Patch("/specs/{spec_id}", s.handlePatchSpec)

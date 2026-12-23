@@ -85,6 +85,7 @@ func TestSystemSettingsRequiresPlatformAdmin(t *testing.T) {
 				{http.MethodGet, "/api/v1/system/settings", nil},
 				{http.MethodPut, "/api/v1/system/settings", map[string]any{"values": map[string]string{"general.public_url": "https://x.example.com"}}},
 				{http.MethodPost, "/api/v1/system/settings/test-email", map[string]string{"to": "a@example.com"}},
+				{http.MethodPost, "/api/v1/system/settings/test-ai", map[string]string{}},
 			} {
 				rec := doRequest(t, h, tc.method, tc.path, tc.body, token)
 				if rec.Code != http.StatusForbidden {
@@ -310,6 +311,36 @@ func TestAIProviderUsesRuntimeSettings(t *testing.T) {
 	}
 	if timeout != 45*time.Second {
 		t.Fatalf("timeout = %v", timeout)
+	}
+}
+
+type stubConnectAI struct{}
+
+func (stubConnectAI) Name() string  { return "openai-compatible" }
+func (stubConnectAI) Model() string { return "model-x" }
+func (stubConnectAI) Complete(context.Context, ai.Request) (ai.Response, error) {
+	return ai.Response{Provider: "openai-compatible", Model: "model-x"}, nil
+}
+
+func TestSystemAITestEndpoint(t *testing.T) {
+	srv, _, token, _, _, _ := newSystemSettingsServer(t)
+	h := srv.Handler()
+	rec := doRequest(t, h, http.MethodPost, "/api/v1/system/settings/test-ai", map[string]string{}, token)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), ai.CodeNotConfigured) {
+		t.Fatalf("unconfigured test-ai = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if _, err := srv.settings.Update(t.Context(), map[string]*string{
+		settings.KeyAIEnabled:  ptr("true"),
+		settings.KeyAIEndpoint: ptr("https://ai.example.com/v1"),
+		settings.KeyAIModel:    ptr("model-x"),
+		settings.KeyAIAPIKey:   ptr("ai-secret"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	srv.aiProvider = stubConnectAI{}
+	rec = doRequest(t, h, http.MethodPost, "/api/v1/system/settings/test-ai", map[string]string{}, token)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "model-x") || strings.Contains(rec.Body.String(), "ai-secret") {
+		t.Fatalf("test-ai = %d body=%s", rec.Code, rec.Body.String())
 	}
 }
 

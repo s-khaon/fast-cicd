@@ -69,6 +69,8 @@ type Provider interface {
 
 // Config 是网关配置；APIKey 只来自环境/Secret 注入。
 type Config struct {
+	// Enabled 为 false 时明确关闭 AI 补全，即使配置了 endpoint/model 也不发起外部请求。
+	Enabled  bool
 	Endpoint string
 	Model    string
 	APIKey   string

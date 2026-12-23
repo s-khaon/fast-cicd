@@ -48,6 +48,7 @@ const (
 	KeyMailFrom     = "mail.from"
 	KeyMailTLS      = "mail.tls"
 
+	KeyAIEnabled  = "ai.enabled"
 	KeyAIEndpoint = "ai.endpoint"
 	KeyAIModel    = "ai.model"
 	KeyAIAPIKey   = "ai.api_key"
@@ -291,9 +292,14 @@ var Definitions = []Definition{
 		Description: "465 端口使用隐式 TLS，其他端口使用 STARTTLS。",
 	},
 	{
+		Key: KeyAIEnabled, Group: "ai", Label: "启用 AI 补全", Type: "boolean",
+		Default: "true", EnvVar: "FAST_CICD_AI_ENABLED", validate: boolean,
+		Description: "关闭后生成 AppSpec 只使用内置规则，不发起任何外部 AI 请求；开启但未配置 Endpoint/模型时同样回退规则模式。",
+	},
+	{
 		Key: KeyAIEndpoint, Group: "ai", Label: "AI Endpoint", Type: "url",
 		EnvVar: "FAST_CICD_AI_ENDPOINT", validate: urlValue,
-		Description: "OpenAI 兼容接口；留空使用内置规则 Provider。",
+		Description: "OpenAI 兼容接口地址（例如 https://api.openai.com/v1）；仅用于 AppSpec 生成阶段补全低置信度必填字段。",
 	},
 	{
 		Key: KeyAIModel, Group: "ai", Label: "模型", Type: "text",
@@ -516,7 +522,7 @@ func (s *Service) Snapshot(ctx context.Context) (View, error) {
 		view.MailReady = enabled && cfg.Host != "" && cfg.From != ""
 	}
 	if cfg, err := aiFromResolved(resolved); err == nil {
-		view.AIReady = cfg.Endpoint != "" && cfg.Model != ""
+		view.AIReady = cfg.Enabled && cfg.Endpoint != "" && cfg.Model != ""
 	}
 	return view, nil
 }
@@ -566,7 +572,7 @@ func mailFromResolved(resolved map[string]Resolved) (mail.Config, bool, error) {
 
 // AIConfig 返回当前 AI 设置；Endpoint 为空表示使用内置规则 Provider。
 func (s *Service) AIConfig(ctx context.Context) (ai.Config, error) {
-	resolved, err := s.resolveKeys(ctx, KeyAIEndpoint, KeyAIModel, KeyAIAPIKey, KeyAITimeout)
+	resolved, err := s.resolveKeys(ctx, KeyAIEnabled, KeyAIEndpoint, KeyAIModel, KeyAIAPIKey, KeyAITimeout)
 	if err != nil {
 		return ai.Config{}, err
 	}
@@ -574,7 +580,12 @@ func (s *Service) AIConfig(ctx context.Context) (ai.Config, error) {
 }
 
 func aiFromResolved(resolved map[string]Resolved) (ai.Config, error) {
+	enabled := true
+	if value, ok := resolved[KeyAIEnabled]; ok && value.Value != "" {
+		enabled = value.Value == "true"
+	}
 	cfg := ai.Config{
+		Enabled:  enabled,
 		Endpoint: resolved[KeyAIEndpoint].Value,
 		Model:    resolved[KeyAIModel].Value,
 		APIKey:   resolved[KeyAIAPIKey].Value,

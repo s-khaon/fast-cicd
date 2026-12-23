@@ -319,7 +319,8 @@ type k8sEnvVar struct {
 }
 
 type k8sValueFrom struct {
-	SecretKeyRef *k8sSecretKeyRef `yaml:"secretKeyRef,omitempty"`
+	SecretKeyRef    *k8sSecretKeyRef `yaml:"secretKeyRef,omitempty"`
+	ConfigMapKeyRef *k8sSecretKeyRef `yaml:"configMapKeyRef,omitempty"`
 }
 
 type k8sSecretKeyRef struct {
@@ -418,6 +419,8 @@ func buildDeployment(spec AppSpec, meta k8sMetadata, labels, annotations map[str
 		item := k8sEnvVar{Name: e.Name}
 		if e.SecretRef != nil {
 			item.ValueFrom = &k8sValueFrom{SecretKeyRef: &k8sSecretKeyRef{Name: e.SecretRef.Name, Key: e.SecretRef.Key}}
+		} else if e.ConfigMapRef != nil {
+			item.ValueFrom = &k8sValueFrom{ConfigMapKeyRef: &k8sSecretKeyRef{Name: e.ConfigMapRef.Name, Key: e.ConfigMapRef.Key}}
 		} else {
 			item.Value = e.Value
 		}

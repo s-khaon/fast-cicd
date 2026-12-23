@@ -86,8 +86,12 @@ func Validate(in ValidationInput) ValidationResult {
 		// 环境变量已改为 secretRef 引用时，明文 value 为空是合法状态。
 		if value == "" && strings.HasPrefix(path, "env[") && strings.HasSuffix(path, "].value") {
 			indexText := strings.TrimSuffix(strings.TrimPrefix(path, "env["), "].value")
-			if idx, err := strconv.Atoi(indexText); err == nil && idx >= 0 && idx < len(in.Spec.Env) && in.Spec.Env[idx].SecretRef != nil {
-				value = "secretRef:" + in.Spec.Env[idx].SecretRef.Name
+			if idx, err := strconv.Atoi(indexText); err == nil && idx >= 0 && idx < len(in.Spec.Env) {
+				if in.Spec.Env[idx].SecretRef != nil {
+					value = "secretRef:" + in.Spec.Env[idx].SecretRef.Name
+				} else if in.Spec.Env[idx].ConfigMapRef != nil {
+					value = "configMapRef:" + in.Spec.Env[idx].ConfigMapRef.Name
+				}
 			}
 		}
 		meta, hasMeta := in.Evidence.Get(path)
@@ -180,17 +184,34 @@ func Validate(in ValidationInput) ValidationResult {
 		add(problem.Field, problem.Code, problem.Message, SeverityError)
 	}
 
-	// 8. 环境变量：明文与 secretRef 互斥，且不得出现空 secretRef。
+	// 8. 环境变量：明文、secretRef、configMapRef 三选一，且引用字段必须完整合法。
 	for i, env := range in.Spec.Env {
 		field := fmt.Sprintf("env[%d]", i)
-		if env.Value != "" && env.SecretRef != nil {
-			add(field, "ENV_AMBIGUOUS", "环境变量不能同时设置 value 与 secret_ref", SeverityError)
+		refs := 0
+		if env.SecretRef != nil {
+			refs++
+		}
+		if env.ConfigMapRef != nil {
+			refs++
+		}
+		if env.Value != "" && refs > 0 {
+			add(field, "ENV_AMBIGUOUS", "环境变量不能同时设置 value 与 secret_ref / config_map_ref", SeverityError)
+		}
+		if refs > 1 {
+			add(field, "ENV_AMBIGUOUS", "secret_ref 与 config_map_ref 只能二选一", SeverityError)
 		}
 		if env.SecretRef != nil {
 			if env.SecretRef.Name == "" || env.SecretRef.Key == "" {
 				add(field, "ENV_SECRET_INCOMPLETE", "secret_ref 必须包含 name 与 key", SeverityError)
 			} else if !volumeNameRe.MatchString(env.SecretRef.Name) {
 				add(field, "ENV_SECRET_NAME_INVALID", "secret_ref.name 必须是合法 DNS label", SeverityError)
+			}
+		}
+		if env.ConfigMapRef != nil {
+			if env.ConfigMapRef.Name == "" || env.ConfigMapRef.Key == "" {
+				add(field, "ENV_CONFIGMAP_INCOMPLETE", "config_map_ref 必须包含 name 与 key", SeverityError)
+			} else if !volumeNameRe.MatchString(env.ConfigMapRef.Name) {
+				add(field, "ENV_CONFIGMAP_NAME_INVALID", "config_map_ref.name 必须是合法 DNS label", SeverityError)
 			}
 		}
 		if !envNamePattern.MatchString(env.Name) {

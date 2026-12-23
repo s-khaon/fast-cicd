@@ -18,6 +18,8 @@ import (
 	"github.com/fast-cicd/fast-cicd/internal/ai"
 	"github.com/fast-cicd/fast-cicd/internal/appspec"
 	"github.com/fast-cicd/fast-cicd/internal/authz"
+	"github.com/fast-cicd/fast-cicd/internal/deploy"
+	"github.com/fast-cicd/fast-cicd/internal/kube"
 	"github.com/fast-cicd/fast-cicd/internal/model"
 	"github.com/fast-cicd/fast-cicd/internal/store"
 )
@@ -34,6 +36,8 @@ type generateSpecRequest struct {
 	ArtifactID  string `json:"artifact_id"`
 	AIProvider  string `json:"ai_provider"`
 	IngressHost string `json:"ingress_host"`
+	// SyncCluster 控制是否读取目标集群中当前已部署的资源；nil 表示默认开启。
+	SyncCluster *bool `json:"sync_cluster"`
 }
 
 type patchSpecRequest struct {
@@ -94,8 +98,9 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 		s.writeSourceError(w, r, err)
 		return
 	}
+	live := s.readLiveStateForSpec(r.Context(), project, target, hasTarget, req.SyncCluster)
 	gen, err := s.generateSpec(r.Context(), project, build, artifact, files, target, hasTarget,
-		req.IngressHost, req.AIProvider, userFrom(r.Context()).ID)
+		req.IngressHost, req.AIProvider, userFrom(r.Context()).ID, live)
 	if err != nil {
 		s.writeSpecError(w, r, err)
 		return
@@ -103,23 +108,79 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 	s.transition(r, sid, "deployment_spec", gen.Spec.ID, "", gen.Spec.Status)
 	s.audit(r, &sid, "spec.generate", "deployment_spec", gen.Spec.ID.String(), "SUCCESS")
 
+	aiMode := "rules"
+	if gen.Evidence.AIUsed || len(gen.AdoptedFields) > 0 {
+		aiMode = "ai"
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"spec":          maskDeploymentSpec(gen.Spec),
-		"validation":    gen.Validation,
-		"evidence":      gen.Evidence,
-		"fill_rate":     gen.Validation.FillRate,
-		"ai":            map[string]any{"provider": gen.Evidence.Provider, "model": gen.Evidence.Model, "fallback": gen.Evidence.AIFallback, "adopted_fields": gen.AdoptedFields},
+		"spec":         maskDeploymentSpec(gen.Spec),
+		"validation":   gen.Validation,
+		"evidence":     gen.Evidence,
+		"fill_rate":    gen.Validation.FillRate,
+		"cluster_sync": gen.Evidence.ClusterSync,
+		"ai": map[string]any{
+			"mode":           aiMode,
+			"provider":       gen.Evidence.Provider,
+			"model":          gen.Evidence.Model,
+			"configured":     gen.Evidence.Provider != "rules-only" && gen.Evidence.Provider != "",
+			"used":           gen.Evidence.AIUsed,
+			"fallback":       gen.Evidence.AIFallback,
+			"adopted_fields": gen.AdoptedFields,
+		},
 		"build":         map[string]any{"id": build.ID, "commit_sha": build.CommitSHA},
 		"artifact":      artifact,
 		"ingress_class": gen.IngressClass,
 	})
 }
 
+// readLiveStateForSpec 读取集群中当前部署状态作为 AppSpec 生成证据。
+// 任何集群访问失败都降级为 warning，不影响规则生成。
+func (s *Server) readLiveStateForSpec(ctx context.Context, project model.Project, target model.Target, hasTarget bool, syncEnabled *bool) *appspec.LiveState {
+	if !hasTarget || (syncEnabled != nil && !*syncEnabled) {
+		return nil
+	}
+	live := &appspec.LiveState{Namespace: target.Namespace, AppName: projectAppName(project)}
+	if s.deployDryRun {
+		live.Warnings = append(live.Warnings, "dry-run：未读取集群当前部署")
+		return live
+	}
+	cluster, err := s.clusterForDeployment(ctx, target)
+	if err != nil {
+		live.Warnings = append(live.Warnings, "读取集群当前部署失败："+clusterReadErrorMessage(err))
+		return live
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	state, err := cluster.ReadLive(readCtx, target.Namespace, projectAppName(project))
+	if err != nil {
+		live.Warnings = append(live.Warnings, "读取集群当前部署失败："+clusterReadErrorMessage(err))
+		return live
+	}
+	state.Namespace = target.Namespace
+	if state.AppName == "" {
+		state.AppName = projectAppName(project)
+	}
+	return &state
+}
+
+func clusterReadErrorMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	if de, ok := err.(*deploy.Error); ok {
+		return de.Message + "（" + de.Code + "）"
+	}
+	if ke := kube.AsError(err); ke != nil && ke.Message != "" {
+		return ke.Message + "（" + ke.Code + "）"
+	}
+	return err.Error()
+}
+
 // generateSpec 依据构建、镜像产物与仓库文件生成并保存 AppSpec（规则 + AI 补全 + 语义校验）。
 // 手动生成与「构建成功后自动发布」共用同一实现，保证两条路径产出的 spec 一致。
 // actor 为 uuid.Nil 表示系统触发（无登录用户）。
 func (s *Server) generateSpec(ctx context.Context, project model.Project, build model.Build, artifact model.ImageArtifact,
-	files map[string][]byte, target model.Target, hasTarget bool, ingressHost, aiChoice string, actor uuid.UUID) (specGeneration, error) {
+	files map[string][]byte, target model.Target, hasTarget bool, ingressHost, aiChoice string, actor uuid.UUID, live *appspec.LiveState) (specGeneration, error) {
 	baseDomain := ""
 	namespace := ""
 	quota := map[string]string{}
@@ -147,7 +208,7 @@ func (s *Server) generateSpec(ctx context.Context, project model.Project, build 
 	if host := strings.TrimSpace(ingressHost); host != "" {
 		facts.ManifestIngress = &appspec.Ingress{Enabled: true, Host: host, Path: "/", PathType: "Prefix", TLS: true}
 	}
-	baseline := appspec.BuildBaseline(facts)
+	baseline := appspec.BuildBaselineWithLive(facts, live)
 	spec := baseline.Spec
 	evidence := baseline.Evidence
 	evidence.PromptVersion = specPromptVersion
@@ -161,9 +222,8 @@ func (s *Server) generateSpec(ctx context.Context, project model.Project, build 
 		evidence.Warnings = append(evidence.Warnings, providerErr.Error())
 		evidence.Provider = "rules-only"
 	case provider == nil:
-		fallback = true
-		evidence.Warnings = append(evidence.Warnings, "AI 补全已禁用，仅使用规则结果")
 		evidence.Provider = "rules-only"
+		evidence.Warnings = append(evidence.Warnings, "AI 补全未启用或未配置，仅使用内置规则生成（可在 设置 → 系统配置 → AI 配置）")
 	default:
 		evidence.Provider = provider.Name()
 		evidence.Model = provider.Model()
@@ -180,6 +240,7 @@ func (s *Server) generateSpec(ctx context.Context, project model.Project, build 
 				evidence.Model = ""
 				s.log.Warn("ai completion failed", "code", e.Code, "provider", provider.Name())
 			} else {
+				evidence.AIUsed = true
 				adopted = appspec.MergeAIFields(&spec, &evidence, resp.AppSpec, resp.Provider, resp.Model, aiFieldConfidence)
 				if spec.Ingress.Enabled {
 					if meta, ok := evidence.Get("ingress.host"); ok && meta.Origin == appspec.OriginAI {
@@ -421,7 +482,8 @@ func (s *Server) selectAIProvider(ctx context.Context, choice string) (ai.Provid
 	if timeout <= 0 {
 		timeout = 20 * time.Second
 	}
-	switch strings.ToLower(strings.TrimSpace(choice)) {
+	choice = strings.ToLower(strings.TrimSpace(choice))
+	switch choice {
 	case "", "auto", "http", "cloud", "openai":
 		if s.aiProvider != nil {
 			return s.aiProvider, timeout, nil
@@ -434,22 +496,27 @@ func (s *Server) selectAIProvider(ctx context.Context, choice string) (ai.Provid
 			timeout = cfg.Timeout
 		}
 		cfg.HTTPClient = s.controlPlaneHTTPClient(timeout)
-		provider := s.aiFactory(cfg)
-		switch strings.ToLower(strings.TrimSpace(choice)) {
-		case "auto", "":
-			return provider, timeout, nil
-		default:
-			if _, ok := provider.(*ai.MockProvider); ok {
-				return nil, timeout, ai.NewError(ai.CodeNotConfigured, "AI 网关未配置，当前仅支持内置规则 Provider")
+		configured := cfg.Enabled && strings.TrimSpace(cfg.Endpoint) != "" && strings.TrimSpace(cfg.Model) != ""
+		if choice == "" || choice == "auto" {
+			if !configured {
+				return nil, timeout, nil
 			}
-			return provider, timeout, nil
+			return s.aiFactory(cfg), timeout, nil
 		}
-	case "mock", "rules":
+		if !configured {
+			return nil, timeout, ai.NewError(ai.CodeNotConfigured, "AI 网关未启用或未配置，无法强制使用 AI 补全")
+		}
+		provider := s.aiFactory(cfg)
+		if _, ok := provider.(*ai.MockProvider); ok {
+			return nil, timeout, ai.NewError(ai.CodeNotConfigured, "AI 网关未配置，当前仅支持内置规则 Provider")
+		}
+		return provider, timeout, nil
+	case "mock":
 		return &ai.MockProvider{}, timeout, nil
-	case "none", "disabled":
+	case "rules", "none", "disabled":
 		return nil, timeout, nil
 	default:
-		return nil, timeout, ai.NewError(ai.CodeNotConfigured, "未知的 ai_provider，可选 auto/mock/http/none")
+		return nil, timeout, ai.NewError(ai.CodeNotConfigured, "未知的 ai_provider，可选 auto/rules/http")
 	}
 }
 

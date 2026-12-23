@@ -345,13 +345,19 @@ func newM2Server(t *testing.T, st *m2Store, files map[string]string) (*Server, s
 }
 
 type generateResponse struct {
-	Spec       model.DeploymentSpec     `json:"spec"`
-	Validation appspec.ValidationResult `json:"validation"`
-	Evidence   appspec.Evidence         `json:"evidence"`
-	FillRate   float64                  `json:"fill_rate"`
-	AI         struct {
-		Provider string `json:"provider"`
-		Fallback bool   `json:"fallback"`
+	Spec        model.DeploymentSpec     `json:"spec"`
+	Validation  appspec.ValidationResult `json:"validation"`
+	Evidence    appspec.Evidence         `json:"evidence"`
+	FillRate    float64                  `json:"fill_rate"`
+	ClusterSync *appspec.ClusterSync     `json:"cluster_sync"`
+	AI          struct {
+		Mode          string   `json:"mode"`
+		Provider      string   `json:"provider"`
+		Model         string   `json:"model"`
+		Configured    bool     `json:"configured"`
+		Used          bool     `json:"used"`
+		Fallback      bool     `json:"fallback"`
+		AdoptedFields []string `json:"adopted_fields"`
 	} `json:"ai"`
 }
 

@@ -34,6 +34,8 @@ const (
 	OriginAI          = "ai"
 	OriginUser        = "user"
 	OriginImageRecord = "image_artifact"
+	// OriginCluster 表示该字段继承自目标集群里当前已部署的资源（重新部署时沿用线上配置）。
+	OriginCluster = "cluster"
 )
 
 // 语义校验问题级别。
@@ -168,16 +170,23 @@ type Port struct {
 	Protocol      string `json:"protocol,omitempty" yaml:"protocol,omitempty"`
 }
 
-// EnvVar 的取值二选一：明文 value 或 secretRef。
+// EnvVar 的取值三选一：明文 value、secretRef 或 configMapKeyRef。
 // 平台不会把 secretRef 的明文写入清单或数据库。
 type EnvVar struct {
-	Name      string     `json:"name" yaml:"name"`
-	Value     string     `json:"value,omitempty" yaml:"value,omitempty"`
-	SecretRef *SecretRef `json:"secret_ref,omitempty" yaml:"secret_ref,omitempty"`
+	Name         string           `json:"name" yaml:"name"`
+	Value        string           `json:"value,omitempty" yaml:"value,omitempty"`
+	SecretRef    *SecretRef       `json:"secret_ref,omitempty" yaml:"secret_ref,omitempty"`
+	ConfigMapRef *ConfigMapKeyRef `json:"config_map_ref,omitempty" yaml:"config_map_ref,omitempty"`
 }
 
 // SecretRef 引用目标 namespace 中已存在的 Secret。
 type SecretRef struct {
+	Name string `json:"name" yaml:"name"`
+	Key  string `json:"key" yaml:"key"`
+}
+
+// ConfigMapKeyRef 引用目标 namespace 中已存在的 ConfigMap 的单个键。
+type ConfigMapKeyRef struct {
 	Name string `json:"name" yaml:"name"`
 	Key  string `json:"key" yaml:"key"`
 }
@@ -256,6 +265,17 @@ type FieldMeta struct {
 	Note       string  `json:"note,omitempty"`
 }
 
+// ClusterSync 记录本次生成是否读取并同步了集群中已有的部署（只含摘要，不含任何密钥值）。
+type ClusterSync struct {
+	Found        bool     `json:"found"`
+	Namespace    string   `json:"namespace,omitempty"`
+	AppName      string   `json:"app_name,omitempty"`
+	Resources    []string `json:"resources,omitempty"`
+	SyncedFields int      `json:"synced_fields,omitempty"`
+	Warnings     []string `json:"warnings,omitempty"`
+	FetchedAt    string   `json:"fetched_at,omitempty"`
+}
+
 // Evidence 是 AppSpec 的伴生证据文档，与 spec 一起持久化。
 type Evidence struct {
 	Facts         Facts                `json:"facts"`
@@ -265,7 +285,10 @@ type Evidence struct {
 	PromptVersion string               `json:"prompt_version,omitempty"`
 	FillRate      float64              `json:"fill_rate"`
 	AIFallback    bool                 `json:"ai_fallback"`
-	Warnings      []string             `json:"warnings,omitempty"`
+	// AIUsed 表示本次生成实际调用 AI 网关补全成功（规则已填满时不会调用）。
+	AIUsed      bool         `json:"ai_used,omitempty"`
+	ClusterSync *ClusterSync `json:"cluster_sync,omitempty"`
+	Warnings    []string     `json:"warnings,omitempty"`
 }
 
 // NewEvidence 构造带空字段表的证据。

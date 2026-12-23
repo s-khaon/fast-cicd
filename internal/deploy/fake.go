@@ -6,6 +6,8 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"github.com/fast-cicd/fast-cicd/internal/appspec"
 )
 
 // FakeCluster 是确定性的内存集群实现，用于 API 集成测试与 dry-run 演示。
@@ -39,6 +41,10 @@ type FakeCluster struct {
 	PodLogsText string
 	PodLogsErr  error
 	PodLogCalls []string
+
+	// Live 是 ReadLive 返回的线上部署快照；ReadLiveErr 用于模拟集群读取失败。
+	Live        appspec.LiveState
+	ReadLiveErr error
 }
 
 // FakeRollout 是一次脚本化 rollout 结果。
@@ -155,6 +161,22 @@ func (f *FakeCluster) Inspect(_ context.Context, namespace, appName string) (Wor
 		status.Pods = append([]PodStatus{}, f.PodsList...)
 	}
 	return status, nil
+}
+
+func (f *FakeCluster) ReadLive(_ context.Context, namespace, appName string) (appspec.LiveState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ReadLiveErr != nil {
+		return appspec.LiveState{}, f.ReadLiveErr
+	}
+	live := f.Live
+	if live.Namespace == "" {
+		live.Namespace = namespace
+	}
+	if live.AppName == "" {
+		live.AppName = appName
+	}
+	return live, nil
 }
 
 func (f *FakeCluster) PodLogs(_ context.Context, namespace, pod, container string, previous bool, _ int64) (string, error) {
