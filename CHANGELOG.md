@@ -5,6 +5,20 @@
 
 ## [Unreleased]
 
+## [0.1.24] - 2026-12-23
+
+### Added
+
+- **AppSpec 支持 `env_from` 整组环境变量注入**：可引用 ConfigMap / Secret（支持可选 `prefix`），渲染为 Kubernetes `envFrom`；适合 influencer-hub 这类以 `.env` / 环境变量作为配置的服务。向导步骤 2 新增「环境变量注入（envFrom）」结构化编辑。
+- **镜像拉取策略可选**：向导步骤 1 新增拉取策略下拉；新生成 AppSpec 默认 `Always`，避免单节点本地缓存掩盖镜像未推送或 pullSecret 缺失，多节点行为一致。
+- **部署预检校验镜像 digest 存在性**：apply 前调用 registry manifest API 校验目标 digest；不存在返回 `IMAGE_NOT_FOUND` 并给出排查提示。
+- 向导生成 AppSpec 的说明文案与待补全字段提示，明确展示空环境变量及 ConfigMap / Secret 处理方式。
+
+### Fixed
+
+- **生成 AppSpec 长请求返回 502**：拉取 GitHub 快照耗时超过 30s 时被 `http.Server.WriteTimeout` 中断连接；移除固定写超时（保留读超时与空闲超时），并兼容 SSE 日志流。
+- **多节点部署依赖本地缓存**：项目未绑定 registry 凭证时部署回退到产出镜像的构建配置中的 registry 凭证，并确保创建 `fast-cicd-registry` imagePullSecret；预检校验镜像确实已推送到仓库。
+
 ## [0.1.23] - 2026-12-23
 
 ### Added

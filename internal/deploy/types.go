@@ -22,6 +22,7 @@ const (
 	ErrRBACDenied          = "RBAC_DENIED"
 	ErrRegistryUnreachable = "REGISTRY_UNREACHABLE"
 	ErrRegistryAuth        = "REGISTRY_AUTH"
+	ErrImageNotFound       = "IMAGE_NOT_FOUND"
 	ErrImagePullSecret     = "IMAGE_PULL_SECRET_FAILED"
 	ErrApplyFailed         = "APPLY_FAILED"
 	ErrImagePullBackOff    = "IMAGE_PULL_BACKOFF"
@@ -84,6 +85,9 @@ type PreflightInput struct {
 	Requests  appspec.ResourceList
 	Limits    appspec.ResourceList
 	Registry  *RegistryAuth
+	// ImageRepository + ImageDigest 用于预检镜像是否真的存在于仓库，避免只靠节点本地缓存。
+	ImageRepository string
+	ImageDigest     string
 	// PVCs 是 AppSpec 引用的已有 PVC；预检只读取，不创建也不修改。
 	PVCs []PVCClaim
 }

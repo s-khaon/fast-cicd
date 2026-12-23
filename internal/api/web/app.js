@@ -149,6 +149,7 @@ const ERROR_HELP = {
   BASE_IMAGE_PULL: { title: "基础镜像拉取失败", what: "构建节点无法从 FROM 指定的仓库拉取基础镜像。", steps: ["核对镜像名、tag 与是否存在（含私有仓库路径）", "私有仓库需配置 registry 凭证，并确认构建节点可访问", "修正后点「重新构建」"] },
   PROXY_UNREACHABLE: { title: "构建代理不可达", what: "构建节点到代理/镜像加速地址网络不可达或超时。", steps: ["检查代理地址、端口与协议是否正确", "确认 NO_PROXY 覆盖内网 GitLab / registry 域名", "由管理员在系统配置修正后重新构建"] },
   REGISTRY_AUTH: { title: "镜像仓库认证失败", what: "推送构建产物时 registry 返回 401/403。", steps: ["确认 registry 凭证用户名与密码/Token 仍有效", "确认账号对目标 repository 有 push 权限", "在「凭证与仓库」重新测试后重新构建"] },
+  IMAGE_NOT_FOUND: { title: "镜像不在镜像仓库中", what: "部署预检在 registry 中查不到目标 digest，节点本地缓存无法替代仓库镜像。", steps: ["打开对应构建详情，确认日志出现 pushing manifest 且状态 SUCCEEDED", "核对项目 image_repository 与 registry 凭证指向同一仓库（注意短横线/下划线差异）", "补推镜像或重新构建后再部署；多节点环境必须保证每个节点都能从仓库拉取"] },
   REGISTRY_UNREACHABLE: { title: "镜像仓库不可达", what: "构建节点无法连接 registry 主机。", steps: ["确认 registry 地址可从构建节点解析与访问", "内网仓库把域名加入 NO_PROXY 并放行端口", "确认 TLS 证书受信任后重新构建"] },
   REGISTRY_DIGEST_MISMATCH: { title: "镜像 digest 回读不一致", what: "推送后仓库返回的 digest 与本地结果不一致，产物不可信。", steps: ["确认 registry 没有改写镜像（如代理缓存、镜像转换）", "重新构建一次确认是否稳定复现", "持续不一致请联系镜像仓库管理员"] },
   REGISTRY_QUOTA: { title: "镜像仓库配额或限流", what: "registry 返回配额不足或 429 限流。", steps: ["清理不再使用的 tag / 项目", "提高仓库配额或等待限流窗口", "重新构建"] },
@@ -2398,6 +2399,7 @@ async function initWizard(query) {
       dirty: false,
       error: "",
       volumeRowsExtra: 0,
+      envFromRowsExtra: 0,
       cmRowsExtra: 0,
       secRowsExtra: 0,
       cmPairExtras: {},
@@ -2524,6 +2526,7 @@ function wizardStepBasic(wizard, project, builds) {
       : registryBlocked ? "缺少 registry 凭证，构建无法推送镜像" : "";
   const base = `<div class="form-section"><div class="form-section-title">部署前置检查</div>
       ${wizardPreflight(project)}
+      <div class="notice info"><b>「生成 AppSpec」是什么：</b>读取所选成功构建的只读源码快照（Dockerfile、.env.example、K8s 清单），抽取端口、探针、资源与环境变量，生成一份可编辑的部署规格；<b>不会修改集群</b>。后续步骤补全字段并点击「确认并生成 DeployPlan」后才会进入部署。</div>
     </div>
     <div class="form-section"><div class="form-section-title">来源</div>
       <div class="form-grid">
@@ -2543,13 +2546,28 @@ function wizardStepBasic(wizard, project, builds) {
   const ports = (spec.ports && spec.ports[0]) || {};
   const resources = spec.resources || { requests: {}, limits: {} };
   const app = spec.app || {};
-  return `${base}
+  const pendingIssues = ((wizard.validation && wizard.validation.issues) || []).filter((item) => item.severity === "needs_input" || item.severity === "error");
+  const issueLabel = (item) => {
+    const hit = /^env\[(\d+)\]/.exec(item.field || "");
+    if (hit && Array.isArray(spec.env) && spec.env[Number(hit[1])]) {
+      return `环境变量 ${spec.env[Number(hit[1])].name || hit[0]}`;
+    }
+    return item.field || "字段";
+  };
+  const issueNotice = pendingIssues.length
+    ? notice("warn", `生成的 AppSpec 还有 ${pendingIssues.length} 个字段需要补全：${esc(pendingIssues.slice(0, 6).map((item) => `${issueLabel(item)}（${item.message}）`).join("；"))}${pendingIssues.length > 6 ? " 等" : ""}。空的环境变量请在步骤 2 的「环境变量」中补值；ConfigMap / Secret 请在步骤 2 的「配置与密钥」声明，并通过 envFrom 整组注入或 secret_ref 单项引用。`)
+    : "";
+  return `${base}${issueNotice}
     <form id="wizard-form" data-form="wizard">
       <div class="form-section">
         <div class="form-section-title">应用</div>
         <div class="form-grid">
           <label class="field">应用名（只读）<input class="locked" name="app_name" value="${esc(app.name || "")}" readonly title="应用名由后端按项目固定，修改会被拒绝（APP_NAME_IMMUTABLE）"></label>
           <label class="field">镜像 digest（只读）<input class="locked" value="${esc((spec.image && spec.image.digest) || "")}" readonly></label>
+          <label class="field">镜像拉取策略<select name="image_pull_policy">
+            <option value="Always" ${(!spec.image || !spec.image.image_pull_policy || spec.image.image_pull_policy === "Always") ? "selected" : ""}>Always（每次从仓库校验，多节点一致）</option>
+            <option value="IfNotPresent" ${spec.image && spec.image.image_pull_policy === "IfNotPresent" ? "selected" : ""}>IfNotPresent（优先使用节点本地缓存）</option>
+          </select></label>
           <label class="field">副本数<span class="req-badge">必填</span><input name="replicas" type="number" min="1" max="50" value="${esc(spec.replicas || 1)}"></label>
           <label class="field">更新策略<select name="strategy">
             <option value="RollingUpdate" ${(!spec.strategy || spec.strategy.type === "RollingUpdate") ? "selected" : ""}>RollingUpdate</option>
@@ -2623,7 +2641,44 @@ function wizardStepNetwork(wizard) {
         <span class="hint">密钥值只写不读：显示 ****** 表示保持已保存值；可在 env 用 secret_ref 按名引用，或通过 mount_path 挂载成文件。</span>
       </div>
     </div>
+    <div class="form-section">
+      <div class="form-section-title">环境变量注入（envFrom）</div>
+      <div class="notice info">把 ConfigMap / Secret 的全部键批量注入为容器环境变量（对应 Kubernetes envFrom），适合整组 .env 配置；单项覆盖仍使用上面的 env。</div>
+      <div class="managed-list">${envFromRows(wizard) || `<div class="empty-inline">未配置 envFrom。可在声明 ConfigMap / Secret 后点击「添加 envFrom」整组注入。</div>`}</div>
+      <div class="form-actions">
+        <button class="btn sm" type="button" data-action="wizard-add-envfrom">添加 envFrom</button>
+        <span class="hint">引用名称可以是本 spec 声明的对象，也可以是目标 namespace 已存在的同名 ConfigMap / Secret。</span>
+      </div>
+    </div>
   </form>`;
+}
+
+// envFrom 行：整组把 ConfigMap / Secret 注入环境变量。
+function envFromRowHtml(row, index) {
+  return `<div class="envfrom-row" data-ef-row>
+    <label class="field">来源<select data-ef-kind>
+      <option value="config_map" ${row.kind !== "secret" ? "selected" : ""}>ConfigMap</option>
+      <option value="secret" ${row.kind === "secret" ? "selected" : ""}>Secret</option>
+    </select></label>
+    <label class="field">名称<input data-ef-name value="${esc(row.name)}" placeholder="influencer-hub-config"></label>
+    <label class="field">前缀（可选）<input data-ef-prefix value="${esc(row.prefix)}" placeholder="例如 APP_"></label>
+    <button class="btn sm danger" type="button" data-action="wizard-remove-envfrom" data-index="${index}">移除</button>
+  </div>`;
+}
+
+function envFromRows(wizard) {
+  const spec = wizard.raw || {};
+  const items = Array.isArray(spec.env_from) ? spec.env_from : [];
+  const html = items.map((item, index) => envFromRowHtml({
+    kind: item.secret_ref ? "secret" : "config_map",
+    name: item.secret_ref || item.config_map_ref || "",
+    prefix: item.prefix || "",
+  }, index));
+  const extra = Math.max(0, Number(wizard.envFromRowsExtra) || 0);
+  for (let i = 0; i < extra; i += 1) {
+    html.push(envFromRowHtml({ kind: "config_map", name: "", prefix: "" }, items.length + i));
+  }
+  return html.join("");
 }
 
 // 存储卷行由 spec.volumes 与 spec.volume_mounts 联合派生：孤儿挂载也要显示，避免表单静默丢弃。
@@ -5570,6 +5625,7 @@ function syncWizardForm() {
     else if (!/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(name)) fail(form.app_name, "需符合 DNS-1123：小写字母、数字与连字符");
     spec.app = { ...(spec.app || {}), name };
     spec.replicas = toInt(form.replicas, 1, 1, 50);
+    spec.image = { ...(spec.image || {}), image_pull_policy: form.image_pull_policy.value };
     spec.strategy = { type: form.strategy.value };
     const existingPort = (spec.ports && spec.ports[0]) || {};
     const cport = toInt(form.container_port, 0, 1, 65535);
@@ -5724,6 +5780,34 @@ function syncWizardForm() {
     wizard.secRowsExtra = secs.blankRows;
     wizard.cmPairExtras = cms.pairExtras;
     wizard.secPairExtras = secs.pairExtras;
+    // envFrom：整组把 ConfigMap / Secret 注入容器环境变量。
+    const envFromItems = [];
+    let envFromBlank = 0;
+    const envFromNameRe = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+    const envFromPrefixRe = /^[A-Za-z_][A-Za-z0-9_]*$/;
+    Array.from(form.querySelectorAll("[data-ef-row]")).forEach((row, index) => {
+      const kindSel = row.querySelector("[data-ef-kind]");
+      const nameInput = row.querySelector("[data-ef-name]");
+      const prefixInput = row.querySelector("[data-ef-prefix]");
+      const kind = kindSel ? kindSel.value : "config_map";
+      const name = nameInput ? nameInput.value.trim() : "";
+      const prefix = prefixInput ? prefixInput.value.trim() : "";
+      const label = `envFrom ${index + 1}`;
+      if (!name && !prefix) {
+        envFromBlank += 1;
+        return;
+      }
+      if (!name) fail(nameInput, `${label}：名称不能为空`);
+      else if (!envFromNameRe.test(name)) fail(nameInput, `${label}：名称需符合 DNS-1123`);
+      if (prefix && !envFromPrefixRe.test(prefix)) fail(prefixInput, `${label}：前缀只能包含字母、数字、下划线，且不以数字开头`);
+      const item = {};
+      if (prefix) item.prefix = prefix;
+      if (kind === "secret") item.secret_ref = name;
+      else item.config_map_ref = name;
+      envFromItems.push(item);
+    });
+    if (envFromItems.length) spec.env_from = envFromItems; else delete spec.env_from;
+    wizard.envFromRowsExtra = envFromBlank;
     // 全局挂载路径查重：存储卷、ConfigMap、Secret 之间不得互相覆盖。
     const mountOwner = new Map();
     mountRefs.forEach((ref) => {
@@ -5804,6 +5888,37 @@ function removeVolumeRow(index) {
     if (!spec.volume_mounts.length) delete spec.volume_mounts;
   } else {
     wizard.volumeRowsExtra = Math.max(0, (Number(wizard.volumeRowsExtra) || 0) - 1);
+  }
+  renderCurrent();
+}
+
+function addEnvFromRow() {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.raw) return;
+  if (syncWizardForm().length) {
+    toast("请先修正表单错误", "err");
+    return;
+  }
+  const existing = ((wizard.raw.env_from || []).length) + (Number(wizard.envFromRowsExtra) || 0);
+  if (existing >= 20) {
+    toast("envFrom 数量不能超过 20", "warn");
+    return;
+  }
+  wizard.envFromRowsExtra = (Number(wizard.envFromRowsExtra) || 0) + 1;
+  renderCurrent();
+}
+
+function removeEnvFromRow(index) {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.raw) return;
+  syncWizardForm();
+  const spec = wizard.raw;
+  const list = Array.isArray(spec.env_from) ? spec.env_from : [];
+  if (index < list.length) {
+    const next = list.slice(0, index).concat(list.slice(index + 1));
+    if (next.length) spec.env_from = next; else delete spec.env_from;
+  } else {
+    wizard.envFromRowsExtra = Math.max(0, (Number(wizard.envFromRowsExtra) || 0) - 1);
   }
   renderCurrent();
 }
@@ -6000,6 +6115,7 @@ async function generateWizardSpec(projectId, buildId, artifactId = "") {
     dirty: false,
     error: "",
     volumeRowsExtra: 0,
+    envFromRowsExtra: 0,
     cmRowsExtra: 0,
     secRowsExtra: 0,
     cmPairExtras: {},
@@ -6146,6 +6262,7 @@ async function wizardChangeProject(projectId) {
     dirty: false,
     error: "",
     volumeRowsExtra: 0,
+    envFromRowsExtra: 0,
     cmRowsExtra: 0,
     secRowsExtra: 0,
     cmPairExtras: {},
@@ -6487,6 +6604,8 @@ async function handleAction(action, element) {
     case "wizard-accept-recs": acceptWizardRecommendations(); break;
     case "wizard-add-volume": addVolumeRow(); break;
     case "wizard-remove-volume": removeVolumeRow(Number(element.dataset.index)); break;
+    case "wizard-add-envfrom": addEnvFromRow(); break;
+    case "wizard-remove-envfrom": removeEnvFromRow(Number(element.dataset.index)); break;
     case "wizard-add-configmap": addManagedRow("cm"); break;
     case "wizard-remove-configmap": removeManagedRow("cm", Number(element.dataset.index)); break;
     case "wizard-add-cm-pair": addManagedPair("cm", Number(element.dataset.index)); break;

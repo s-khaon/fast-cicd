@@ -177,6 +177,18 @@ const SchemaJSON = `{
           "mount_path": {"type": "string", "pattern": "^/"}
         }
       }
+    },
+    "env_from": {
+      "type": "array", "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "config_map_ref": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"},
+          "secret_ref": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"},
+          "prefix": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$"}
+        }
+      }
     }
   },
   "definitions": {
@@ -268,6 +280,31 @@ func SchemaIssues(spec AppSpec) []SchemaProblem {
 	for i, env := range spec.Env {
 		if !envNamePattern.MatchString(env.Name) {
 			add(fmt.Sprintf("env[%d].name", i), "ENV_NAME_INVALID", "环境变量名非法")
+		}
+	}
+	if len(spec.EnvFrom) > 20 {
+		add("env_from", "ENV_FROM_LIMIT", "env_from 数量不能超过 20")
+	}
+	for i, item := range spec.EnvFrom {
+		field := fmt.Sprintf("env_from[%d]", i)
+		refs := 0
+		if item.ConfigMapRef != "" {
+			refs++
+			if !labelPattern.MatchString(item.ConfigMapRef) {
+				add(field+".config_map_ref", "ENV_FROM_NAME_INVALID", "config_map_ref 必须是合法 DNS label")
+			}
+		}
+		if item.SecretRef != "" {
+			refs++
+			if !labelPattern.MatchString(item.SecretRef) {
+				add(field+".secret_ref", "ENV_FROM_NAME_INVALID", "secret_ref 必须是合法 DNS label")
+			}
+		}
+		if refs != 1 {
+			add(field, "ENV_FROM_REF_INVALID", "config_map_ref 与 secret_ref 必须二选一")
+		}
+		if item.Prefix != "" && !envNamePattern.MatchString(item.Prefix) {
+			add(field+".prefix", "ENV_FROM_PREFIX_INVALID", "prefix 必须以字母或下划线开头，且只包含字母、数字、下划线")
 		}
 	}
 	for _, problem := range volumeSchemaIssues(spec) {

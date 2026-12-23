@@ -212,12 +212,14 @@ func (s *Server) executeDeployment(ctx context.Context, deployment model.Deploym
 			ReadOnly:  volume.PersistentVolumeClaim.ReadOnly,
 		})
 	}
-	registryAuth, regErr := s.registryAuthForProject(runCtx, project)
+	registryAuth, regErr := s.registryAuthForSpec(runCtx, project, spec.ImageArtifactID)
 	if regErr != nil {
 		s.failDeployment(runCtx, current, deploy.AsError(regErr), nil, actor, allowAutoRollback)
 		return
 	}
 	preflightIn.Registry = registryAuth
+	preflightIn.ImageRepository = appSpec.Image.Repository
+	preflightIn.ImageDigest = appSpec.Image.Digest
 	preflight, err := cluster.Preflight(runCtx, preflightIn)
 	if err != nil {
 		s.failDeployment(runCtx, current, deploy.AsError(err), nil, actor, allowAutoRollback)
@@ -792,7 +794,11 @@ func (s *Server) createRollbackPlan(ctx context.Context, project model.Project, 
 	// 回滚仍然归属当前项目：应用名以项目为准，避免历史 spec 改名后写到别人的工作负载。
 	spec.App.Name = projectAppName(project)
 	imagePullSecret := ""
-	if project.RegistryCredentialID != nil {
+	credID, credErr := s.registryCredentialForSpec(ctx, project, previousSpec.ImageArtifactID)
+	if credErr != nil {
+		return model.DeployPlan{}, credErr
+	}
+	if credID != nil {
 		imagePullSecret = imagePullSecretName
 	}
 	manifest, err := appspec.Render(spec, appspec.RenderOptions{
@@ -848,11 +854,44 @@ func (s *Server) clusterForDeployment(ctx context.Context, target model.Target) 
 	return s.deployFactory(payload)
 }
 
-func (s *Server) registryAuthForProject(ctx context.Context, project model.Project) (*deploy.RegistryAuth, error) {
-	if project.RegistryCredentialID == nil {
+// registryCredentialForSpec 解析部署要使用的 registry 凭证：
+// 优先项目绑定的凭证；未绑定或构建时临时选了凭证时，回退到产出该镜像的构建配置。
+// 这样多节点部署时才能为目标 namespace 创建正确的 imagePullSecret。
+func (s *Server) registryCredentialForSpec(ctx context.Context, project model.Project, artifactID uuid.UUID) (*uuid.UUID, error) {
+	if project.RegistryCredentialID != nil {
+		return project.RegistryCredentialID, nil
+	}
+	if artifactID == uuid.Nil {
 		return nil, nil
 	}
-	_, raw, err := s.credentialPayload(ctx, project.SpaceID, *project.RegistryCredentialID, "registry_push", nil)
+	artifact, err := s.store.GetImageArtifact(ctx, artifactID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	build, err := s.store.GetBuild(ctx, artifact.BuildID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var cfg model.BuildConfig
+	if len(build.ConfigJSON) == 0 || json.Unmarshal(build.ConfigJSON, &cfg) != nil || cfg.RegistryCredentialID == uuid.Nil {
+		return nil, nil
+	}
+	id := cfg.RegistryCredentialID
+	return &id, nil
+}
+
+func (s *Server) registryAuthForSpec(ctx context.Context, project model.Project, artifactID uuid.UUID) (*deploy.RegistryAuth, error) {
+	credID, err := s.registryCredentialForSpec(ctx, project, artifactID)
+	if err != nil || credID == nil {
+		return nil, err
+	}
+	_, raw, err := s.credentialPayload(ctx, project.SpaceID, *credID, "registry_push", nil)
 	if err != nil {
 		return nil, err
 	}

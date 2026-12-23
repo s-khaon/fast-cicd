@@ -95,6 +95,11 @@ func (c *KubeCluster) Preflight(ctx context.Context, in PreflightInput) (Preflig
 		if err := checkRegistryReachable(ctx, *in.Registry); err != nil {
 			return result, err
 		}
+		if in.ImageRepository != "" && in.ImageDigest != "" {
+			if err := checkImageManifest(ctx, *in.Registry, in.ImageRepository, in.ImageDigest); err != nil {
+				return result, err
+			}
+		}
 	}
 	return result, nil
 }
@@ -755,6 +760,79 @@ func checkRegistryReachable(ctx context.Context, auth RegistryAuth) error {
 		return nil
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return NewError(ErrRegistryAuth, "镜像仓库认证失败，请检查 registry 凭证")
+	default:
+		if resp.StatusCode >= 500 {
+			return NewError(ErrRegistryUnreachable, fmt.Sprintf("镜像仓库返回 HTTP %d", resp.StatusCode))
+		}
+		return nil
+	}
+}
+
+// checkImageManifest 预检目标镜像 digest 是否真实存在于镜像仓库。
+// 仅靠节点本地缓存时，未推送或缺少 pull secret 的镜像在单节点也可能"看起来部署成功"，
+// 到多节点就会 ImagePullBackOff；apply 前校验一次可以直接暴露问题。
+func checkImageManifest(ctx context.Context, auth RegistryAuth, repository, digest string) error {
+	registry := strings.TrimSpace(auth.Registry)
+	for _, prefix := range []string{"https://", "http://"} {
+		registry = strings.TrimPrefix(registry, prefix)
+	}
+	repository = strings.TrimSpace(repository)
+	digest = strings.TrimSpace(digest)
+	if registry == "" || repository == "" || digest == "" {
+		return nil
+	}
+	repoPath := strings.TrimLeft(strings.TrimPrefix(repository, registry), "/")
+	if repoPath == "" {
+		return nil
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	probe := func(authorization string) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet,
+			"https://"+registry+"/v2/"+repoPath+"/manifests/"+digest, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", strings.Join([]string{
+			"application/vnd.oci.image.manifest.v1+json",
+			"application/vnd.docker.distribution.manifest.v2+json",
+			"application/vnd.oci.image.index.v1+json",
+			"application/vnd.docker.distribution.manifest.list.v2+json",
+		}, ", "))
+		if authorization != "" {
+			req.Header.Set("Authorization", authorization)
+		} else if auth.Username != "" {
+			req.SetBasicAuth(auth.Username, auth.Password)
+		}
+		return registryProbeClient.Do(req)
+	}
+	resp, err := probe("")
+	if err != nil {
+		return NewError(ErrRegistryUnreachable, "无法连接镜像仓库 "+registry+"，请检查网络与 registry 配置")
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		challenge := resp.Header.Get("WWW-Authenticate")
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+		resp.Body.Close()
+		token, err := fetchBearerToken(reqCtx, challenge, auth)
+		if err != nil {
+			return err
+		}
+		resp, err = probe("Bearer " + token)
+		if err != nil {
+			return NewError(ErrRegistryUnreachable, "无法连接镜像仓库 "+registry+"，请检查网络与 registry 配置")
+		}
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return nil
+	case http.StatusNotFound:
+		return NewError(ErrImageNotFound, "镜像 "+repository+"@"+digest+" 不在镜像仓库中",
+			"请确认构建日志已出现 pushing manifest，且项目 image_repository 与 registry 凭证对应同一仓库")
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return NewError(ErrRegistryAuth, "镜像仓库认证失败，无法校验镜像 digest")
 	default:
 		if resp.StatusCode >= 500 {
 			return NewError(ErrRegistryUnreachable, fmt.Sprintf("镜像仓库返回 HTTP %d", resp.StatusCode))

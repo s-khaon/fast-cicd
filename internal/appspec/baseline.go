@@ -27,7 +27,9 @@ func BuildBaseline(f Facts) Baseline {
 
 	spec.Image.Repository = strings.TrimSpace(f.ImageRepository)
 	spec.Image.Digest = strings.TrimSpace(f.ImageDigest)
-	spec.Image.ImagePullPolicy = "IfNotPresent"
+	// 平台部署固定 digest；Always 强制每次从镜像仓库校验拉取，避免单节点本地缓存掩盖
+	// 未推送/凭证缺失，多节点环境下行为也一致。需要离线缓存时可在向导中改为 IfNotPresent。
+	spec.Image.ImagePullPolicy = "Always"
 	imageSource := "image_artifact:" + f.ImageArtifactID
 	if f.ImageArtifactID == "" {
 		imageSource = "build:digest"

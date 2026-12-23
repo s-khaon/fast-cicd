@@ -388,6 +388,39 @@ spec:
 
 // TestCheckRegistryReachableBearerChallenge 覆盖 CCR 这类只认 Bearer challenge 的仓库：
 // /v2/ 返回 401 + WWW-Authenticate，必须换取 token 后重试，Basic 直连会被误判为认证失败。
+// checkImageManifest 必须在 apply 前确认 digest 真实存在于仓库，避免仅靠节点本地缓存。
+func TestCheckImageManifest(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/manifests/") {
+			if !strings.HasSuffix(r.URL.Path, "/manifests/"+digest) {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if got := r.Header.Get("Accept"); !strings.Contains(got, "manifest") {
+				t.Errorf("missing manifest Accept header: %q", got)
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+	original := registryProbeClient
+	registryProbeClient = srv.Client()
+	defer func() { registryProbeClient = original }()
+
+	registry := strings.TrimPrefix(srv.URL, "https://")
+	auth := RegistryAuth{Registry: registry, Username: "robot", Password: "pw"}
+	if err := checkImageManifest(context.Background(), auth, registry+"/skhaon/web", digest); err != nil {
+		t.Fatalf("existing digest should pass: %v", err)
+	}
+	missing := "sha256:" + strings.Repeat("b", 64)
+	err := checkImageManifest(context.Background(), auth, registry+"/skhaon/web", missing)
+	if err == nil || AsError(err).Code != ErrImageNotFound {
+		t.Fatalf("missing digest should be IMAGE_NOT_FOUND, got %v", err)
+	}
+}
 func TestCheckRegistryReachableBearerChallenge(t *testing.T) {
 	var srv *httptest.Server
 	mux := http.NewServeMux()

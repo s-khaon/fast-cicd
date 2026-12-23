@@ -728,7 +728,11 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 // actor 为 uuid.Nil 表示系统触发（自动发布）。
 func (s *Server) planForSpec(ctx context.Context, actor uuid.UUID, spec model.DeploymentSpec, project model.Project, target model.Target, namespace string, current appspec.AppSpec) (model.DeployPlan, error) {
 	imagePullSecret := ""
-	if project.RegistryCredentialID != nil {
+	credID, credErr := s.registryCredentialForSpec(ctx, project, spec.ImageArtifactID)
+	if credErr != nil {
+		return model.DeployPlan{}, credErr
+	}
+	if credID != nil {
 		imagePullSecret = imagePullSecretName
 	}
 	manifest, err := appspec.Render(current, appspec.RenderOptions{

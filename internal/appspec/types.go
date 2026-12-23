@@ -62,6 +62,17 @@ type AppSpec struct {
 	// 它们和 Deployment/Service/Ingress 一起 apply，并随 revision 一起回滚。
 	ConfigMaps []ConfigMap     `json:"config_maps,omitempty" yaml:"config_maps,omitempty"`
 	Secrets    []ManagedSecret `json:"secrets,omitempty" yaml:"secrets,omitempty"`
+	// EnvFrom 把 ConfigMap / Secret 的全部键批量注入为环境变量（Kubernetes envFrom）。
+	// 适合 influencer-hub 这类整组环境变量配置的应用；单项覆盖仍使用 env。
+	EnvFrom []EnvFromSource `json:"env_from,omitempty" yaml:"env_from,omitempty"`
+}
+
+// EnvFromSource 指定一个 ConfigMap 或 Secret 的整组环境变量注入，二选一。
+type EnvFromSource struct {
+	ConfigMapRef string `json:"config_map_ref,omitempty" yaml:"config_map_ref,omitempty"`
+	SecretRef    string `json:"secret_ref,omitempty" yaml:"secret_ref,omitempty"`
+	// Prefix 是注入到环境变量名前的前缀（可选）。
+	Prefix string `json:"prefix,omitempty" yaml:"prefix,omitempty"`
 }
 
 // MaskedSecretValue 是 Secret 值在 API 返回中的占位符。

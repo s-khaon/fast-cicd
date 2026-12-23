@@ -298,6 +298,7 @@ type k8sContainer struct {
 	ImagePullPolicy string             `yaml:"imagePullPolicy,omitempty"`
 	Ports           []k8sContainerPort `yaml:"ports,omitempty"`
 	Env             []k8sEnvVar        `yaml:"env,omitempty"`
+	EnvFrom         []k8sEnvFrom       `yaml:"envFrom,omitempty"`
 	VolumeMounts    []k8sVolumeMount   `yaml:"volumeMounts,omitempty"`
 	Resources       k8sResources       `yaml:"resources"`
 	ReadinessProbe  *k8sHTTPProbe      `yaml:"readinessProbe,omitempty"`
@@ -324,6 +325,49 @@ type k8sValueFrom struct {
 type k8sSecretKeyRef struct {
 	Name string `yaml:"name"`
 	Key  string `yaml:"key"`
+}
+
+type k8sEnvFrom struct {
+	Prefix       string                 `yaml:"prefix,omitempty"`
+	ConfigMapRef *k8sConfigMapEnvSource `yaml:"configMapRef,omitempty"`
+	SecretRef    *k8sSecretEnvSource    `yaml:"secretRef,omitempty"`
+}
+
+type k8sConfigMapEnvSource struct {
+	Name string `yaml:"name"`
+}
+
+type k8sSecretEnvSource struct {
+	Name string `yaml:"name"`
+}
+
+// buildEnvFrom 按名称排序生成确定性 envFrom 列表。
+func buildEnvFrom(items []EnvFromSource) []k8sEnvFrom {
+	if len(items) == 0 {
+		return nil
+	}
+	sorted := append([]EnvFromSource{}, items...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].ConfigMapRef != sorted[j].ConfigMapRef {
+			return sorted[i].ConfigMapRef < sorted[j].ConfigMapRef
+		}
+		if sorted[i].SecretRef != sorted[j].SecretRef {
+			return sorted[i].SecretRef < sorted[j].SecretRef
+		}
+		return sorted[i].Prefix < sorted[j].Prefix
+	})
+	out := make([]k8sEnvFrom, 0, len(sorted))
+	for _, item := range sorted {
+		entry := k8sEnvFrom{Prefix: item.Prefix}
+		if item.ConfigMapRef != "" {
+			entry.ConfigMapRef = &k8sConfigMapEnvSource{Name: item.ConfigMapRef}
+		}
+		if item.SecretRef != "" {
+			entry.SecretRef = &k8sSecretEnvSource{Name: item.SecretRef}
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 type k8sResources struct {
@@ -394,6 +438,7 @@ func buildDeployment(spec AppSpec, meta k8sMetadata, labels, annotations map[str
 		ImagePullPolicy: spec.Image.ImagePullPolicy,
 		Ports:           containerPorts,
 		Env:             envVars,
+		EnvFrom:         buildEnvFrom(spec.EnvFrom),
 		VolumeMounts:    append(buildVolumeMounts(spec.VolumeMounts), buildManagedVolumeMounts(spec)...),
 		Resources: k8sResources{
 			Requests: k8sResourceList{CPU: spec.Resources.Requests.CPU, Memory: spec.Resources.Requests.Memory},

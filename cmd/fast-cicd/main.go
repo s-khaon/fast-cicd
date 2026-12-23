@@ -35,7 +35,7 @@ import (
 )
 
 var (
-	version = "0.1.23"
+	version = "0.1.24"
 	commit  = "dev"
 )
 
@@ -436,8 +436,10 @@ func runServe() error {
 		Handler:           server.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		// 生成 AppSpec 需要拉取源码快照（可能 30s+），部署日志使用 SSE 流式输出，
+		// 不能设置固定写超时；请求生命周期由客户端断开与 context 超时控制。
+		WriteTimeout: 0,
+		IdleTimeout:  60 * time.Second,
 	}
 
 	errCh := make(chan error, 1)

@@ -35,6 +35,64 @@ func managedTestSpec(t *testing.T) AppSpec {
 	return spec
 }
 
+func TestRenderEnvFrom(t *testing.T) {
+	spec := managedTestSpec(t)
+	spec.EnvFrom = []EnvFromSource{
+		{SecretRef: "web-secret"},
+		{ConfigMapRef: "web-config", Prefix: "APP_"},
+	}
+	opts := RenderOptions{Namespace: "app-a", IngressClass: "traefik", SpecHash: spec.Hash()}
+	first, err := Render(spec, opts)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	second, err := Render(spec, opts)
+	if err != nil {
+		t.Fatalf("render twice: %v", err)
+	}
+	if !bytes.Equal(first, second) {
+		t.Fatal("envFrom render is not deterministic")
+	}
+	text := string(first)
+	for _, want := range []string{"envFrom:", "configMapRef:", "secretRef:", "prefix: APP_", "name: web-config", "name: web-secret"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("manifest missing %q:\n%s", want, text)
+		}
+	}
+	if problems := SchemaIssues(spec); len(problems) != 0 {
+		t.Fatalf("valid envFrom rejected: %+v", problems)
+	}
+}
+
+func TestEnvFromValidation(t *testing.T) {
+	base := managedTestSpec(t)
+	cases := []struct {
+		name string
+		item EnvFromSource
+		code string
+	}{
+		{name: "both refs", item: EnvFromSource{ConfigMapRef: "web-config", SecretRef: "web-secret"}, code: "ENV_FROM_REF_INVALID"},
+		{name: "neither ref", item: EnvFromSource{Prefix: "APP_"}, code: "ENV_FROM_REF_INVALID"},
+		{name: "bad configmap name", item: EnvFromSource{ConfigMapRef: "Bad_Name"}, code: "ENV_FROM_NAME_INVALID"},
+		{name: "bad prefix", item: EnvFromSource{ConfigMapRef: "web-config", Prefix: "1APP"}, code: "ENV_FROM_PREFIX_INVALID"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := base
+			spec.EnvFrom = []EnvFromSource{tc.item}
+			found := false
+			for _, problem := range SchemaIssues(spec) {
+				if problem.Code == tc.code {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("expected %s, got %+v", tc.code, SchemaIssues(spec))
+			}
+		})
+	}
+}
+
 func TestRenderManagedObjects(t *testing.T) {
 	spec := managedTestSpec(t)
 	opts := RenderOptions{Namespace: "app-a", IngressClass: "traefik", SpecHash: spec.Hash()}
