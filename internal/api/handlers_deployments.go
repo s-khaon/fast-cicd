@@ -287,7 +287,16 @@ func (s *Server) finishDeployment(ctx context.Context, deployment model.Deployme
 		phase = "FAILED"
 	}
 	s.addDeployEvent(ctx, updated.ID, phase, "部署结束："+status)
-	s.auditBackground(ctx, actor, &updated.SpaceID, "deployment.finish", "deployment", updated.ID.String(), status)
+	// 审计结果只接受 SUCCESS/FAILURE/DENIED，不能直接写部署状态。
+	auditResult := "FAILURE"
+	if status == model.DeploySucceeded {
+		auditResult = "SUCCESS"
+	}
+	s.auditBackground(ctx, actor, &updated.SpaceID, "deployment.finish", "deployment", updated.ID.String(), auditResult)
+	// 发布结果通知：成功与失败分别订阅，异步推送不阻塞部署收尾。
+	if status == model.DeploySucceeded || status == model.DeployFailed {
+		s.notifyDeploymentResult(updated, errorDetail)
+	}
 	return updated
 }
 
@@ -809,6 +818,7 @@ func (s *Server) createRollbackPlan(ctx context.Context, project model.Project, 
 	if actor != nil {
 		confirmedBy = *actor
 	}
+	confirmedBy = s.systemActorID(ctx, confirmedBy, previous.SpaceID)
 	return s.store.CreateDeployPlan(ctx, model.DeployPlan{
 		SpaceID:      previous.SpaceID,
 		SpecID:       previousSpec.ID,

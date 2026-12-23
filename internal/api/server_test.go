@@ -38,6 +38,8 @@ type fakeStore struct {
 	settings        map[string]model.SystemSetting
 	onboarding      map[string]model.OnboardingState
 	metricCounts    map[string]int64
+	// notifications 是通知渠道的内存实现；nil 时按空列表处理。
+	notifications map[uuid.UUID]model.NotificationChannel
 }
 
 // MetricsCounts 让 /metrics 在 fake 环境也能输出可断言的业务计数。
@@ -713,12 +715,13 @@ func newFakeStore() *fakeStore {
 		Status:      "ACTIVE",
 	}
 	return &fakeStore{
-		user:        owner,
-		users:       map[string]model.User{},
-		spaces:      map[uuid.UUID]model.Space{},
-		roles:       map[uuid.UUID]model.Role{},
-		invitations: map[uuid.UUID]model.Invitation{},
-		settings:    map[string]model.SystemSetting{},
+		user:          owner,
+		users:         map[string]model.User{},
+		spaces:        map[uuid.UUID]model.Space{},
+		roles:         map[uuid.UUID]model.Role{},
+		invitations:   map[uuid.UUID]model.Invitation{},
+		settings:      map[string]model.SystemSetting{},
+		notifications: map[uuid.UUID]model.NotificationChannel{},
 	}
 }
 

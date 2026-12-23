@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -195,6 +196,69 @@ func TestWaitRolloutImagePullBackOff(t *testing.T) {
 	}
 	if !strings.Contains(AsError(err).Message, "imagePullSecret") {
 		t.Fatalf("message should hint imagePullSecret: %s", AsError(err).Message)
+	}
+}
+
+// 上一 revision 残留的失败 Pod 不影响当前 revision 的 rollout 判定。
+func TestWaitRolloutIgnoresStaleRevisionPodFailure(t *testing.T) {
+	replicas := int32(1)
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "web", Namespace: "app-a", Generation: 1, UID: types.UID("dep-uid"),
+			Annotations: map[string]string{"deployment.kubernetes.io/revision": "2"},
+		},
+		Spec: appsv1.DeploymentSpec{Replicas: &replicas},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 1, UpdatedReplicas: 1, AvailableReplicas: 1,
+		},
+	}
+	owner := []metav1.OwnerReference{{UID: types.UID("dep-uid"), Kind: "Deployment", Name: "web"}}
+	oldRS := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "web-old", Namespace: "app-a", OwnerReferences: owner,
+			Annotations: map[string]string{"deployment.kubernetes.io/revision": "1"},
+			Labels:      map[string]string{"pod-template-hash": "old"},
+		},
+	}
+	newRS := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "web-new", Namespace: "app-a", OwnerReferences: owner,
+			Annotations: map[string]string{"deployment.kubernetes.io/revision": "2"},
+			Labels:      map[string]string{"pod-template-hash": "new"},
+		},
+	}
+	oldPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "web-old-0", Namespace: "app-a",
+			Labels: map[string]string{"app.kubernetes.io/instance": "web", "pod-template-hash": "old"},
+		},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "web", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CreateContainerConfigError"}},
+		}}},
+	}
+	newPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "web-new-0", Namespace: "app-a",
+			Labels: map[string]string{"app.kubernetes.io/instance": "web", "pod-template-hash": "new"},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	cluster := &KubeCluster{cs: fake.NewSimpleClientset(dep, oldRS, newRS, oldPod, newPod)}
+	result, err := cluster.WaitRollout(context.Background(), "app-a", "web", 2*time.Second, 10*time.Millisecond)
+	if err != nil || !result.Ready {
+		t.Fatalf("stale pod must not fail rollout: result=%+v err=%v", result, err)
+	}
+
+	// 当前 revision 的 Pod 失败时仍应立即失败。
+	failingNewPod := newPod.DeepCopy()
+	failingNewPod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name: "web", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+	}}
+	dep.Status.UpdatedReplicas, dep.Status.AvailableReplicas = 0, 0
+	cluster = &KubeCluster{cs: fake.NewSimpleClientset(dep, oldRS, newRS, oldPod, failingNewPod)}
+	_, err = cluster.WaitRollout(context.Background(), "app-a", "web", time.Second, 10*time.Millisecond)
+	if err == nil || AsError(err).Code != ErrCrashLoopBackOff {
+		t.Fatalf("current revision failure must surface: %v", err)
 	}
 }
 

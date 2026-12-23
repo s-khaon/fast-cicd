@@ -566,6 +566,8 @@ func (s *Server) handleRunnerResult(w http.ResponseWriter, r *http.Request) {
 		s.auditAs(r, nil, &build.SpaceID, "build.finish", "build", build.ID.String(), "SUCCESS")
 		// 构建成功后按项目配置自动发布（默认关闭）；不阻塞 Runner 上报。
 		s.maybeAutoDeploy(r.Context(), updated, artifacts)
+		// 构建结果通知：订阅了 build.succeeded 的渠道异步收到推送。
+		s.notifyBuildResult(r.Context(), updated, artifacts)
 
 		first := artifacts[0]
 		secretResult := req
@@ -600,6 +602,7 @@ func (s *Server) handleRunnerResult(w http.ResponseWriter, r *http.Request) {
 	}
 	s.recordTransition(r.Context(), build.SpaceID, build, build.Status, updated.Status)
 	s.auditAs(r, nil, &build.SpaceID, "build.finish", "build", build.ID.String(), "FAILURE")
+	s.notifyBuildResult(r.Context(), updated, nil)
 	writeJSON(w, http.StatusOK, updated)
 }
 

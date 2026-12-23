@@ -31,6 +31,7 @@ import (
 	"github.com/fast-cicd/fast-cicd/internal/model"
 	"github.com/fast-cicd/fast-cicd/internal/netguard"
 	"github.com/fast-cicd/fast-cicd/internal/netproxy"
+	"github.com/fast-cicd/fast-cicd/internal/notify"
 	"github.com/fast-cicd/fast-cicd/internal/settings"
 	"github.com/fast-cicd/fast-cicd/internal/source"
 	"github.com/fast-cicd/fast-cicd/internal/store"
@@ -98,6 +99,9 @@ type Server struct {
 
 	// credentialTester 仅用于测试注入；生产为 nil，走真实网络探测。
 	credentialTester func(context.Context, credentialTestRequest) credentialTestResult
+
+	// notifySender 仅用于测试注入；生产为 nil，使用 notify.WebhookSender。
+	notifySender notify.Sender
 
 	deployFactory func(kube.AuthPayload) (deploy.Cluster, error)
 	deployTimeout time.Duration
@@ -408,6 +412,13 @@ func (s *Server) Handler() http.Handler {
 			r.Post("/deployments/{did}/rollback", s.handleRollbackDeployment)
 			r.Post("/deployments/{did}/retry", s.handleRetryDeployment)
 			r.Get("/spaces/{sid}/projects/{pid}/deployments", s.handleListDeployments)
+
+			// 通知订阅：空间级与项目级渠道；webhook 加签密钥只写不读。
+			r.Get("/spaces/{sid}/notifications", s.handleListNotificationChannels)
+			r.Post("/spaces/{sid}/notifications", s.handleCreateNotificationChannel)
+			r.Patch("/spaces/{sid}/notifications/{cid}", s.handleUpdateNotificationChannel)
+			r.Delete("/spaces/{sid}/notifications/{cid}", s.handleDeleteNotificationChannel)
+			r.Post("/spaces/{sid}/notifications/{cid}/test", s.handleTestNotificationChannel)
 		})
 	})
 

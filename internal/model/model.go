@@ -232,10 +232,28 @@ type Project struct {
 	// AutoDeployEnabled 是项目级「构建成功后自动发布」开关，默认关闭，不影响手动部署。
 	AutoDeployEnabled bool `json:"auto_deploy_enabled"`
 	// AutoDeployRefs 限定触发自动发布的分支或 tag；为空表示任意 ref 都触发。
-	AutoDeployRefs []string  `json:"auto_deploy_refs"`
-	Status         string    `json:"status"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	AutoDeployRefs []string `json:"auto_deploy_refs"`
+	// DeployWindow* 是项目级「定时发布窗口」：窗口内自动发布最近一次成功构建的镜像。
+	// Start/End 是 HH:MM；Start > End 表示跨午夜窗口；Days 是 0-6 逗号列表（0=周日），空表示每天；
+	// TZ 是 IANA 时区名，空表示服务器本地时区；LastRun 记录窗口触发权被抢占的时间。
+	DeployWindowEnabled bool       `json:"deploy_window_enabled"`
+	DeployWindowStart   string     `json:"deploy_window_start"`
+	DeployWindowEnd     string     `json:"deploy_window_end"`
+	DeployWindowDays    string     `json:"deploy_window_days"`
+	DeployWindowTZ      string     `json:"deploy_window_tz"`
+	DeployWindowLastRun *time.Time `json:"deploy_window_last_run,omitempty"`
+	Status              string     `json:"status"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
+}
+
+// ProjectDeployWindow 是定时发布窗口的持久化字段，独立成结构便于 UpdateProjectConfig 传参。
+type ProjectDeployWindow struct {
+	Enabled bool   `json:"enabled"`
+	Start   string `json:"start"`
+	End     string `json:"end"`
+	Days    string `json:"days"`
+	TZ      string `json:"tz"`
 }
 
 // SourceConnection 对应 source_connection 表。
@@ -488,6 +506,70 @@ type AutoDeployAttempt struct {
 	DeploymentID *uuid.UUID `json:"deployment_id,omitempty"`
 	CreatedAt    time.Time  `json:"created_at"`
 	UpdatedAt    time.Time  `json:"updated_at"`
+}
+
+// 通知渠道类型。
+const (
+	NotifyKindFeishu   = "feishu"
+	NotifyKindDingTalk = "dingtalk"
+	NotifyKindEmail    = "email"
+)
+
+// 可订阅的通知事件：构建与发布结果各自独立订阅。
+const (
+	NotifyEventBuildSucceeded  = "build.succeeded"
+	NotifyEventBuildFailed     = "build.failed"
+	NotifyEventDeploySucceeded = "deploy.succeeded"
+	NotifyEventDeployFailed    = "deploy.failed"
+)
+
+// NotifyEvents 是全部支持订阅的事件（顺序稳定，供前端渲染）。
+var NotifyEvents = []string{
+	NotifyEventBuildSucceeded,
+	NotifyEventBuildFailed,
+	NotifyEventDeploySucceeded,
+	NotifyEventDeployFailed,
+}
+
+// 通知发送结果。
+const (
+	NotifyStatusSuccess = "SUCCESS"
+	NotifyStatusFailed  = "FAILED"
+)
+
+// NotificationChannel 是空间级或项目级的通知渠道。
+// ProjectID 为空表示空间级；项目级渠道只接收该项目的事件。
+// SecretEnc 是飞书/钉钉加签密钥的密文，永不序列化到 API。
+type NotificationChannel struct {
+	ID         uuid.UUID  `json:"id"`
+	SpaceID    uuid.UUID  `json:"space_id"`
+	ProjectID  *uuid.UUID `json:"project_id,omitempty"`
+	Kind       string     `json:"kind"`
+	Name       string     `json:"name"`
+	Target     string     `json:"target"`
+	SecretEnc  string     `json:"-"`
+	HasSecret  bool       `json:"has_secret"`
+	Events     []string   `json:"events"`
+	Enabled    bool       `json:"enabled"`
+	LastStatus string     `json:"last_status,omitempty"`
+	LastError  string     `json:"last_error,omitempty"`
+	LastSentAt *time.Time `json:"last_sent_at,omitempty"`
+	CreatedBy  *uuid.UUID `json:"created_by,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
+}
+
+// Subscribed 判断渠道是否订阅了某个事件。
+func (c NotificationChannel) Subscribed(event string) bool {
+	if !c.Enabled {
+		return false
+	}
+	for _, item := range c.Events {
+		if item == event {
+			return true
+		}
+	}
+	return false
 }
 
 // P1-lite 平台镜像自升级状态。

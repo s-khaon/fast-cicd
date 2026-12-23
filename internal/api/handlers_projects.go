@@ -369,6 +369,12 @@ type updateProjectRequest struct {
 	AutoDeployEnabled *bool `json:"auto_deploy_enabled"`
 	// AutoDeployRefs 限定触发自动发布的分支或 tag；空数组表示所有 ref 都触发。
 	AutoDeployRefs *[]string `json:"auto_deploy_refs"`
+	// DeployWindow* 定时发布窗口：窗口内自动发布最近一次成功构建的镜像。
+	DeployWindowEnabled *bool   `json:"deploy_window_enabled"`
+	DeployWindowStart   *string `json:"deploy_window_start"`
+	DeployWindowEnd     *string `json:"deploy_window_end"`
+	DeployWindowDays    *string `json:"deploy_window_days"`
+	DeployWindowTZ      *string `json:"deploy_window_tz"`
 }
 
 func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
@@ -499,6 +505,37 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 	if autoDeployRefs == nil {
 		autoDeployRefs = []string{}
 	}
+	window := model.ProjectDeployWindow{
+		Enabled: project.DeployWindowEnabled,
+		Start:   project.DeployWindowStart,
+		End:     project.DeployWindowEnd,
+		Days:    project.DeployWindowDays,
+		TZ:      strings.TrimSpace(project.DeployWindowTZ),
+	}
+	if req.DeployWindowEnabled != nil {
+		window.Enabled = *req.DeployWindowEnabled
+	}
+	if req.DeployWindowStart != nil {
+		window.Start = strings.TrimSpace(*req.DeployWindowStart)
+	}
+	if req.DeployWindowEnd != nil {
+		window.End = strings.TrimSpace(*req.DeployWindowEnd)
+	}
+	if req.DeployWindowDays != nil {
+		days, err := normalizeDeployWindowDays(*req.DeployWindowDays)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, err.Error())
+			return
+		}
+		window.Days = days
+	}
+	if req.DeployWindowTZ != nil {
+		window.TZ = strings.TrimSpace(*req.DeployWindowTZ)
+	}
+	if err := validateDeployWindow(&window); err != nil {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, err.Error())
+		return
+	}
 	needValidate := dockerfilePath != project.DockerfilePath || defaultBranch != sc.DefaultBranch
 	status := project.Status
 	validatedAt := sc.LastValidatedAt
@@ -530,7 +567,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		validatedAt = &now
 	}
 	updated, err := s.store.UpdateProjectConfig(r.Context(), sid, pid, name, dockerfilePath, imageRepo,
-		targetID, registryCredID, buildTimeout, autoDeployEnabled, autoDeployRefs, defaultBranch, status, validatedAt)
+		targetID, registryCredID, buildTimeout, autoDeployEnabled, autoDeployRefs, defaultBranch, status, validatedAt, window)
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return

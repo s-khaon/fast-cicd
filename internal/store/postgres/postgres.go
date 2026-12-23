@@ -1053,13 +1053,15 @@ func (p *Postgres) ListStateTransitions(ctx context.Context, resourceType string
 
 const projectColumns = `id, space_id, name, app_name, source_kind, repo_ref, dockerfile_path, target_id,
 	source_credential_id, registry_credential_id, image_repository, build_timeout_seconds,
-	auto_deploy_enabled, auto_deploy_refs, status, created_at, updated_at`
+	auto_deploy_enabled, auto_deploy_refs, status, created_at, updated_at,
+	deploy_window_enabled, deploy_window_start, deploy_window_end, deploy_window_days, deploy_window_tz, deploy_window_last_run`
 
 func scanProject(row pgx.Row) (model.Project, error) {
 	var p model.Project
 	err := row.Scan(&p.ID, &p.SpaceID, &p.Name, &p.AppName, &p.SourceKind, &p.RepoRef, &p.DockerfilePath,
 		&p.TargetID, &p.SourceCredentialID, &p.RegistryCredentialID, &p.ImageRepository,
-		&p.BuildTimeoutSeconds, &p.AutoDeployEnabled, &p.AutoDeployRefs, &p.Status, &p.CreatedAt, &p.UpdatedAt)
+		&p.BuildTimeoutSeconds, &p.AutoDeployEnabled, &p.AutoDeployRefs, &p.Status, &p.CreatedAt, &p.UpdatedAt,
+		&p.DeployWindowEnabled, &p.DeployWindowStart, &p.DeployWindowEnd, &p.DeployWindowDays, &p.DeployWindowTZ, &p.DeployWindowLastRun)
 	return p, mapErr(err)
 }
 
@@ -1131,7 +1133,7 @@ func (p *Postgres) UpdateProjectValidated(ctx context.Context, projectID uuid.UU
 	return project, nil
 }
 
-func (p *Postgres) UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, autoDeployEnabled bool, autoDeployRefs []string, defaultBranch string, status string, validatedAt *time.Time) (model.Project, error) {
+func (p *Postgres) UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, autoDeployEnabled bool, autoDeployRefs []string, defaultBranch string, status string, validatedAt *time.Time, window model.ProjectDeployWindow) (model.Project, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return model.Project{}, err
@@ -1140,11 +1142,13 @@ func (p *Postgres) UpdateProjectConfig(ctx context.Context, spaceID, projectID u
 	row := tx.QueryRow(ctx, `
 		UPDATE project SET name=$3, dockerfile_path=$4, image_repository=$5, target_id=$6,
 			registry_credential_id=$7, build_timeout_seconds=$8, auto_deploy_enabled=$9,
-			auto_deploy_refs=$10, status=$11, updated_at=now()
+			auto_deploy_refs=$10, status=$11, updated_at=now(),
+			deploy_window_enabled=$12, deploy_window_start=$13, deploy_window_end=$14,
+			deploy_window_days=$15, deploy_window_tz=$16
 		WHERE space_id=$1 AND id=$2
 		RETURNING `+projectColumns,
 		spaceID, projectID, name, dockerfilePath, imageRepo, targetID, registryCredentialID, buildTimeoutSeconds,
-		autoDeployEnabled, autoDeployRefs, status)
+		autoDeployEnabled, autoDeployRefs, status, window.Enabled, window.Start, window.End, window.Days, window.TZ)
 	project, err := scanProject(row)
 	if err != nil {
 		return model.Project{}, err
@@ -1158,6 +1162,37 @@ func (p *Postgres) UpdateProjectConfig(ctx context.Context, spaceID, projectID u
 		return model.Project{}, err
 	}
 	return project, nil
+}
+
+// ListDeployWindowProjects 返回所有启用定时发布窗口的项目，供调度器跨空间扫描。
+func (p *Postgres) ListDeployWindowProjects(ctx context.Context) ([]model.Project, error) {
+	rows, err := p.pool.Query(ctx, `SELECT `+projectColumns+` FROM project WHERE deploy_window_enabled ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.Project{}
+	for rows.Next() {
+		project, err := scanProject(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, project)
+	}
+	return out, rows.Err()
+}
+
+// ClaimDeployWindowRun 原子抢占窗口触发权：last_run 为空或早于窗口开始才更新成功。
+// 多副本同时扫描时只有一个副本能 claim 到，避免同一窗口重复发布。
+func (p *Postgres) ClaimDeployWindowRun(ctx context.Context, projectID uuid.UUID, windowStart time.Time) (bool, error) {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE project SET deploy_window_last_run = now(), updated_at = now()
+		WHERE id=$1 AND (deploy_window_last_run IS NULL OR deploy_window_last_run < $2)`,
+		projectID, windowStart)
+	if err != nil {
+		return false, mapErr(err)
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 func (p *Postgres) GetSourceConnection(ctx context.Context, projectID uuid.UUID) (model.SourceConnection, error) {
@@ -2177,4 +2212,107 @@ func (p *Postgres) UpdateAutoDeployAttempt(ctx context.Context, id uuid.UUID, st
 func (p *Postgres) GetAutoDeployAttemptByBuild(ctx context.Context, buildID uuid.UUID) (model.AutoDeployAttempt, error) {
 	row := p.pool.QueryRow(ctx, `SELECT `+autoDeployAttemptColumns+` FROM auto_deploy_attempt WHERE build_id=$1`, buildID)
 	return scanAutoDeployAttempt(row)
+}
+
+const notificationChannelColumns = `id, space_id, project_id, kind, name, target, secret_enc, events, enabled,
+	last_status, last_error, last_sent_at, created_by, created_at, updated_at`
+
+func scanNotificationChannel(row pgx.Row) (model.NotificationChannel, error) {
+	var ch model.NotificationChannel
+	err := row.Scan(&ch.ID, &ch.SpaceID, &ch.ProjectID, &ch.Kind, &ch.Name, &ch.Target, &ch.SecretEnc,
+		&ch.Events, &ch.Enabled, &ch.LastStatus, &ch.LastError, &ch.LastSentAt, &ch.CreatedBy,
+		&ch.CreatedAt, &ch.UpdatedAt)
+	if err != nil {
+		return model.NotificationChannel{}, mapErr(err)
+	}
+	ch.HasSecret = ch.SecretEnc != ""
+	if ch.Events == nil {
+		ch.Events = []string{}
+	}
+	return ch, nil
+}
+
+func (p *Postgres) CreateNotificationChannel(ctx context.Context, ch model.NotificationChannel) (model.NotificationChannel, error) {
+	events := ch.Events
+	if events == nil {
+		events = []string{}
+	}
+	row := p.pool.QueryRow(ctx, `
+		INSERT INTO notification_channel (id, space_id, project_id, kind, name, target, secret_enc, events, enabled, created_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		RETURNING `+notificationChannelColumns,
+		ch.ID, ch.SpaceID, ch.ProjectID, ch.Kind, ch.Name, ch.Target, ch.SecretEnc, events, ch.Enabled, ch.CreatedBy)
+	return scanNotificationChannel(row)
+}
+
+func (p *Postgres) UpdateNotificationChannel(ctx context.Context, ch model.NotificationChannel) (model.NotificationChannel, error) {
+	events := ch.Events
+	if events == nil {
+		events = []string{}
+	}
+	row := p.pool.QueryRow(ctx, `
+		UPDATE notification_channel
+		SET kind=$3, name=$4, target=$5, secret_enc=$6, events=$7, enabled=$8, updated_at=now()
+		WHERE id=$1 AND space_id=$2
+		RETURNING `+notificationChannelColumns,
+		ch.ID, ch.SpaceID, ch.Kind, ch.Name, ch.Target, ch.SecretEnc, events, ch.Enabled)
+	return scanNotificationChannel(row)
+}
+
+func (p *Postgres) DeleteNotificationChannel(ctx context.Context, spaceID, channelID uuid.UUID) error {
+	tag, err := p.pool.Exec(ctx, `DELETE FROM notification_channel WHERE id=$1 AND space_id=$2`, channelID, spaceID)
+	if err != nil {
+		return mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) GetNotificationChannel(ctx context.Context, spaceID, channelID uuid.UUID) (model.NotificationChannel, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+notificationChannelColumns+` FROM notification_channel WHERE id=$1 AND space_id=$2`,
+		channelID, spaceID)
+	return scanNotificationChannel(row)
+}
+
+func (p *Postgres) ListNotificationChannels(ctx context.Context, spaceID uuid.UUID, projectID *uuid.UUID) ([]model.NotificationChannel, error) {
+	query := `SELECT ` + notificationChannelColumns + ` FROM notification_channel WHERE space_id=$1`
+	args := []any{spaceID}
+	if projectID == nil {
+		query += ` AND project_id IS NULL`
+	} else {
+		query += ` AND (project_id IS NULL OR project_id=$2)`
+		args = append(args, *projectID)
+	}
+	query += ` ORDER BY project_id NULLS FIRST, created_at ASC`
+	rows, err := p.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.NotificationChannel{}
+	for rows.Next() {
+		ch, err := scanNotificationChannel(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ch)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) UpdateNotificationChannelResult(ctx context.Context, channelID uuid.UUID, status, message string) error {
+	_, err := p.pool.Exec(ctx, `
+		UPDATE notification_channel
+		SET last_status=$2, last_error=$3, last_sent_at=now(), updated_at=now()
+		WHERE id=$1`, channelID, status, truncateText(message, 500))
+	return mapErr(err)
+}
+
+func truncateText(text string, max int) string {
+	if max <= 0 || len(text) <= max {
+		return text
+	}
+	return text[:max]
 }

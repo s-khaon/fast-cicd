@@ -376,6 +376,8 @@ const state = {
   system: null,
   systemError: "",
   systemTest: null,
+  notifications: null,
+  projectNotifications: null,
   invite: null,
   onboarding: null,
   credentialTest: null,
@@ -925,7 +927,7 @@ function requiredPermission(route) {
     if (route.tab === "platform" || route.tab === "system") return "__platform_admin__";
     return {
       members: "member.read", roles: "role.read", runners: "runner.read",
-      audit: "audit.read", space: "space.read",
+      audit: "audit.read", space: "space.read", notifications: "notification.read",
     }[route.tab] || "space.read";
   }
   if (route.name === "project") {
@@ -997,7 +999,7 @@ function setCrumbs(route) {
   if (route.name === "deployment") parts = ["部署", route.id.slice(0, 8)];
   if (route.name === "deploy") parts = ["部署", "新建部署"];
   if (route.name === "resources") parts = ["资源", route.tab === "targets" ? "K8s 目标" : "凭证与仓库"];
-  if (route.name === "settings") parts = ["设置与审计", { members: "成员", roles: "角色", runners: "执行器", audit: "审计", space: "空间设置", platform: "平台升级", system: "系统配置" }[route.tab] || route.tab];
+  if (route.name === "settings") parts = ["设置与审计", { members: "成员", roles: "角色", runners: "执行器", audit: "审计", space: "空间设置", notifications: "通知", platform: "平台升级", system: "系统配置" }[route.tab] || route.tab];
   $("#crumbs").innerHTML = crumb(parts);
 }
 
@@ -1060,6 +1062,7 @@ async function loadRouteData(route) {
     await loadProjectDetail(route.id);
     const tasks = [loadProjectDeps(route.id), loadProjectImages(route.id)];
     if (route.tab === "builds" || route.tab === "settings") tasks.push(loadProjectRefs(route.id));
+    if (route.tab === "settings" && can("notification.read")) tasks.push(loadProjectNotifications(route.id).catch(() => {}));
     await Promise.all(tasks);
     return;
   }
@@ -1080,6 +1083,7 @@ async function loadRouteData(route) {
   }
   if (route.name === "settings" && route.tab === "platform") { await loadSelf(); }
   if (route.name === "settings" && route.tab === "system" && state.user && state.user.is_platform_admin) { await loadSystemSettings(); }
+  if (route.name === "settings" && route.tab === "notifications" && can("notification.read")) { await loadNotifications(); }
 }
 
 function renderCurrent() {
@@ -1976,26 +1980,54 @@ function projectSettingsTab(project, projectId, detail) {
   const registryField = can("credential.read")
     ? `<label class="field">镜像仓库凭证<select name="registry_credential_id">${registryOptions}</select>${registryCredentials().length ? "" : `<span class="hint">还没有镜像仓库凭证。${canAny(["credential.create_private", "credential.create_shared"]) ? `<button class="help-inline-link" type="button" data-action="credential-drawer" data-type="registry">创建镜像仓库凭证</button>` : "请让有权限的成员创建"}</span>`}</label>`
     : `<div class="field">镜像仓库凭证<div class="input">${esc(project.registry_credential_id || "未绑定")}</div></div>`;
+  const windowDays = new Set(((project.deploy_window_days || "").split(",")).map((item) => item.trim()).filter(Boolean));
+  const dayBoxes = ["日", "一", "二", "三", "四", "五", "六"].map((label, day) => `
+            <label class="check-field"><input type="checkbox" data-deploy-window-day value="${day}" ${windowDays.has(String(day)) ? "checked" : ""}><span>周${label}</span></label>`).join("");
+  const windowSummary = project.deploy_window_enabled
+    ? `每天 ${project.deploy_window_start}–${project.deploy_window_end}${project.deploy_window_days ? "（限指定星期）" : ""}${project.deploy_window_tz ? ` · ${project.deploy_window_tz}` : ""}`
+    : "未启用";
   return `<div class="card">
       <div class="card-head"><div><div class="card-title">项目设置</div><div class="card-sub">修改基础字段；变更分支或 Dockerfile 会重新校验仓库</div></div><div class="right"><span class="badge outline">${editable ? "可编辑" : "只读"}</span></div></div>
       <div class="card-body">
         ${editable ? "" : notice("warn", esc(permissionTip("project.update")))}
         <form data-form="project-edit" data-project="${project.id}" class="stack-form">
-          <div class="form-grid">
-            <label class="field">项目名称<input name="name" value="${esc(project.name)}" required></label>
-            <label class="field">默认分支<input name="default_branch" value="${esc(sc.default_branch || "")}" list="${esc(branchListID)}" placeholder="main">${branchDatalist}${branchHint}</label>
-            <label class="field">Dockerfile 路径<input name="dockerfile_path" value="${esc(project.dockerfile_path || "Dockerfile")}" placeholder="Dockerfile"></label>
-            <label class="field">镜像仓库<input name="image_repository" value="${esc(project.image_repository || "")}" placeholder="namespace/app"></label>
-            <label class="field">构建超时（秒）<input name="build_timeout_seconds" type="number" min="60" max="14400" step="60" value="${esc(project.build_timeout_seconds || "")}" placeholder="留空使用全局默认"><span class="hint">留空回退全局 runtime.build_timeout；范围 60-14400 秒</span></label>
-            <label class="check-field"><input type="checkbox" name="auto_deploy_enabled" ${project.auto_deploy_enabled ? "checked" : ""}><span>构建成功后自动发布</span></label>
-            <label class="field">自动发布分支 / tag<input name="auto_deploy_refs" value="${esc((project.auto_deploy_refs || []).join(", "))}" placeholder="留空表示所有分支"><span class="hint">逗号分隔、精确匹配；留空表示任意分支或 tag 的构建成功都自动发布</span></label>
-            ${targetField}
-            ${registryField}
+          <div class="form-section">
+            <div class="form-section-title">基础</div>
+            <div class="form-grid">
+              <label class="field">项目名称<span class="req-badge">必填</span><input name="name" value="${esc(project.name)}" required></label>
+              <label class="field">默认分支<input name="default_branch" value="${esc(sc.default_branch || "")}" list="${esc(branchListID)}" placeholder="main">${branchDatalist}${branchHint}</label>
+              <label class="field">Dockerfile 路径<input name="dockerfile_path" value="${esc(project.dockerfile_path || "Dockerfile")}" placeholder="Dockerfile"></label>
+              <label class="field">镜像仓库<input name="image_repository" value="${esc(project.image_repository || "")}" placeholder="namespace/app"></label>
+              <label class="field">构建超时（秒）<input name="build_timeout_seconds" type="number" min="60" max="14400" step="60" value="${esc(project.build_timeout_seconds || "")}" placeholder="留空使用全局默认"><span class="hint">留空回退全局 runtime.build_timeout；范围 60-14400 秒</span></label>
+              ${targetField}
+              ${registryField}
+            </div>
+          </div>
+          <div class="form-section">
+            <div class="form-section-title">发布自动化</div>
+            <div class="form-grid">
+              <label class="check-field"><input type="checkbox" name="auto_deploy_enabled" ${project.auto_deploy_enabled ? "checked" : ""}><span>构建成功后立即自动发布</span></label>
+              <label class="field">自动发布分支 / tag<input name="auto_deploy_refs" value="${esc((project.auto_deploy_refs || []).join(", "))}" placeholder="留空表示所有分支"><span class="hint">逗号分隔、精确匹配；留空表示任意分支或 tag 的构建成功都自动发布</span></label>
+              <label class="check-field"><input type="checkbox" name="deploy_window_enabled" ${project.deploy_window_enabled ? "checked" : ""}><span>启用定时发布窗口</span></label>
+              <div class="field"><span class="label-hint">每天时间窗口（服务器每分钟检查一次）</span>
+                <div class="row">
+                  <input name="deploy_window_start" type="time" value="${esc(project.deploy_window_start || "02:00")}" aria-label="窗口开始">
+                  <span class="hint">至</span>
+                  <input name="deploy_window_end" type="time" value="${esc(project.deploy_window_end || "05:00")}" aria-label="窗口结束">
+                </div>
+                <span class="hint">窗口内自动发布最近一次成功构建的镜像；已在运行的镜像不重复发布</span>
+              </div>
+              <div class="field wide"><span class="label-hint">限定星期（不勾选表示每天）</span>
+                <div class="row">${dayBoxes}</div>
+              </div>
+              <label class="field">时区<input name="deploy_window_tz" value="${esc(project.deploy_window_tz || "")}" placeholder="留空使用服务器时区，如 Asia/Shanghai"><span class="hint">IANA 时区名；留空按控制面所在时区判断窗口</span></label>
+            </div>
           </div>
           <div class="summary-list">
             <div class="summary-row"><b>来源类型</b><span>${esc(sourceLabel(project.source_kind))}</span></div>
             <div class="summary-row"><b>仓库 / 路径</b><span>${esc(project.repo_ref || "—")}</span></div>
             <div class="summary-row"><b>最近校验</b><span>${esc(fmtTime(sc.last_validated_at))}</span></div>
+            <div class="summary-row"><b>定时发布窗口</b><span>${esc(windowSummary)}${project.deploy_window_last_run ? ` · 上次触发 ${esc(fmtTime(project.deploy_window_last_run))}` : ""}</span></div>
           </div>
           <div class="form-actions">
             <button class="btn primary" type="submit" ${editable ? "" : `disabled title="${esc(permissionTip("project.update"))}"`}>保存修改</button>
@@ -2004,6 +2036,30 @@ function projectSettingsTab(project, projectId, detail) {
           </div>
         </form>
       </div>
+    </div>
+    ${projectNotifyCard(project)}`;
+}
+
+// 项目设置里的通知订阅区块：项目级渠道 + 空间级渠道对该项目同样生效。
+function projectNotifyCard(project) {
+  if (!can("notification.read")) return "";
+  const data = state.projectNotifications && state.projectNotifications.projectId === project.id ? state.projectNotifications : null;
+  if (!data) {
+    return `<div class="card">
+      <div class="card-head"><div><div class="card-title">通知订阅</div><div class="card-sub">构建与发布结果推送到飞书 / 钉钉 / 邮件</div></div></div>
+      <div class="card-body">${notice("info", "通知渠道加载失败或暂不可用。")}</div>
+    </div>`;
+  }
+  const projectChannels = data.items.filter((channel) => channel.project_id === project.id);
+  const spaceChannels = data.items.filter((channel) => !channel.project_id);
+  const manage = can("notification.manage");
+  const create = manage
+    ? `<button class="btn primary sm" type="button" data-action="notify-create" data-project="${project.id}">新建项目通知</button>`
+    : `<span class="tip" title="${esc(permissionTip("notification.manage"))}">需要 notification.manage</span>`;
+  return `<div class="card">
+      <div class="card-head"><div><div class="card-title">通知订阅</div><div class="card-sub">项目级渠道只接收本项目事件；空间级渠道同时生效</div></div><div class="right">${create}</div></div>
+      <div class="card-body tight">${table(NOTIFY_TABLE_HEADS, notifyChannelRows(projectChannels, { projectId: project.id }), "本项目还没有专属通知渠道。")}</div>
+      ${spaceChannels.length ? `<div class="card-body">${notice("info", `另有 ${spaceChannels.length} 个空间级渠道也在接收本项目事件，可在 <a class="help-inline-link" href="#/settings/notifications">设置 · 通知</a> 里管理。`)}</div>` : `<div class="card-body">${notice("info", "还没有空间级渠道；到 <a class='help-inline-link' href='#/settings/notifications'>设置 · 通知</a> 可配置对全部项目生效的渠道。")}</div>`}
     </div>`;
 }
 
@@ -2342,6 +2398,10 @@ async function initWizard(query) {
       dirty: false,
       error: "",
       volumeRowsExtra: 0,
+      cmRowsExtra: 0,
+      secRowsExtra: 0,
+      cmPairExtras: {},
+      secPairExtras: {},
     };
   } else {
     if (buildId) state.wizard.buildId = buildId;
@@ -2551,15 +2611,17 @@ function wizardStepNetwork(wizard) {
     </div>
     <div class="form-section">
       <div class="form-section-title">配置与密钥</div>
-      <details class="advanced">
-        <summary>高级：声明 ConfigMap / Secret（JSON）</summary>
-        <div class="advanced-body">
-          <label class="field">config_maps（JSON 数组）<textarea name="config_maps" rows="6">${esc(JSON.stringify(spec.config_maps || [], null, 2))}</textarea>
-            <span class="hint">名称必须等于应用名或以「应用名-」开头；mount_path 可选，填写后以只读目录挂载进容器。修改随 revision 一起生效并可随回滚一起回退。</span></label>
-          <label class="field">secrets（JSON 数组）<textarea name="secrets" rows="6">${esc(JSON.stringify(spec.secrets || [], null, 2))}</textarea>
-            <span class="hint">密钥值只写不读：接口返回时统一显示为 ******，原样提交表示保持已保存的值。Secret 可在 env 中用 secret_ref 按名引用，或通过 mount_path 挂载成文件。</span></label>
-        </div>
-      </details>
+      <div class="notice info">ConfigMap / Secret 由平台声明式管理：与 Deployment 一起 apply，修改随 revision 生效，回滚时一起回退。名称必须等于应用名或以「应用名-」开头。</div>
+      <div class="managed-list">${configMapRows(wizard) || `<div class="empty-inline">未声明 ConfigMap。需要注入配置文件或环境数据时点击「添加 ConfigMap」。</div>`}</div>
+      <div class="form-actions">
+        <button class="btn sm" type="button" data-action="wizard-add-configmap">添加 ConfigMap</button>
+        <span class="hint">mount_path 非空时整目录只读挂载进容器；留空则仅供 env 引用。</span>
+      </div>
+      <div class="managed-list">${secretRows(wizard) || `<div class="empty-inline">未声明 Secret。需要注入密钥时点击「添加 Secret」。</div>`}</div>
+      <div class="form-actions">
+        <button class="btn sm" type="button" data-action="wizard-add-secret">添加 Secret</button>
+        <span class="hint">密钥值只写不读：显示 ****** 表示保持已保存值；可在 env 用 secret_ref 按名引用，或通过 mount_path 挂载成文件。</span>
+      </div>
     </div>
   </form>`;
 }
@@ -2608,6 +2670,64 @@ function volumeRows(wizard) {
   }
   if (!html.length) return `<div class="empty-inline">未配置存储卷。需要持久化时点击「添加存储卷」并填写目标 namespace 中已存在的 PVC。</div>`;
   return html.join("");
+}
+
+// 平台管理的 ConfigMap / Secret 行编辑：名称 + 可选挂载路径 + 键值对，随 revision 一起生效与回滚。
+function managedRowList(spec, kind) {
+  const items = kind === "cm" ? spec.config_maps : spec.secrets;
+  return (Array.isArray(items) ? items : []).map((item) => ({
+    name: (item && item.name) || "",
+    mount: (item && item.mount_path) || "",
+    entries: Object.entries((item && (kind === "cm" ? item.data : item.string_data)) || {}).map(([key, value]) => ({ key, value })),
+  }));
+}
+
+function managedRowHtml(kind, appName, row, index) {
+  const prefix = kind === "cm" ? "cm" : "sec";
+  const removeAction = kind === "cm" ? "wizard-remove-configmap" : "wizard-remove-secret";
+  const valueHint = kind === "sec" ? "值；保持 ****** 即沿用已保存值" : "值";
+  const pairs = row.entries.map((pair, pairIndex) => `
+      <div class="kv-row" data-pair-row>
+        <input data-${prefix}-key value="${esc(pair.key)}" placeholder="键，如 APP_ENV" autocomplete="off">
+        <input data-${prefix}-value value="${esc(pair.value)}" placeholder="${esc(valueHint)}" autocomplete="off">
+        <button class="btn sm danger" type="button" data-action="wizard-remove-${prefix}-pair" data-index="${index}" data-pair="${pairIndex}">移除</button>
+      </div>`).join("");
+  return `<div class="managed-row" data-${prefix}-row>
+    <div class="managed-row-head">
+      <label class="field">名称<span class="req-badge">必填</span><input data-${prefix}-name value="${esc(row.name)}" placeholder="${esc(row.name || (appName ? `${appName}-config` : "app-config"))}"></label>
+      <label class="field">挂载路径（可选）<input data-${prefix}-mount value="${esc(row.mount)}" placeholder="/etc/app"></label>
+      <button class="btn sm danger" type="button" data-action="${removeAction}" data-index="${index}">移除</button>
+    </div>
+    <div class="kv-list">${pairs || `<p class="hint">还没有键值；点击「添加键值」写入内容。</p>`}</div>
+    <div class="form-actions"><button class="btn sm" type="button" data-action="wizard-add-${prefix}-pair" data-index="${index}">添加键值</button></div>
+  </div>`;
+}
+
+function managedRowsHtml(wizard, kind) {
+  const spec = wizard.raw || {};
+  const rows = managedRowList(spec, kind);
+  const extras = kind === "cm" ? wizard.cmPairExtras : wizard.secPairExtras;
+  const rowsExtra = Math.max(0, Number(kind === "cm" ? wizard.cmRowsExtra : wizard.secRowsExtra) || 0);
+  const appName = (spec.app && spec.app.name) || "";
+  const html = rows.map((row, index) => {
+    const pairExtra = Math.max(0, Number((extras || {})[index]) || 0);
+    const entries = pairExtra > 0
+      ? row.entries.concat(Array.from({ length: pairExtra }, () => ({ key: "", value: "" })))
+      : row.entries;
+    return managedRowHtml(kind, appName, { name: row.name, mount: row.mount, entries }, index);
+  });
+  for (let i = 0; i < rowsExtra; i += 1) {
+    html.push(managedRowHtml(kind, appName, { name: "", mount: "", entries: [] }, rows.length + i));
+  }
+  return html.join("");
+}
+
+function configMapRows(wizard) {
+  return managedRowsHtml(wizard, "cm");
+}
+
+function secretRows(wizard) {
+  return managedRowsHtml(wizard, "sec");
 }
 
 function wizardStepHealth(wizard) {  const spec = wizard.raw;
@@ -3080,13 +3200,14 @@ function renderTargets() {
 // ---------- 设置与审计 ----------
 function renderSettings(route) {
   const isAdmin = !!(state.user && state.user.is_platform_admin);
-  const tab = ["members", "roles", "runners", "audit", "space", "platform", "system"].includes(route.tab) ? route.tab : "members";
+  const tab = ["members", "roles", "runners", "audit", "notifications", "space", "platform", "system"].includes(route.tab) ? route.tab : "members";
   const labels = { members: "成员", roles: "角色", runners: "执行器", audit: "审计", space: "空间设置" };
   if (can("member.read") === false) delete labels.members;
   if (can("role.read") === false) delete labels.roles;
   if (can("runner.read") === false) delete labels.runners;
   if (can("audit.read") === false) delete labels.audit;
   if (can("space.read") === false) delete labels.space;
+  if (can("notification.read")) labels.notifications = "通知";
   if (isAdmin) {
     labels.system = "系统配置";
     labels.platform = "平台升级";
@@ -3102,8 +3223,235 @@ function renderSettings(route) {
   else if (tab === "roles") body = renderRoles();
   else if (tab === "runners") body = renderRunners();
   else if (tab === "audit") body = renderAudit();
+  else if (tab === "notifications") body = renderNotifications();
   else body = renderSpaceSettings();
   return `${head}${tabs}<div class="stack" data-tab-panel>${body}</div>`;
+}
+
+// ---------- 通知订阅 ----------
+const NOTIFY_KIND_LABELS = { feishu: "飞书群", dingtalk: "钉钉群", email: "邮件" };
+const NOTIFY_EVENT_LABELS = {
+  "build.succeeded": "构建成功",
+  "build.failed": "构建失败",
+  "deploy.succeeded": "发布成功",
+  "deploy.failed": "发布失败",
+};
+
+function notifyKindLabel(kind) {
+  return NOTIFY_KIND_LABELS[kind] || kind;
+}
+
+async function loadNotifications() {
+  const data = await api(`/spaces/${state.space.id}/notifications`);
+  state.notifications = {
+    items: data.items || [],
+    supported: data.supported || [],
+    kinds: data.kinds || [],
+    canManage: !!data.can_manage,
+  };
+}
+
+async function loadProjectNotifications(projectId) {
+  const data = await api(`/spaces/${state.space.id}/notifications?project_id=${encodeURIComponent(projectId)}`);
+  state.projectNotifications = { projectId, items: data.items || [], canManage: !!data.can_manage };
+}
+
+function notifyEventBadges(events) {
+  return (events || []).map((event) => `<span class="badge outline">${esc(NOTIFY_EVENT_LABELS[event] || event)}</span>`).join(" ");
+}
+
+function notifyStatusBadge(channel) {
+  if (!channel.enabled) return `<span class="badge muted">已停用</span>`;
+  if (channel.last_status === "SUCCESS") return `<span class="badge ok" title="${esc(fmtTime(channel.last_sent_at))}">发送正常</span>`;
+  if (channel.last_status === "FAILED") return `<span class="badge err" title="${esc(channel.last_error || "发送失败")}">发送失败</span>`;
+  return `<span class="badge muted">未发送</span>`;
+}
+
+function notifyTargetText(channel) {
+  if (channel.kind === "email") return channel.target;
+  try {
+    return new URL(channel.target).host;
+  } catch {
+    return channel.target;
+  }
+}
+
+function notifyChannelRows(channels, opts = {}) {
+  const manage = can("notification.manage");
+  return channels.map((channel) => [
+    td(`<span class="cell-title">${esc(channel.name || notifyKindLabel(channel.kind))}</span><div class="cell-sub">${esc(notifyKindLabel(channel.kind))}${opts.showProject && channel.project_id ? " · 项目级" : " · 空间级"}</div>`),
+    td(`<span class="mono">${esc(notifyTargetText(channel))}</span>${channel.has_secret ? ` <span class="badge outline">加签</span>` : ""}`),
+    td(notifyEventBadges(channel.events)),
+    td(notifyStatusBadge(channel)),
+    td(`<div class="actions">
+      <button class="btn sm" type="button" data-action="notify-test" data-id="${channel.id}" ${manage ? "" : `disabled title="${esc(permissionTip("notification.manage"))}"`}>测试发送</button>
+      ${manage ? `<button class="btn sm" type="button" data-action="notify-edit" data-id="${channel.id}" data-project="${opts.projectId || ""}">编辑</button>
+      <button class="btn sm danger" type="button" data-action="notify-delete" data-id="${channel.id}" data-project="${opts.projectId || ""}">删除</button>` : ""}
+    </div>`, "right"),
+  ]);
+}
+
+const NOTIFY_TABLE_HEADS = [th("渠道"), th("目标"), th("订阅事件"), th("最近发送"), th("", "right")];
+
+function renderNotifications() {
+  const data = state.notifications;
+  if (!data) return loadingPage();
+  const manage = can("notification.manage");
+  const create = manage
+    ? `<button class="btn primary" type="button" data-action="notify-create">新建渠道</button>`
+    : `<span class="tip" title="${esc(permissionTip("notification.manage"))}">新建渠道需要 notification.manage</span>`;
+  return `<div class="stack">
+    <div class="card">
+      <div class="card-head"><div><div class="card-title">通知渠道</div><div class="card-sub">飞书群 / 钉钉群 webhook 与 SMTP 邮件；构建与发布结果分别订阅，事件发生时异步推送</div></div><div class="right">${create}</div></div>
+      <div class="card-body tight">${table(NOTIFY_TABLE_HEADS, notifyChannelRows(data.items), "还没有空间级通知渠道。")}</div>
+      <div class="card-body">${notice("info", "空间级渠道接收全部项目的事件；项目级渠道在项目设置里配置，只接收该项目的事件。飞书 / 钉钉支持加签；邮件需要平台管理员在系统配置里启用 SMTP。")}</div>
+    </div>
+  </div>`;
+}
+
+function openNotificationDrawer(channel = null, projectId = "") {
+  const edit = !!channel;
+  const kind = channel ? channel.kind : "feishu";
+  const kinds = (state.notifications && state.notifications.kinds) || ["feishu", "dingtalk", "email"];
+  const kindOptions = kinds.map((item) => `<option value="${item}" ${item === kind ? "selected" : ""}>${esc(notifyKindLabel(item))}</option>`).join("");
+  const events = (channel && channel.events) || ["build.failed", "deploy.failed"];
+  const eventBoxes = Object.entries(NOTIFY_EVENT_LABELS).map(([event, label]) => `
+    <label class="check-field"><input type="checkbox" name="event" value="${event}" ${events.includes(event) ? "checked" : ""}><span>${esc(label)}</span></label>`).join("");
+  const project = projectId ? projectOf(projectId) : null;
+  const targetLabel = kind === "email" ? "收件人邮箱（逗号分隔）" : "webhook 地址";
+  const secretRow = `
+    <label class="field notify-secret-block"${kind === "email" ? " hidden" : ""}><span>加签密钥（可选）</span><input name="secret" type="password" autocomplete="new-password" placeholder="${channel && channel.has_secret ? "已设置；留空表示保持不变" : "未设置"}"><span class="hint">飞书 / 钉钉群开启「加签」时填写；只写不读。</span></label>`;
+  openDrawer(edit ? "编辑通知渠道" : "新建通知渠道", edit ? "修改渠道与订阅事件" : "构建与发布结果分别订阅", `
+    <form id="drawer-form" data-form="notification" data-channel="${edit ? channel.id : ""}" data-project="${esc(projectId)}" class="stack-form">
+      ${project ? `<div class="notice info">项目级渠道：只接收项目「${esc(project.name)}」的事件。</div>` : ""}
+      <div class="form-section">
+        <div class="form-section-title">渠道</div>
+        <div class="form-grid">
+          <label class="field">类型<select name="kind" data-notify-kind>${kindOptions}</select></label>
+          <label class="field">名称<span class="req-badge">必填</span><input name="name" value="${esc((channel && channel.name) || "")}" placeholder="${esc(notifyKindLabel(kind) + " 通知")}"></label>
+        </div>
+        <div class="form-grid" style="margin-top:12px">
+          <label class="field"><span data-notify-target-label>${esc(targetLabel)}</span><span class="req-badge">必填</span><input name="target" value="${esc((channel && channel.target) || "")}" placeholder="${kind === "email" ? "a@example.com, b@example.com" : "https://open.feishu.cn/open-apis/bot/v2/hook/xxx"}"><span class="field-error"></span></label>
+          ${secretRow}
+        </div>
+      </div>
+      <div class="form-section">
+        <div class="form-section-title">订阅事件</div>
+        <div class="form-grid">${eventBoxes}</div>
+        <span class="field-error" id="notify-events-error"></span>
+      </div>
+      <div class="form-section">
+        <div class="form-section-title">状态</div>
+        <label class="check-field"><input type="checkbox" name="enabled" ${!channel || channel.enabled ? "checked" : ""}><span>启用渠道</span></label>
+      </div>
+    </form>`, `
+    <button class="btn" type="button" data-action="close-drawer">取消</button>
+    <button class="btn primary" type="submit" form="drawer-form">${edit ? "保存修改" : "创建渠道"}</button>`);
+  const form = $("#drawer-form");
+  if (form) syncNotifyKindFields(form);
+}
+
+// 按渠道类型切换目标字段与加签输入。
+function syncNotifyKindFields(form) {
+  const kind = form.kind.value;
+  const target = field(form, "target");
+  if (target) {
+    const labelNode = form.querySelector("[data-notify-target-label]");
+    if (labelNode) labelNode.textContent = kind === "email" ? "收件人邮箱（逗号分隔）" : "webhook 地址";
+    target.placeholder = kind === "email" ? "a@example.com, b@example.com" : "https://open.feishu.cn/open-apis/bot/v2/hook/xxx";
+  }
+  const secretBlock = form.querySelector(".notify-secret-block");
+  if (secretBlock) secretBlock.hidden = kind === "email";
+}
+
+async function submitNotification(form) {
+  const events = Array.from(form.querySelectorAll('input[name="event"]:checked')).map((node) => node.value);
+  const kind = form.kind.value;
+  const target = field(form, "target").value.trim();
+  clearFieldErrors(form);
+  let bad = false;
+  if (!target) {
+    setFieldError(field(form, "target"), kind === "email" ? "收件人邮箱不能为空" : "webhook 地址不能为空");
+    bad = true;
+  } else if (kind === "email" && !/^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+(\s*[,;]\s*[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+)*$/.test(target)) {
+    setFieldError(field(form, "target"), "邮箱格式不正确；多个收件人用逗号分隔");
+    bad = true;
+  } else if (kind !== "email" && !/^https?:\/\//.test(target)) {
+    setFieldError(field(form, "target"), "webhook 地址必须是 http 或 https");
+    bad = true;
+  }
+  if (!events.length) {
+    const slot = $("#notify-events-error");
+    if (slot) slot.textContent = "至少订阅一个事件";
+    bad = true;
+  }
+  if (bad) throw new Error("请先修正表单错误");
+  const body = {
+    kind,
+    name: field(form, "name").value.trim(),
+    target,
+    events,
+    enabled: field(form, "enabled").checked,
+  };
+  const secret = field(form, "secret") ? field(form, "secret").value : "";
+  if (secret) body.secret = secret;
+  const channelId = form.dataset.channel || "";
+  const projectId = form.dataset.project || "";
+  if (projectId) body.project_id = projectId;
+  if (channelId) {
+    await api(`/spaces/${state.space.id}/notifications/${channelId}`, { method: "PATCH", body });
+  } else {
+    await api(`/spaces/${state.space.id}/notifications`, { method: "POST", body });
+  }
+  closeDrawer();
+  toast(channelId ? "通知渠道已更新" : "通知渠道已创建", "ok");
+  await Promise.all([
+    can("notification.read") ? loadNotifications().catch(() => {}) : Promise.resolve(),
+    projectId ? loadProjectNotifications(projectId).catch(() => {}) : Promise.resolve(),
+  ]);
+  renderCurrent();
+}
+
+async function testNotificationChannel(id, button) {
+  setBusy(button, true);
+  try {
+    await api(`/spaces/${state.space.id}/notifications/${id}/test`, { method: "POST", body: {} });
+    toast("测试通知已发送，请到群里 / 邮箱确认", "ok");
+    const route = state.route;
+    await Promise.all([
+      loadNotifications().catch(() => {}),
+      route.name === "project" && route.id ? loadProjectNotifications(route.id).catch(() => {}) : Promise.resolve(),
+    ]);
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+function confirmDeleteNotification(id) {
+  openModal("删除通知渠道", `<p>删除后该渠道立即停止接收构建与发布通知，操作不可撤销。</p>`, `
+    <button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn danger" type="button" data-action="do-notify-delete" data-id="${id}">确认删除</button>`);
+}
+
+async function deleteNotification(id) {
+  await api(`/spaces/${state.space.id}/notifications/${id}`, { method: "DELETE" });
+  closeModal();
+  toast("通知渠道已删除", "ok");
+  const route = state.route;
+  await Promise.all([
+    loadNotifications().catch(() => {}),
+    route.name === "project" && route.id ? loadProjectNotifications(route.id).catch(() => {}) : Promise.resolve(),
+  ]);
+  renderCurrent();
+}
+
+function findNotificationChannel(id) {
+  const spaceChannels = (state.notifications && state.notifications.items) || [];
+  const projectChannels = (state.projectNotifications && state.projectNotifications.items) || [];
+  return spaceChannels.find((channel) => channel.id === id) || projectChannels.find((channel) => channel.id === id) || null;
 }
 
 function inviteStatusBadge(status) {
@@ -3946,8 +4294,8 @@ function openProjectDrawer() {
           <label class="field">源码凭证<select name="credential_id" data-project-cred required>
             ${sourceCreds.map((cred) => `<option value="${cred.id}" data-kind="${credentialProviderOf(cred)}" ${first && cred.id === first.id ? "selected" : ""}>${esc(credentialProviderLabel(cred))} · ${esc(cred.fingerprint.slice(0, 10))}</option>`).join("")}
           </select></label>
-          <label class="field">仓库 / 路径<span class="tip" title="GitHub 填 owner/repo；GitLab 填 group/project；SSH 填服务器目录。">?</span>
-            <input name="repo" placeholder="${first && first.type === "ssh" ? "/srv/repos/demo" : "acme/demo-node"}">
+          <label class="field">仓库 / 路径<span class="req-badge">必填</span><span class="tip" title="GitHub 填 owner/repo；GitLab 填 group/project；SSH 填服务器目录。">?</span>
+            <input name="repo" placeholder="${first && first.type === "ssh" ? "/srv/repos/demo" : "acme/demo-node"}" required>
           </label>
           <label class="field" data-project-field="gitlab">GitLab 地址
             <input name="gitlab_endpoint" value="${esc(first && first.type === "gitlab" ? first.base_url || "" : "")}" placeholder="https://gitlab.example.com">
@@ -4199,23 +4547,23 @@ function openCredentialDrawer(type = "") {
 
       <div data-cred="registry">
         <div class="form-grid">
-          <label class="field">Registry 主机<input name="registry" placeholder="harbor.example.com"></label>
+          <label class="field">Registry 主机<span class="req-badge">必填</span><input name="registry" placeholder="harbor.example.com" required></label>
           <label class="field">用户名<input name="registry_username" autocomplete="off"></label>
-          <label class="field wide">密码<input name="registry_password" type="password" autocomplete="new-password"></label>
+          <label class="field wide">密码<span class="req-badge">必填</span><input name="registry_password" type="password" autocomplete="new-password" required></label>
         </div>
       </div>
       <div data-cred="kubeconfig" hidden>
-        <label class="field">kubeconfig<textarea name="kubeconfig" rows="8"></textarea></label>
+        <label class="field">kubeconfig<span class="req-badge">必填</span><textarea name="kubeconfig" rows="8" required></textarea></label>
       </div>
       <div data-cred="sa_token" hidden>
         <div class="form-grid">
-          <label class="field">API Server<input name="api_server" placeholder="https://198.51.100.10:6443"></label>
-          <label class="field">Token<textarea name="sa_token" rows="4"></textarea></label>
+          <label class="field">API Server<span class="req-badge">必填</span><input name="api_server" placeholder="https://198.51.100.10:6443" required></label>
+          <label class="field">Token<span class="req-badge">必填</span><textarea name="sa_token" rows="4" required></textarea></label>
           <label class="field wide">CA PEM<textarea name="ca_pem" rows="4"></textarea></label>
         </div>
       </div>
       <div data-cred="build_secret" hidden>
-        <label class="field">Secret 值<input name="secret_value" type="password" autocomplete="off"></label>
+        <label class="field">Secret 值<span class="req-badge">必填</span><input name="secret_value" type="password" autocomplete="off" required></label>
       </div>
     </form>`, `
     <button class="btn" type="button" data-action="close-drawer">取消</button>
@@ -4279,25 +4627,33 @@ function openTargetDrawer(preset = "", projectID = "") {
       <div class="rec-row"><b>域名后缀</b><span>example.com <span class="hint">示例，请换成你的域名</span></span></div>
     </div>
     <form id="drawer-form" data-form="target" data-project="${esc(projectID)}" class="stack-form">
-      <div class="form-grid">
-        <label class="field">名称<input name="name" value="${esc(name)}" placeholder="dev" required></label>
-        <label class="field">Namespace<span class="tip" title="项目部署的隔离空间，默认与项目名一致；配额限制 CPU / 内存上限。">?</span><input name="namespace" value="${esc(namespace)}" placeholder="demo-node" required></label>
-        <label class="field">IngressClass<input name="ingress_class" placeholder="traefik（K3s 默认）/ nginx"><span class="hint">留空默认 traefik；标准 K8s 按实际 IngressClass 修改</span></label>
-        <label class="field">Base Domain<input name="base_domain" placeholder="example.com"></label>
-        <label class="field wide">认证方式<select name="auth_type" data-auth-type>
-          <option value="sa_token">ServiceAccount token</option>
-          <option value="kubeconfig">kubeconfig</option>
-        </select></label>
-      </div>
-      <div data-auth="sa_token">
+      <div class="form-section">
+        <div class="form-section-title">基本信息</div>
         <div class="form-grid">
-          <label class="field wide">API Server<input name="api_server" placeholder="https://198.51.100.10:6443"></label>
-          <label class="field wide">SA Token<textarea name="token" rows="3"></textarea></label>
-          <label class="field wide">集群 CA PEM<textarea name="ca" rows="3"></textarea></label>
+          <label class="field">名称<span class="req-badge">必填</span><input name="name" value="${esc(name)}" placeholder="dev" required></label>
+          <label class="field">Namespace<span class="req-badge">必填</span><span class="tip" title="项目部署的隔离空间，默认与项目名一致；配额限制 CPU / 内存上限。">?</span><input name="namespace" value="${esc(namespace)}" placeholder="demo-node" required></label>
+          <label class="field">IngressClass<input name="ingress_class" placeholder="traefik（K3s 默认）/ nginx"><span class="hint">留空默认 traefik；标准 K8s 按实际 IngressClass 修改</span></label>
+          <label class="field">Base Domain<input name="base_domain" placeholder="example.com"></label>
         </div>
       </div>
-      <div data-auth="kubeconfig" hidden>
-        <label class="field">kubeconfig<textarea name="kubeconfig" rows="8"></textarea></label>
+      <div class="form-section">
+        <div class="form-section-title">集群认证</div>
+        <div class="form-grid">
+          <label class="field wide">认证方式<select name="auth_type" data-auth-type>
+            <option value="sa_token">ServiceAccount token</option>
+            <option value="kubeconfig">kubeconfig</option>
+          </select></label>
+        </div>
+        <div data-auth="sa_token">
+          <div class="form-grid">
+            <label class="field wide">API Server<span class="req-badge">必填</span><input name="api_server" placeholder="https://198.51.100.10:6443" required></label>
+            <label class="field wide">SA Token<span class="req-badge">必填</span><textarea name="token" rows="3" required></textarea></label>
+            <label class="field wide">集群 CA PEM<textarea name="ca" rows="3"></textarea></label>
+          </div>
+        </div>
+        <div data-auth="kubeconfig" hidden>
+          <label class="field">kubeconfig<span class="req-badge">必填</span><textarea name="kubeconfig" rows="8" required></textarea></label>
+        </div>
       </div>
     </form>`, `
     <button class="btn" type="button" data-action="close-drawer">取消</button>
@@ -4436,6 +4792,31 @@ async function submitProjectEdit(form) {
       .split(/[,，\s]+/)
       .map((item) => item.trim())
       .filter(Boolean);
+  }
+  // 定时发布窗口：开关 + 起止时间 + 星期 + 时区。
+  const windowToggle = field(form, "deploy_window_enabled");
+  if (windowToggle) {
+    clearFieldErrors(form);
+    body.deploy_window_enabled = windowToggle.checked;
+    const startInput = field(form, "deploy_window_start");
+    const endInput = field(form, "deploy_window_end");
+    if (startInput) body.deploy_window_start = startInput.value || "";
+    if (endInput) body.deploy_window_end = endInput.value || "";
+    const days = Array.from(form.querySelectorAll("[data-deploy-window-day]:checked")).map((node) => node.value);
+    body.deploy_window_days = days.join(",");
+    const tzInput = field(form, "deploy_window_tz");
+    if (tzInput) body.deploy_window_tz = tzInput.value.trim();
+    if (windowToggle.checked) {
+      if (!body.deploy_window_start || !body.deploy_window_end) {
+        if (startInput) setFieldError(startInput, !body.deploy_window_start ? "启用窗口时必须填写开始时间" : "");
+        if (endInput) setFieldError(endInput, !body.deploy_window_end ? "启用窗口时必须填写结束时间" : "");
+        throw new Error("启用定时发布窗口时必须填写起止时间");
+      }
+      if (body.deploy_window_start === body.deploy_window_end) {
+        if (startInput) setFieldError(startInput, "开始与结束时间不能相同");
+        throw new Error("定时发布窗口的开始与结束时间不能相同");
+      }
+    }
   }
   if (!body.name) throw new Error("项目名称不能为空");
   await api(`/spaces/${state.space.id}/projects/${projectId}`, { method: "PATCH", body });
@@ -5109,6 +5490,7 @@ function setFieldError(input, message) {
     const panel = input.closest("details");
     if (panel) panel.open = true;
   }
+  input.classList.toggle("invalid", !!message);
   let node = label.querySelector(".field-error");
   if (!node) {
     node = document.createElement("span");
@@ -5121,6 +5503,7 @@ function setFieldError(input, message) {
 function clearFieldErrors(form) {
   if (!form) return;
   for (const node of form.querySelectorAll(".field-error")) node.textContent = "";
+  for (const node of form.querySelectorAll(".invalid")) node.classList.remove("invalid");
 }
 
 function showApiError(err) {
@@ -5225,30 +5608,17 @@ function syncWizardForm() {
         fail(form.env, err.message || "env 不是合法 JSON");
       }
     }
-    // 平台管理的 ConfigMap / Secret：JSON 编辑，留空表示不声明。
-    const parseManaged = (input, label) => {
-      const raw = input ? input.value.trim() : "";
-      if (!raw) return [];
-      try {
-        const parsed = JSON.parse(raw);
-        if (!Array.isArray(parsed)) throw new Error(`${label} 必须是 JSON 数组`);
-        return parsed;
-      } catch (err) {
-        if (input) fail(input, err.message || `${label} 不是合法 JSON`);
-        return [];
-      }
-    };
-    const configMaps = parseManaged(form.config_maps, "config_maps");
-    const secrets = parseManaged(form.secrets, "secrets");
-    if (configMaps.length) spec.config_maps = configMaps; else delete spec.config_maps;
-    if (secrets.length) spec.secrets = secrets; else delete spec.secrets;
-    // 存储卷：表单行与 spec.volumes / spec.volume_mounts 双向同步，空白行不写入 spec。    const dnsLabel = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+    // 存储卷 + ConfigMap / Secret：结构化行与 spec 双向同步，空白行不写入 spec。
+    const dnsLabel = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+    const configKeyRe = /^[A-Za-z0-9]([A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$/;
     const blockedPath = (path) => path === "/" || ["/proc", "/sys", "/dev"].some((blocked) => path === blocked || path.startsWith(blocked + "/"));
+    const appName = (spec.app && spec.app.name) || "";
+    // 挂载路径全局查重：PVC、ConfigMap、Secret 的挂载不能互相覆盖。
+    const mountRefs = [];
     const rows = Array.from(form.querySelectorAll("[data-volume-row]"));
     const volumes = [];
     const mounts = [];
     const usedNames = new Set();
-    const usedPaths = new Set();
     let emptyRows = 0;
     rows.forEach((row, index) => {
       const nameInput = row.querySelector("[data-vol-name]");
@@ -5276,8 +5646,7 @@ function syncWizardForm() {
       else if (!mountPath.startsWith("/")) fail(pathInput, `${label}：挂载路径必须是绝对路径`);
       else if (blockedPath(mountPath)) fail(pathInput, `${label}：禁止挂载到 ${mountPath}`);
       else if (mountPath.split("/").includes("..")) fail(pathInput, `${label}：挂载路径不得包含 ..`);
-      else if (usedPaths.has(mountPath)) fail(pathInput, `${label}：挂载路径重复`);
-      usedPaths.add(mountPath);
+      if (mountPath) mountRefs.push({ path: mountPath, input: pathInput, label });
       if (subPath) {
         if (subPath.startsWith("/")) fail(subInput, `${label}：subPath 不能是绝对路径`);
         else if (subPath.split("/").includes("..")) fail(subInput, `${label}：subPath 不得包含 ..`);
@@ -5290,6 +5659,77 @@ function syncWizardForm() {
     if (volumes.length) spec.volumes = volumes; else delete spec.volumes;
     if (mounts.length) spec.volume_mounts = mounts; else delete spec.volume_mounts;
     wizard.volumeRowsExtra = emptyRows;
+
+    // ConfigMap / Secret 行：名称、可选挂载路径与键值对；空行不写入 spec。
+    const collectManaged = (kind, rowLabel) => {
+      const prefix = kind === "cm" ? "cm" : "sec";
+      const dataKey = kind === "cm" ? "data" : "string_data";
+      const items = [];
+      const pairExtras = {};
+      const seenNames = new Set();
+      let blankRows = 0;
+      const managedRows = Array.from(form.querySelectorAll(`[data-${prefix}-row]`));
+      managedRows.forEach((row, index) => {
+        const nameInput = row.querySelector(`[data-${prefix}-name]`);
+        const mountInput = row.querySelector(`[data-${prefix}-mount]`);
+        const name = nameInput ? nameInput.value.trim() : "";
+        const mountPath = mountInput ? mountInput.value.trim() : "";
+        const data = {};
+        let blankPairs = 0;
+        const seenKeys = new Set();
+        Array.from(row.querySelectorAll("[data-pair-row]")).forEach((pair) => {
+          const keyInput = pair.querySelector(`[data-${prefix}-key]`);
+          const valueInput = pair.querySelector(`[data-${prefix}-value]`);
+          const key = keyInput ? keyInput.value.trim() : "";
+          const value = valueInput ? valueInput.value : "";
+          if (!key && !value) {
+            blankPairs += 1;
+            return;
+          }
+          if (!key) fail(keyInput, `${rowLabel} ${index + 1}：键名不能为空`);
+          else if (!configKeyRe.test(key)) fail(keyInput, `${rowLabel} ${index + 1}：键名只能包含字母、数字、点、下划线或 -`);
+          else if (seenKeys.has(key)) fail(keyInput, `${rowLabel} ${index + 1}：键名重复`);
+          seenKeys.add(key);
+          data[key] = value;
+        });
+        if (!name && !mountPath && !Object.keys(data).length) {
+          blankRows += 1;
+          return;
+        }
+        const itemIndex = items.length;
+        if (blankPairs) pairExtras[itemIndex] = blankPairs;
+        if (!name) fail(nameInput, `${rowLabel} ${index + 1}：名称不能为空`);
+        else if (!dnsLabel.test(name)) fail(nameInput, `${rowLabel} ${index + 1}：名称需符合 DNS-1123`);
+        else if (appName && name !== appName && !name.startsWith(appName + "-")) fail(nameInput, `${rowLabel} ${index + 1}：名称必须等于 ${appName} 或以「${appName}-」开头`);
+        else if (seenNames.has(name)) fail(nameInput, `${rowLabel} ${index + 1}：名称重复`);
+        seenNames.add(name);
+        const item = { name };
+        if (mountPath) {
+          if (!mountPath.startsWith("/")) fail(mountInput, `${rowLabel} ${index + 1}：挂载路径必须是绝对路径`);
+          else if (blockedPath(mountPath)) fail(mountInput, `${rowLabel} ${index + 1}：禁止挂载到 ${mountPath}`);
+          else if (mountPath.split("/").includes("..")) fail(mountInput, `${rowLabel} ${index + 1}：挂载路径不得包含 ..`);
+          item.mount_path = mountPath;
+          mountRefs.push({ path: mountPath, input: mountInput, label: `${rowLabel} ${index + 1}` });
+        }
+        if (Object.keys(data).length) item[dataKey] = data;
+        items.push(item);
+      });
+      return { items, pairExtras, blankRows };
+    };
+    const cms = collectManaged("cm", "ConfigMap");
+    const secs = collectManaged("sec", "Secret");
+    if (cms.items.length) spec.config_maps = cms.items; else delete spec.config_maps;
+    if (secs.items.length) spec.secrets = secs.items; else delete spec.secrets;
+    wizard.cmRowsExtra = cms.blankRows;
+    wizard.secRowsExtra = secs.blankRows;
+    wizard.cmPairExtras = cms.pairExtras;
+    wizard.secPairExtras = secs.pairExtras;
+    // 全局挂载路径查重：存储卷、ConfigMap、Secret 之间不得互相覆盖。
+    const mountOwner = new Map();
+    mountRefs.forEach((ref) => {
+      if (mountOwner.has(ref.path)) fail(ref.input, `${ref.label}：挂载路径与「${mountOwner.get(ref.path)}」重复`);
+      else mountOwner.set(ref.path, ref.label);
+    });
   } else if (wizard.step === 3) {
     const path = form.probe_path.value.trim();
     if (!path) fail(form.probe_path, "Readiness 路径不能为空");
@@ -5364,6 +5804,108 @@ function removeVolumeRow(index) {
     if (!spec.volume_mounts.length) delete spec.volume_mounts;
   } else {
     wizard.volumeRowsExtra = Math.max(0, (Number(wizard.volumeRowsExtra) || 0) - 1);
+  }
+  renderCurrent();
+}
+
+// ConfigMap / Secret 行与键值对的增删：先 sync 吸收已输入内容，再改动 spec 后重渲染。
+const maxManagedObjects = 20;
+const maxManagedEntries = 50;
+
+function addManagedRow(kind) {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.raw) return;
+  if (syncWizardForm().length) {
+    toast("请先修正表单错误", "err");
+    return;
+  }
+  const spec = wizard.raw;
+  const existing = ((kind === "cm" ? spec.config_maps : spec.secrets) || []).length
+    + Math.max(0, Number(kind === "cm" ? wizard.cmRowsExtra : wizard.secRowsExtra) || 0);
+  if (existing >= maxManagedObjects) {
+    toast(`${kind === "cm" ? "ConfigMap" : "Secret"} 数量不能超过 ${maxManagedObjects}`, "warn");
+    return;
+  }
+  if (kind === "cm") wizard.cmRowsExtra = (Number(wizard.cmRowsExtra) || 0) + 1;
+  else wizard.secRowsExtra = (Number(wizard.secRowsExtra) || 0) + 1;
+  renderCurrent();
+}
+
+function removeManagedRow(kind, index) {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.raw) return;
+  syncWizardForm();
+  const spec = wizard.raw;
+  const listKey = kind === "cm" ? "config_maps" : "secrets";
+  const dataKey = kind === "cm" ? "data" : "string_data";
+  const list = spec[listKey] || [];
+  const shiftExtras = (extras) => {
+    const next = {};
+    Object.entries(extras || {}).forEach(([key, value]) => {
+      const n = Number(key);
+      if (n === index) return;
+      next[n > index ? n - 1 : n] = value;
+    });
+    return next;
+  };
+  if (index < list.length) {
+    const next = list.slice(0, index).concat(list.slice(index + 1));
+    if (next.length) spec[listKey] = next; else delete spec[listKey];
+    if (kind === "cm") wizard.cmPairExtras = shiftExtras(wizard.cmPairExtras);
+    else wizard.secPairExtras = shiftExtras(wizard.secPairExtras);
+  } else if (kind === "cm") {
+    wizard.cmRowsExtra = Math.max(0, (Number(wizard.cmRowsExtra) || 0) - 1);
+  } else {
+    wizard.secRowsExtra = Math.max(0, (Number(wizard.secRowsExtra) || 0) - 1);
+  }
+  renderCurrent();
+}
+
+function addManagedPair(kind, rowIndex) {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.raw) return;
+  if (syncWizardForm().length) {
+    toast("请先修正表单错误", "err");
+    return;
+  }
+  const spec = wizard.raw;
+  const dataKey = kind === "cm" ? "data" : "string_data";
+  const extrasKey = kind === "cm" ? "cmPairExtras" : "secPairExtras";
+  const rowsExtraKey = kind === "cm" ? "cmRowsExtra" : "secRowsExtra";
+  const list = spec[kind === "cm" ? "config_maps" : "secrets"] || [];
+  const derived = rowIndex < list.length ? Object.keys(list[rowIndex][dataKey] || {}).length : 0;
+  const extras = wizard[extrasKey] = wizard[extrasKey] || {};
+  const blank = Math.max(0, Number(extras[rowIndex]) || 0);
+  if (derived + blank >= maxManagedEntries) {
+    toast("单个对象的键不能超过 " + maxManagedEntries, "warn");
+    return;
+  }
+  // 对空行添加键值：空行本身保留为待填行，键值写在空行内。
+  if (rowIndex >= list.length && !extras[rowIndex] && !(Number(wizard[rowsExtraKey]) > 0)) return;
+  extras[rowIndex] = blank + 1;
+  renderCurrent();
+}
+
+function removeManagedPair(kind, rowIndex, pairIndex) {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.raw) return;
+  syncWizardForm();
+  const spec = wizard.raw;
+  const dataKey = kind === "cm" ? "data" : "string_data";
+  const list = spec[kind === "cm" ? "config_maps" : "secrets"] || [];
+  const extrasKey = kind === "cm" ? "cmPairExtras" : "secPairExtras";
+  const extras = wizard[extrasKey] = wizard[extrasKey] || {};
+  if (rowIndex < list.length) {
+    const data = list[rowIndex][dataKey];
+    const keys = data ? Object.keys(data) : [];
+    if (pairIndex < keys.length) {
+      delete data[keys[pairIndex]];
+      if (!Object.keys(data).length) delete list[rowIndex][dataKey];
+    } else {
+      extras[rowIndex] = Math.max(0, (Number(extras[rowIndex]) || 0) - 1);
+    }
+  } else {
+    extras[rowIndex] = Math.max(0, (Number(extras[rowIndex]) || 0) - 1);
   }
   renderCurrent();
 }
@@ -5458,6 +6000,10 @@ async function generateWizardSpec(projectId, buildId, artifactId = "") {
     dirty: false,
     error: "",
     volumeRowsExtra: 0,
+    cmRowsExtra: 0,
+    secRowsExtra: 0,
+    cmPairExtras: {},
+    secPairExtras: {},
     flowFillRate: data.fill_rate || 0,
   });
   state.loadedAt.details[projectId] = 0;
@@ -5600,6 +6146,10 @@ async function wizardChangeProject(projectId) {
     dirty: false,
     error: "",
     volumeRowsExtra: 0,
+    cmRowsExtra: 0,
+    secRowsExtra: 0,
+    cmPairExtras: {},
+    secPairExtras: {},
   });
   try {
     await Promise.all([loadProjectDetail(projectId, true), loadProjectImages(projectId, true)]);
@@ -5937,6 +6487,14 @@ async function handleAction(action, element) {
     case "wizard-accept-recs": acceptWizardRecommendations(); break;
     case "wizard-add-volume": addVolumeRow(); break;
     case "wizard-remove-volume": removeVolumeRow(Number(element.dataset.index)); break;
+    case "wizard-add-configmap": addManagedRow("cm"); break;
+    case "wizard-remove-configmap": removeManagedRow("cm", Number(element.dataset.index)); break;
+    case "wizard-add-cm-pair": addManagedPair("cm", Number(element.dataset.index)); break;
+    case "wizard-remove-cm-pair": removeManagedPair("cm", Number(element.dataset.index), Number(element.dataset.pair)); break;
+    case "wizard-add-secret": addManagedRow("sec"); break;
+    case "wizard-remove-secret": removeManagedRow("sec", Number(element.dataset.index)); break;
+    case "wizard-add-sec-pair": addManagedPair("sec", Number(element.dataset.index)); break;
+    case "wizard-remove-sec-pair": removeManagedPair("sec", Number(element.dataset.index), Number(element.dataset.pair)); break;
     case "wizard-save": await wizardSave(element); break;
     case "wizard-confirm": await wizardConfirm(element); break;
     case "wizard-deploy": await wizardDeploy(element); break;
@@ -5958,6 +6516,11 @@ async function handleAction(action, element) {
     case "system-clear": confirmSystemClear(element.dataset.key); break;
     case "do-system-clear": await clearSystemSetting(element.dataset.key); break;
     case "member-drawer": openMemberModal(); break;
+    case "notify-create": openNotificationDrawer(null, element.dataset.project || ""); break;
+    case "notify-edit": openNotificationDrawer(findNotificationChannel(element.dataset.id), element.dataset.project || ""); break;
+    case "notify-test": await testNotificationChannel(element.dataset.id, element); break;
+    case "notify-delete": confirmDeleteNotification(element.dataset.id); break;
+    case "do-notify-delete": await deleteNotification(element.dataset.id); break;
     case "member-remove": await removeMember(element.dataset.id); break;
     case "role-create": openRoleModal(null); break;
     case "role-edit": openRoleModal(state.roles.find((r) => r.id === element.dataset.id) || null); break;
@@ -5997,6 +6560,22 @@ async function onSubmit(event) {
     wizardNext();
     return;
   }
+  // 浏览器原生校验：required/min/max 不通过时聚焦第一个非法字段并中止提交。
+  // 隐藏区块（如切换后的其他认证/凭证类型、未展开的高级项）里的控件不参与校验。
+  const hiddenControls = [];
+  if (typeof form.reportValidity === "function") {
+    for (const el of Array.from(form.elements)) {
+      if (!el.willValidate) continue;
+      const hidden = el.closest("[hidden]") || (el.closest("details") && !el.closest("details").open);
+      if (hidden) {
+        hiddenControls.push(el);
+        el.disabled = true;
+      }
+    }
+    const valid = form.reportValidity();
+    for (const el of hiddenControls) el.disabled = false;
+    if (!valid) return;
+  }
   const submit = form.querySelector('button[type="submit"]');
   setBusy(submit, true);
   try {
@@ -6014,6 +6593,7 @@ async function onSubmit(event) {
     else if (kind === "self-confirm") await submitSelfConfirm(form);
     else if (kind === "system-settings") await submitSystemSettings(form);
     else if (kind === "system-test-email") await submitSystemTestEmail(form);
+    else if (kind === "notification") await submitNotification(form);
     else if (kind === "invite-login") await submitInviteLogin(form);
     else if (kind === "invite-register") await submitInviteRegister(form);
   } catch (err) {
@@ -6083,6 +6663,10 @@ async function onChange(event) {
   }
   if (element.matches("[data-wizard-project]")) {
     await wizardChangeProject(element.value);
+    return;
+  }
+  if (element.matches("[data-notify-kind]")) {
+    syncNotifyKindFields(element.closest("form"));
     return;
   }
   if (element.matches("[data-wizard-artifact]")) {

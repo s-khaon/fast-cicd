@@ -5,6 +5,25 @@
 
 ## [Unreleased]
 
+## [0.1.23] - 2026-12-23
+
+### Added
+
+- **通知订阅**：飞书群、钉钉群与 SMTP 邮件三种渠道，支持空间级与项目级配置；构建结果（`build.succeeded` / `build.failed`）与发布结果（`deploy.succeeded` / `deploy.failed`）可分别订阅，异步推送失败重试并记录最近发送状态；webhook 加签密钥只写不读，接口不回显。新增「设置与审计 → 通知」页与项目设置「通知订阅」卡片、渠道测试发送。迁移 `0016_notifications.sql` 新增 `notification_channel` 表；`0018_sync_system_role_notifications.sql` 为升级实例的系统角色补齐 `notification.read` / `notification.manage`。
+- **定时发布窗口**：项目级开关 `deploy_window_enabled`、每日起止时间 `deploy_window_start` / `deploy_window_end`（支持跨午夜）、限定星期 `deploy_window_days`（0-6，空为每天）与 IANA 时区 `deploy_window_tz`；控制面每分钟扫描，窗口内自动发布最近一次成功构建的产物，通过 `deploy_window_last_run` 原子抢占保证同一窗口只触发一次，已在运行的相同 digest 不重复发布。项目设置新增「发布自动化」分组。
+- **部署向导结构化 ConfigMap / Secret 编辑**：替换 JSON textarea，支持名称、可选挂载路径与键值对增删，带 DNS-1123、名称归属、键名、重复与全局挂载路径查重校验。
+
+### Changed
+
+- 表单体验统一优化：原生校验失败时聚焦首个非法字段并阻止提交，隐藏区块/折叠项内的控件不参与校验；错误字段红色高亮并自动展开折叠面板；项目、凭证、K8s 目标等表单补齐分组、必填标识与默认值。
+
+### Fixed
+
+- **上一 revision 残留失败 Pod 导致新版本 rollout 误判失败**：waitRollout 只检查当前 revision 对应 ReplicaSet 的 Pod。
+- **审计结果写入违反 `audit_event_result_check` 约束**：`deployment.finish` 与 `notification.send` 改为写 `SUCCESS` / `FAILURE`。
+- **系统触发的部署计划外键失败**：自动/定时发布无登录用户时 `deploy_plan.confirmed_by` 改为归属空间 owner，修复真实 PostgreSQL 上 `PLAN_FAILED`。
+- **升级后前端缺少通知入口**：同步系统角色通知权限（见迁移 0018）。
+
 ## [0.1.22] - 2026-12-22
 
 ### Added

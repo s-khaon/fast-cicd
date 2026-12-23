@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 
+	_ "time/tzdata" // 定时发布窗口需要 IANA 时区库，内嵌保证不依赖基础镜像
+
 	"github.com/google/uuid"
 
 	"github.com/fast-cicd/fast-cicd/internal/api"
@@ -33,7 +35,7 @@ import (
 )
 
 var (
-	version = "0.1.22"
+	version = "0.1.23"
 	commit  = "dev"
 )
 
@@ -427,6 +429,7 @@ func runServe() error {
 	}
 	server.StartSelfReconciler(ctx)
 	server.StartDeploymentReconciler(ctx)
+	server.StartDeployWindowScheduler(ctx)
 
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,

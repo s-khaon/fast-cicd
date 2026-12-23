@@ -103,17 +103,18 @@ func (s *Server) maybeAutoDeploy(ctx context.Context, build model.Build, artifac
 		return
 	}
 	s.auditContext(ctx, nil, &build.SpaceID, "auto_deploy.start", "build", build.ID.String(), "SUCCESS")
+	note := "由构建 " + shortSHA(build.CommitSHA) + "（ref: " + firstNonEmptyString(build.Ref, "-") + "）成功后自动触发发布"
 	if s.deployAsync {
 		// 部署可能持续数分钟，必须脱离请求生命周期执行。
-		go s.runAutoDeploy(context.Background(), attempt, project, build, artifact)
+		go s.runAutoDeploy(context.Background(), attempt, project, build, artifact, note)
 		return
 	}
-	s.runAutoDeploy(ctx, attempt, project, build, artifact)
+	s.runAutoDeploy(ctx, attempt, project, build, artifact, note)
 }
 
 // runAutoDeploy 走与手动部署一致的路径：生成 spec → 渲染 plan → 创建部署 → 执行，
-// 并在构建上留下 STARTED/SUCCEEDED/FAILED/SKIPPED 的站内记录。
-func (s *Server) runAutoDeploy(ctx context.Context, attempt model.AutoDeployAttempt, project model.Project, build model.Build, artifact model.ImageArtifact) {
+// 并在构建上留下 STARTED/SUCCEEDED/FAILED/SKIPPED 的站内记录；note 写入部署事件说明触发来源。
+func (s *Server) runAutoDeploy(ctx context.Context, attempt model.AutoDeployAttempt, project model.Project, build model.Build, artifact model.ImageArtifact, note string) {
 	runCtx, cancel := context.WithTimeout(ctx, autoDeployTimeout)
 	defer cancel()
 
@@ -184,8 +185,7 @@ func (s *Server) runAutoDeploy(ctx context.Context, attempt model.AutoDeployAtte
 		attempt = started
 	}
 	s.auditContext(runCtx, nil, &attempt.SpaceID, "auto_deploy.deploy", "deployment", deployment.ID.String(), "SUCCESS")
-	s.addDeployEvent(runCtx, deployment.ID, "AUTO_DEPLOY",
-		"由构建 "+shortSHA(build.CommitSHA)+"（ref: "+firstNonEmptyString(build.Ref, "-")+"）成功后自动触发发布")
+	s.addDeployEvent(runCtx, deployment.ID, "AUTO_DEPLOY", note)
 	s.executeDeployment(runCtx, deployment, plan, gen.Spec, project, target, nil, true)
 
 	latest, err := s.store.GetDeployment(runCtx, deployment.ID)

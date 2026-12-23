@@ -222,6 +222,15 @@ func (c *KubeCluster) WaitRollout(ctx context.Context, namespace, appName string
 			if podErr != nil {
 				return result, podErr
 			}
+			// 只检查当前 revision 对应 ReplicaSet 的 Pod：上一版残留的失败 Pod 会让新版本误判失败。
+			// 无法定位 ReplicaSet（例如精简测试环境）时回退到全部应用 Pod。
+			if fatal == nil {
+				if currentPods, ok := c.currentRevisionPods(ctx, namespace, dep); ok {
+					fatal = podFatalError(currentPods)
+				} else {
+					fatal = podFatalError(pods)
+				}
+			}
 			if fatal != nil {
 				return result, fatal
 			}
@@ -277,10 +286,53 @@ func (c *KubeCluster) Pods(ctx context.Context, namespace, appName string) ([]Po
 		out = append(out, podStatus(pod))
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	if err := podFatalError(out); err != nil {
-		return out, err
-	}
 	return out, nil
+}
+
+// currentRevisionPods 返回当前 revision 对应 ReplicaSet 的 Pod。
+// 返回 ok=false 表示无法确定当前 ReplicaSet（调用方回退到全部 Pod）。
+func (c *KubeCluster) currentRevisionPods(ctx context.Context, namespace string, dep *appsv1.Deployment) ([]PodStatus, bool) {
+	rsList, err := c.cs.AppsV1().ReplicaSets(namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, false
+	}
+	revision := dep.Annotations["deployment.kubernetes.io/revision"]
+	hash := ""
+	for i := range rsList.Items {
+		rs := &rsList.Items[i]
+		if !ownedByUID(rs.OwnerReferences, dep.UID) {
+			continue
+		}
+		if revision == "" || rs.Annotations["deployment.kubernetes.io/revision"] == revision {
+			hash = rs.Labels["pod-template-hash"]
+			if hash != "" {
+				break
+			}
+		}
+	}
+	if hash == "" {
+		return nil, false
+	}
+	list, err := c.cs.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: "app.kubernetes.io/instance=" + dep.Name + ",pod-template-hash=" + hash,
+	})
+	if err != nil {
+		return nil, false
+	}
+	out := make([]PodStatus, 0, len(list.Items))
+	for _, pod := range list.Items {
+		out = append(out, podStatus(pod))
+	}
+	return out, true
+}
+
+func ownedByUID(refs []metav1.OwnerReference, uid types.UID) bool {
+	for _, ref := range refs {
+		if ref.UID == uid {
+			return true
+		}
+	}
+	return false
 }
 
 func podStatus(pod corev1.Pod) PodStatus {

@@ -768,7 +768,8 @@ func (s *Server) planForSpec(ctx context.Context, actor uuid.UUID, spec model.De
 		ManifestHash: appspec.ManifestHash(manifest),
 		DiffYAML:     appspec.Diff([]byte(previous), manifest),
 		ExpiresAt:    now.Add(s.planTTLFor(ctx)),
-		ConfirmedBy:  actor,
+		// deploy_plan.confirmed_by 有 user 外键：系统触发的部署没有登录用户，归属空间 owner。
+		ConfirmedBy: s.systemActorID(ctx, actor, spec.SpaceID),
 	}
 	// 同一 spec 只保留一个未使用的 plan。
 	if n, err := s.store.InvalidateOpenPlansForSpec(ctx, spec.ID, "replanned"); err == nil && n > 0 {
@@ -784,6 +785,19 @@ func (s *Server) planForSpec(ctx context.Context, actor uuid.UUID, spec model.De
 		return model.DeployPlan{}, err
 	}
 	return saved, nil
+}
+
+// systemActorID 把系统触发（自动/定时发布）的空 actor 解析为空间 owner，
+// 满足 deploy_plan.confirmed_by 指向 user 的外键约束。
+func (s *Server) systemActorID(ctx context.Context, actor, spaceID uuid.UUID) uuid.UUID {
+	if actor != uuid.Nil {
+		return actor
+	}
+	space, err := s.store.GetSpace(ctx, spaceID)
+	if err == nil && space.OwnerUserID != uuid.Nil {
+		return space.OwnerUserID
+	}
+	return actor
 }
 
 func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request) {

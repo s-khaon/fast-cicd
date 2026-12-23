@@ -62,6 +62,9 @@ const (
 	RunnerRead   = "runner.read"
 	RunnerManage = "runner.manage"
 
+	NotificationRead   = "notification.read"
+	NotificationManage = "notification.manage"
+
 	AuditRead = "audit.read"
 )
 
@@ -139,6 +142,10 @@ var Catalog = []Group{
 		{RunnerRead, "查看 runner", ""},
 		{RunnerManage, "管理 runner", ""},
 	}},
+	{Key: "notification", Label: "通知", Permissions: []PermissionDef{
+		{NotificationRead, "查看通知渠道", "查看空间/项目的飞书、钉钉与邮件订阅"},
+		{NotificationManage, "管理通知渠道", "新增、修改、删除渠道并发送测试通知"},
+	}},
 	{Key: "audit", Label: "审计", Permissions: []PermissionDef{
 		{AuditRead, "查看/导出审计事件", "查看审计事件并按时间范围导出 CSV"},
 	}},
@@ -200,6 +207,7 @@ func SystemPermissions(name string) []string {
 			BuildRead, BuildTrigger, BuildCancel,
 			DeploymentRead, DeploymentCreate, DeploymentConfirm, DeploymentRollback,
 			RunnerRead, RunnerManage, AuditRead,
+			NotificationRead, NotificationManage,
 		})
 	case model.RoleMember:
 		return Normalize([]string{
@@ -209,11 +217,12 @@ func SystemPermissions(name string) []string {
 			ProjectRead, ProjectCreate, ProjectUpdate, ProjectBuild,
 			BuildRead, BuildTrigger, BuildCancel,
 			DeploymentRead, DeploymentCreate, DeploymentConfirm, DeploymentRollback,
+			NotificationRead,
 		})
 	case model.RoleViewer:
 		return Normalize([]string{
 			SpaceRead, MemberRead, RoleRead, CredentialRead,
-			TargetRead, ProjectRead, BuildRead, DeploymentRead, RunnerRead, AuditRead,
+			TargetRead, ProjectRead, BuildRead, DeploymentRead, RunnerRead, AuditRead, NotificationRead,
 		})
 	default:
 		return nil

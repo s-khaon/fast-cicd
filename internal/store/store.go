@@ -151,7 +151,11 @@ type Store interface {
 	GetProject(ctx context.Context, spaceID, projectID uuid.UUID) (model.Project, error)
 	ListProjects(ctx context.Context, spaceID uuid.UUID) ([]model.Project, error)
 	UpdateProjectValidated(ctx context.Context, projectID uuid.UUID, status string, validatedAt time.Time) (model.Project, error)
-	UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, autoDeployEnabled bool, autoDeployRefs []string, defaultBranch string, status string, validatedAt *time.Time) (model.Project, error)
+	UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, autoDeployEnabled bool, autoDeployRefs []string, defaultBranch string, status string, validatedAt *time.Time, window model.ProjectDeployWindow) (model.Project, error)
+	// ListDeployWindowProjects 返回所有启用定时发布窗口的项目（跨空间，供调度器扫描）。
+	ListDeployWindowProjects(ctx context.Context) ([]model.Project, error)
+	// ClaimDeployWindowRun 原子抢占窗口触发权：last_run 为空或早于 windowStart 才成功。
+	ClaimDeployWindowRun(ctx context.Context, projectID uuid.UUID, windowStart time.Time) (bool, error)
 	GetSourceConnection(ctx context.Context, projectID uuid.UUID) (model.SourceConnection, error)
 
 	// v3 引导层：跳过/完成状态与内置示例项目清理。
@@ -207,6 +211,15 @@ type Store interface {
 	CreateAutoDeployAttempt(ctx context.Context, a model.AutoDeployAttempt) (model.AutoDeployAttempt, error)
 	UpdateAutoDeployAttempt(ctx context.Context, id uuid.UUID, status, reasonCode, reason string, deploymentID *uuid.UUID) (model.AutoDeployAttempt, error)
 	GetAutoDeployAttemptByBuild(ctx context.Context, buildID uuid.UUID) (model.AutoDeployAttempt, error)
+
+	// 通知订阅：空间级渠道（projectID 为空）与项目级渠道。
+	CreateNotificationChannel(ctx context.Context, ch model.NotificationChannel) (model.NotificationChannel, error)
+	UpdateNotificationChannel(ctx context.Context, ch model.NotificationChannel) (model.NotificationChannel, error)
+	DeleteNotificationChannel(ctx context.Context, spaceID, channelID uuid.UUID) error
+	GetNotificationChannel(ctx context.Context, spaceID, channelID uuid.UUID) (model.NotificationChannel, error)
+	// ListNotificationChannels 返回空间级渠道；projectID 非空时同时返回该项目的渠道。
+	ListNotificationChannels(ctx context.Context, spaceID uuid.UUID, projectID *uuid.UUID) ([]model.NotificationChannel, error)
+	UpdateNotificationChannelResult(ctx context.Context, channelID uuid.UUID, status, message string) error
 
 	// P1-lite 平台镜像自升级。
 	CreateSystemUpgrade(ctx context.Context, u model.SystemUpgrade) (model.SystemUpgrade, error)
