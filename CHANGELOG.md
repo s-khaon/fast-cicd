@@ -20,6 +20,10 @@
 - 相同 PR/MR 相同 commit 重复事件幂等返回 `preview_unchanged`；重开 PR 复用已完成构建时会直接触发预览部署。
 - 控制台项目部署页新增「PR / MR 预览环境」卡片（状态、构建/部署链接、访问地址、有效期与关闭清理按钮），Webhook 设置页支持预览开关/TTL 与事件勾选提示。
 
+### Fixed
+
+- **OpenCode Go 网关兼容**：AI 补全请求访问 `opencode.ai` 及其子域名时自动附加 `x-opencode-session` 请求头，修复 `https://opencode.ai/inference/go/openai/v1` 返回 HTTP 400 `MissingSessionID` 导致「测试 AI 连接」失败与补全回退规则模式的问题。
+
 ## [0.1.39] - 2026-12-26
 
 ### Added

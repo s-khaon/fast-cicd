@@ -11,8 +11,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/fast-cicd/fast-cicd/internal/appspec"
 )
@@ -110,6 +113,10 @@ func (p *HTTPProvider) Complete(ctx context.Context, req Request) (Response, err
 	if p.cfg.APIKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
 	}
+	// OpenCode Go 网关要求每个对话携带 x-opencode-session，否则返回 400 MissingSessionID。
+	if isOpenCodeGateway(endpoint) {
+		httpReq.Header.Set("x-opencode-session", uuid.NewString())
+	}
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
@@ -153,6 +160,15 @@ func (p *HTTPProvider) Complete(ctx context.Context, req Request) (Response, err
 		spec.SchemaVersion = appspec.SchemaVersion
 	}
 	return Response{AppSpec: spec, Provider: p.Name(), Model: p.cfg.Model}, nil
+}
+
+func isOpenCodeGateway(endpoint string) bool {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "opencode.ai" || strings.HasSuffix(host, ".opencode.ai")
 }
 
 func stripCodeFence(content string) string {

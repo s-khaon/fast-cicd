@@ -112,6 +112,59 @@ func TestHTTPProviderPayloadHasNoSecrets(t *testing.T) {
 	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestHTTPProviderOpenCodeGatewaySessionHeader(t *testing.T) {
+	specBody, _ := json.Marshal(sampleSpec(t))
+	var sessionHeader string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "opencode.ai" || r.URL.Path != "/inference/go/openai/v1/chat/completions" {
+			t.Fatalf("request url = %s", r.URL.String())
+		}
+		sessionHeader = r.Header.Get("x-opencode-session")
+		content := string(specBody)
+		payload, _ := json.Marshal(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]string{"content": content}}},
+		})
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(string(payload))),
+			Request:    r,
+		}, nil
+	})}
+	provider := New(Config{
+		Endpoint:   "https://opencode.ai/inference/go/openai/v1",
+		Model:      "deepseek-v4.1-flash",
+		APIKey:     "oc_test_key",
+		Timeout:    5 * time.Second,
+		HTTPClient: client,
+	})
+	if _, err := provider.Complete(context.Background(), Request{Facts: appspec.Facts{DetectedType: "node"}}); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if sessionHeader == "" {
+		t.Fatal("x-opencode-session header missing for opencode.ai gateway")
+	}
+}
+
+func TestIsOpenCodeGateway(t *testing.T) {
+	cases := map[string]bool{
+		"https://opencode.ai/inference/go/openai/v1":     true,
+		"https://api.opencode.ai/inference/go/openai/v1": true,
+		"https://opencode.ai.example.com/v1":             false,
+		"https://api.openai.com/v1":                      false,
+		"not-a-url":                                      false,
+	}
+	for endpoint, want := range cases {
+		if got := isOpenCodeGateway(endpoint); got != want {
+			t.Errorf("isOpenCodeGateway(%q) = %v, want %v", endpoint, got, want)
+		}
+	}
+}
+
 func TestHTTPProviderRejectsUnknownFields(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		content := `{"replicas":2,"hostPath":"/etc"}`
