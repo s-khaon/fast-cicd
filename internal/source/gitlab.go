@@ -70,12 +70,27 @@ func newGitLab(cfg Config) (Provider, error) {
 func (g *gitlabProvider) Close() error { return nil }
 
 func (g *gitlabProvider) do(ctx context.Context, path string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.apiBase+path, nil)
+	return g.doRequest(ctx, http.MethodGet, path, nil)
+}
+
+func (g *gitlabProvider) doRequest(ctx context.Context, method, path string, body any) (*http.Response, error) {
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return nil, NewError(CodeInvalidConfig, err.Error())
+		}
+		reader = strings.NewReader(string(raw))
+	}
+	req, err := http.NewRequestWithContext(ctx, method, g.apiBase+path, reader)
 	if err != nil {
 		return nil, NewError(CodeInvalidConfig, err.Error())
 	}
 	req.Header.Set("PRIVATE-TOKEN", g.token)
 	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := g.client.Do(req)
 	if err != nil {
 		return nil, transportError(err, CodeUnreachable, "GitLab API 不可达: "+err.Error())
@@ -85,6 +100,54 @@ func (g *gitlabProvider) do(ctx context.Context, path string) (*http.Response, e
 	}
 	resp.Body.Close()
 	return nil, gitlabStatusError(resp.StatusCode, "GitLab API")
+}
+
+// PullRequestApprovalCount 读取 MR 当前审批人数。
+func (g *gitlabProvider) PullRequestApprovalCount(ctx context.Context, number int) (int, error) {
+	resp, err := g.do(ctx, fmt.Sprintf("/projects/%s/merge_requests/%d/approvals", g.repo, number))
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	var info struct {
+		ApprovedBy []struct {
+			User struct {
+				ID int `json:"id"`
+			} `json:"user"`
+		} `json:"approved_by"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&info); err != nil {
+		return 0, NewError(CodeUnreachable, "解析 GitLab MR 审批记录失败")
+	}
+	seen := map[int]bool{}
+	for _, item := range info.ApprovedBy {
+		seen[item.User.ID] = true
+	}
+	return len(seen), nil
+}
+
+// SetCommitStatus 写入 GitLab MR 提交状态，供合并门禁使用。
+func (g *gitlabProvider) SetCommitStatus(ctx context.Context, sha, state, contextName, description, targetURL string) error {
+	state = strings.ToLower(strings.TrimSpace(state))
+	switch state {
+	case "pending":
+	case "success":
+	case "failure", "error":
+		state = "failed"
+	default:
+		return NewError(CodeInvalidConfig, "不支持的提交状态："+state)
+	}
+	if len(description) > 255 {
+		description = description[:255]
+	}
+	resp, err := g.doRequest(ctx, http.MethodPost, "/projects/"+g.repo+"/statuses/"+url.PathEscape(sha), map[string]string{
+		"state": state, "name": contextName, "description": description, "target_url": targetURL,
+	})
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
 }
 
 func gitlabStatusError(status int, action string) error {

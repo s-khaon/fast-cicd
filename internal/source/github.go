@@ -152,17 +152,32 @@ func githubAppJWT(appID int64, privateKeyPEM string, now time.Time) (string, err
 }
 
 func (g *githubProvider) do(ctx context.Context, path string, accept string) (*http.Response, error) {
+	return g.doRequest(ctx, http.MethodGet, path, nil, accept)
+}
+
+func (g *githubProvider) doRequest(ctx context.Context, method, path string, body any, accept string) (*http.Response, error) {
 	token, err := g.authToken(ctx)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.apiBase+path, nil)
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return nil, NewError(CodeInvalidConfig, err.Error())
+		}
+		reader = strings.NewReader(string(raw))
+	}
+	req, err := http.NewRequestWithContext(ctx, method, g.apiBase+path, reader)
 	if err != nil {
 		return nil, NewError(CodeInvalidConfig, err.Error())
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", accept)
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := g.client.Do(req)
 	if err != nil {
 		return nil, transportError(err, CodeUnreachable, "GitHub API 不可达: "+err.Error())
@@ -172,6 +187,60 @@ func (g *githubProvider) do(ctx context.Context, path string, accept string) (*h
 	}
 	resp.Body.Close()
 	return nil, githubStatusError(resp.StatusCode, "GitHub API")
+}
+
+// PullRequestApprovalCount 统计 PR 当前有效审批人数（每个用户取最新一条 review 状态）。
+func (g *githubProvider) PullRequestApprovalCount(ctx context.Context, number int) (int, error) {
+	resp, err := g.do(ctx, fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=100", g.repo, number), "application/vnd.github+json")
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	var reviews []struct {
+		User struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		State string `json:"state"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&reviews); err != nil {
+		return 0, NewError(CodeUnreachable, "解析 GitHub PR 审批记录失败")
+	}
+	latest := map[string]string{}
+	for _, review := range reviews {
+		login := strings.TrimSpace(review.User.Login)
+		if login == "" {
+			continue
+		}
+		latest[login] = strings.ToUpper(strings.TrimSpace(review.State))
+	}
+	count := 0
+	for _, state := range latest {
+		if state == "APPROVED" {
+			count++
+		}
+	}
+	return count, nil
+}
+
+// SetCommitStatus 写入 GitHub commit status，供分支保护规则作为合并门禁。
+func (g *githubProvider) SetCommitStatus(ctx context.Context, sha, state, contextName, description, targetURL string) error {
+	state = strings.ToLower(strings.TrimSpace(state))
+	switch state {
+	case "pending", "success", "failure", "error":
+	default:
+		return NewError(CodeInvalidConfig, "不支持的提交状态："+state)
+	}
+	if len(description) > 140 {
+		description = description[:140]
+	}
+	resp, err := g.doRequest(ctx, http.MethodPost, "/repos/"+g.repo+"/statuses/"+url.PathEscape(sha), map[string]string{
+		"state": state, "context": contextName, "description": description, "target_url": targetURL,
+	}, "application/vnd.github+json")
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
 }
 
 func githubStatusError(status int, action string) error {

@@ -1375,6 +1375,8 @@ const projectColumns = `id, space_id, name, app_name, source_kind, repo_ref, doc
 	source_credential_id, registry_credential_id, image_repository, build_timeout_seconds,
 	auto_deploy_enabled, auto_deploy_refs, webhook_enabled, webhook_refs, webhook_secret_enc,
 	webhook_last_triggered_at, webhook_last_build_id, preview_enabled, preview_ttl_minutes,
+	preview_env, preview_replicas, preview_cpu_request, preview_cpu_limit,
+	preview_memory_request, preview_memory_limit, pr_gate_enabled, pr_gate_required_approvals,
 	status, created_at, updated_at,
 	deploy_window_enabled, deploy_window_start, deploy_window_end, deploy_window_days, deploy_window_tz, deploy_window_last_run`
 
@@ -1385,6 +1387,8 @@ func scanProject(row pgx.Row) (model.Project, error) {
 		&p.BuildTimeoutSeconds, &p.AutoDeployEnabled, &p.AutoDeployRefs,
 		&p.WebhookEnabled, &p.WebhookRefs, &p.WebhookSecretEnc, &p.WebhookLastTriggeredAt, &p.WebhookLastBuildID,
 		&p.PreviewEnabled, &p.PreviewTTLMinutes,
+		&p.PreviewEnv, &p.PreviewReplicas, &p.PreviewCPURequest, &p.PreviewCPULimit,
+		&p.PreviewMemoryRequest, &p.PreviewMemoryLimit, &p.PRGateEnabled, &p.PRGateRequiredApprovals,
 		&p.Status, &p.CreatedAt, &p.UpdatedAt,
 		&p.DeployWindowEnabled, &p.DeployWindowStart, &p.DeployWindowEnd, &p.DeployWindowDays, &p.DeployWindowTZ, &p.DeployWindowLastRun)
 	return p, mapErr(err)
@@ -2120,28 +2124,37 @@ func (p *Postgres) MarkProjectWebhookTriggered(ctx context.Context, projectID, b
 	return nil
 }
 
-// UpdateProjectPreview 更新项目的 PR/MR 预览环境开关与 TTL（分钟）。
-func (p *Postgres) UpdateProjectPreview(ctx context.Context, spaceID, projectID uuid.UUID, enabled bool, ttlMinutes int) (model.Project, error) {
+// UpdateProjectPreview 更新项目的 PR/MR 预览环境开关、TTL 与增强配置。
+func (p *Postgres) UpdateProjectPreview(ctx context.Context, spaceID, projectID uuid.UUID, enabled bool, ttlMinutes int, settings model.PreviewSettings) (model.Project, error) {
 	if ttlMinutes < 15 {
 		ttlMinutes = 1440
 	}
 	row := p.pool.QueryRow(ctx, `
-		UPDATE project SET preview_enabled=$3, preview_ttl_minutes=$4, updated_at=now()
+		UPDATE project SET preview_enabled=$3, preview_ttl_minutes=$4,
+			preview_env=$5, preview_replicas=$6, preview_cpu_request=$7, preview_cpu_limit=$8,
+			preview_memory_request=$9, preview_memory_limit=$10,
+			pr_gate_enabled=$11, pr_gate_required_approvals=$12, updated_at=now()
 		WHERE space_id=$1 AND id=$2
-		RETURNING `+projectColumns, spaceID, projectID, enabled, ttlMinutes)
+		RETURNING `+projectColumns, spaceID, projectID, enabled, ttlMinutes,
+		settings.Env, settings.Replicas, settings.CPURequest, settings.CPULimit,
+		settings.MemoryRequest, settings.MemoryLimit, settings.GateEnabled, settings.GateRequiredApprovals)
 	return scanProject(row)
 }
 
 const projectPreviewColumns = `id, space_id, project_id, provider, pr_number, title, source_branch, target_branch,
 	ref, commit_sha, status, build_id, deployment_id, target_id, environment, namespace, app_name, host, url,
-	error_code, error_detail, last_event_at, expires_at, closed_at, created_at, updated_at`
+	error_code, error_detail, last_event_at, expires_at, expires_reminded_at,
+	gate_status, gate_approvals, gate_required, gate_detail, gate_updated_at, gate_sha,
+	closed_at, created_at, updated_at`
 
 func scanProjectPreview(row pgx.Row) (model.ProjectPreview, error) {
 	var p model.ProjectPreview
 	err := row.Scan(&p.ID, &p.SpaceID, &p.ProjectID, &p.Provider, &p.PRNumber, &p.Title,
 		&p.SourceBranch, &p.TargetBranch, &p.Ref, &p.CommitSHA, &p.Status, &p.BuildID, &p.DeploymentID,
 		&p.TargetID, &p.Environment, &p.Namespace, &p.AppName, &p.Host, &p.URL,
-		&p.ErrorCode, &p.ErrorDetail, &p.LastEventAt, &p.ExpiresAt, &p.ClosedAt, &p.CreatedAt, &p.UpdatedAt)
+		&p.ErrorCode, &p.ErrorDetail, &p.LastEventAt, &p.ExpiresAt, &p.ExpiresRemindedAt,
+		&p.GateStatus, &p.GateApprovals, &p.GateRequired, &p.GateDetail, &p.GateUpdatedAt, &p.GateSHA,
+		&p.ClosedAt, &p.CreatedAt, &p.UpdatedAt)
 	return p, mapErr(err)
 }
 
@@ -2172,7 +2185,9 @@ func (p *Postgres) UpsertProjectPreview(ctx context.Context, in model.ProjectPre
 			target_id=EXCLUDED.target_id, environment=EXCLUDED.environment, namespace=EXCLUDED.namespace,
 			app_name=EXCLUDED.app_name, host=EXCLUDED.host, url=EXCLUDED.url,
 			error_code='', error_detail='', last_event_at=EXCLUDED.last_event_at,
-			expires_at=EXCLUDED.expires_at, closed_at=NULL, updated_at=EXCLUDED.updated_at
+			expires_at=EXCLUDED.expires_at, expires_reminded_at=NULL,
+			gate_status='', gate_approvals=0, gate_required=0, gate_detail='', gate_updated_at=NULL, gate_sha='',
+			closed_at=NULL, updated_at=EXCLUDED.updated_at
 		RETURNING `+projectPreviewColumns,
 		in.ID, in.SpaceID, in.ProjectID, in.Provider, in.PRNumber, in.Title, in.SourceBranch,
 		in.TargetBranch, in.Ref, in.CommitSHA, in.Status, in.BuildID, in.DeploymentID, in.TargetID,
@@ -2201,6 +2216,26 @@ func (p *Postgres) UpdateProjectPreviewDeploy(ctx context.Context, id uuid.UUID,
 		WHERE id=$1
 		RETURNING `+projectPreviewColumns,
 		id, status, deploymentID, url, errorCode, errorDetail, at)
+	return scanProjectPreview(row)
+}
+
+func (p *Postgres) UpdateProjectPreviewGate(ctx context.Context, id uuid.UUID, status string, approvals, required int, detail, sha string, at time.Time) (model.ProjectPreview, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE project_preview
+		SET gate_status=$2, gate_approvals=$3, gate_required=$4, gate_detail=$5,
+			gate_sha=$6, gate_updated_at=$7, updated_at=$7
+		WHERE id=$1
+		RETURNING `+projectPreviewColumns,
+		id, status, approvals, required, detail, sha, at)
+	return scanProjectPreview(row)
+}
+
+func (p *Postgres) RenewProjectPreview(ctx context.Context, id uuid.UUID, expiresAt, at time.Time) (model.ProjectPreview, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE project_preview
+		SET expires_at=$2, expires_reminded_at=NULL, updated_at=$3
+		WHERE id=$1 AND status NOT IN ('CLOSED','EXPIRED')
+		RETURNING `+projectPreviewColumns, id, expiresAt, at)
 	return scanProjectPreview(row)
 }
 
@@ -2251,6 +2286,37 @@ func (p *Postgres) ClaimExpiredProjectPreviews(ctx context.Context, now time.Tim
 			FOR UPDATE SKIP LOCKED
 		)
 		RETURNING `+projectPreviewColumns, now, limit)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.ProjectPreview{}
+	for rows.Next() {
+		item, err := scanProjectPreview(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// ClaimExpiringProjectPreviews 原子领取即将到期且未提醒过的活跃预览并标记 expires_reminded_at。
+func (p *Postgres) ClaimExpiringProjectPreviews(ctx context.Context, now, before time.Time, limit int) ([]model.ProjectPreview, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, err := p.pool.Query(ctx, `
+		UPDATE project_preview
+		SET expires_reminded_at=$1, updated_at=$1
+		WHERE id IN (
+			SELECT id FROM project_preview
+			WHERE status IN ('PENDING','DEPLOYING','ACTIVE')
+				AND expires_at > $1 AND expires_at <= $2 AND expires_reminded_at IS NULL
+			ORDER BY expires_at ASC LIMIT $3
+			FOR UPDATE SKIP LOCKED
+		)
+		RETURNING `+projectPreviewColumns, now, before, limit)
 	if err != nil {
 		return nil, mapErr(err)
 	}

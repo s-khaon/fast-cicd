@@ -108,19 +108,40 @@ func (s *Server) webhookStatus(r *http.Request, project model.Project) map[strin
 		url = s.publicBaseURL(r) + path
 	}
 	return map[string]any{
-		"project_id":          project.ID,
-		"enabled":             project.WebhookEnabled,
-		"provider":            provider,
-		"supported":           provider != "",
-		"refs":                refs,
-		"secret_configured":   project.WebhookSecretEnc != "",
-		"path":                path,
-		"url":                 url,
-		"last_triggered_at":   project.WebhookLastTriggeredAt,
-		"last_build_id":       project.WebhookLastBuildID,
-		"preview_enabled":     project.PreviewEnabled,
-		"preview_supported":   provider != "",
-		"preview_ttl_minutes": previewTTLFor(project),
+		"project_id":                 project.ID,
+		"enabled":                    project.WebhookEnabled,
+		"provider":                   provider,
+		"supported":                  provider != "",
+		"refs":                       refs,
+		"secret_configured":          project.WebhookSecretEnc != "",
+		"path":                       path,
+		"url":                        url,
+		"last_triggered_at":          project.WebhookLastTriggeredAt,
+		"last_build_id":              project.WebhookLastBuildID,
+		"preview_enabled":            project.PreviewEnabled,
+		"preview_supported":          provider != "",
+		"preview_ttl_minutes":        previewTTLFor(project),
+		"preview_env":                project.PreviewEnv,
+		"preview_replicas":           project.PreviewReplicas,
+		"preview_cpu_request":        project.PreviewCPURequest,
+		"preview_cpu_limit":          project.PreviewCPULimit,
+		"preview_memory_request":     project.PreviewMemoryRequest,
+		"preview_memory_limit":       project.PreviewMemoryLimit,
+		"pr_gate_enabled":            project.PRGateEnabled,
+		"pr_gate_required_approvals": project.PRGateRequiredApprovals,
+	}
+}
+
+func previewSettingsOf(project model.Project) model.PreviewSettings {
+	return model.PreviewSettings{
+		Env:                   project.PreviewEnv,
+		Replicas:              project.PreviewReplicas,
+		CPURequest:            project.PreviewCPURequest,
+		CPULimit:              project.PreviewCPULimit,
+		MemoryRequest:         project.PreviewMemoryRequest,
+		MemoryLimit:           project.PreviewMemoryLimit,
+		GateEnabled:           project.PRGateEnabled,
+		GateRequiredApprovals: project.PRGateRequiredApprovals,
 	}
 }
 
@@ -142,10 +163,18 @@ func (s *Server) handleGetProjectWebhook(w http.ResponseWriter, r *http.Request)
 }
 
 type updateProjectWebhookRequest struct {
-	Enabled           *bool     `json:"enabled"`
-	Refs              *[]string `json:"refs"`
-	PreviewEnabled    *bool     `json:"preview_enabled"`
-	PreviewTTLMinutes *int      `json:"preview_ttl_minutes"`
+	Enabled                 *bool     `json:"enabled"`
+	Refs                    *[]string `json:"refs"`
+	PreviewEnabled          *bool     `json:"preview_enabled"`
+	PreviewTTLMinutes       *int      `json:"preview_ttl_minutes"`
+	PreviewEnv              *string   `json:"preview_env"`
+	PreviewReplicas         *int      `json:"preview_replicas"`
+	PreviewCPURequest       *string   `json:"preview_cpu_request"`
+	PreviewCPULimit         *string   `json:"preview_cpu_limit"`
+	PreviewMemoryRequest    *string   `json:"preview_memory_request"`
+	PreviewMemoryLimit      *string   `json:"preview_memory_limit"`
+	PRGateEnabled           *bool     `json:"pr_gate_enabled"`
+	PRGateRequiredApprovals *int      `json:"pr_gate_required_approvals"`
 }
 
 func (s *Server) handleUpdateProjectWebhook(w http.ResponseWriter, r *http.Request) {
@@ -214,6 +243,44 @@ func (s *Server) handleUpdateProjectWebhook(w http.ResponseWriter, r *http.Reque
 	if !enabled {
 		previewEnabled = false
 	}
+	settings := previewSettingsOf(project)
+	if req.PreviewEnv != nil {
+		normalized, err := normalizePreviewEnv(*req.PreviewEnv)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, err.Error())
+			return
+		}
+		settings.Env = normalized
+	}
+	if req.PreviewReplicas != nil {
+		settings.Replicas = *req.PreviewReplicas
+	}
+	if req.PreviewCPURequest != nil {
+		settings.CPURequest = *req.PreviewCPURequest
+	}
+	if req.PreviewCPULimit != nil {
+		settings.CPULimit = *req.PreviewCPULimit
+	}
+	if req.PreviewMemoryRequest != nil {
+		settings.MemoryRequest = *req.PreviewMemoryRequest
+	}
+	if req.PreviewMemoryLimit != nil {
+		settings.MemoryLimit = *req.PreviewMemoryLimit
+	}
+	if req.PRGateEnabled != nil {
+		settings.GateEnabled = *req.PRGateEnabled
+	}
+	if req.PRGateRequiredApprovals != nil {
+		settings.GateRequiredApprovals = *req.PRGateRequiredApprovals
+	}
+	if err := validatePreviewResource(&settings); err != nil {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, err.Error())
+		return
+	}
+	if settings.GateEnabled && previewEnabled && webhookProvider(project) == "" {
+		writeError(w, r, http.StatusBadRequest, "WEBHOOK_UNSUPPORTED", "PR 审批门禁只支持 GitHub 与自建 GitLab 项目")
+		return
+	}
 	var secretEnc *string
 	secretPlain := ""
 	if enabled && project.WebhookSecretEnc == "" {
@@ -236,8 +303,8 @@ func (s *Server) handleUpdateProjectWebhook(w http.ResponseWriter, r *http.Reque
 		s.writeStoreError(w, r, err)
 		return
 	}
-	if previewEnabled != project.PreviewEnabled || previewTTL != project.PreviewTTLMinutes {
-		updated, err = s.store.UpdateProjectPreview(r.Context(), sid, pid, previewEnabled, previewTTL)
+	if previewEnabled != project.PreviewEnabled || previewTTL != project.PreviewTTLMinutes || settings != previewSettingsOf(project) {
+		updated, err = s.store.UpdateProjectPreview(r.Context(), sid, pid, previewEnabled, previewTTL, settings)
 		if err != nil {
 			s.writeStoreError(w, r, err)
 			return
@@ -322,7 +389,7 @@ func (s *Server) handleDeleteProjectWebhook(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if updated.PreviewEnabled {
-		if previewUpdated, previewErr := s.store.UpdateProjectPreview(r.Context(), sid, pid, false, previewTTLFor(updated)); previewErr == nil {
+		if previewUpdated, previewErr := s.store.UpdateProjectPreview(r.Context(), sid, pid, false, previewTTLFor(updated), previewSettingsOf(updated)); previewErr == nil {
 			updated = previewUpdated
 		}
 	}
@@ -550,6 +617,44 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if eventName == "pull_request_review" {
+		var payload struct {
+			Action string `json:"action"`
+			Review struct {
+				State string `json:"state"`
+			} `json:"review"`
+			Number     int `json:"number"`
+			Repository struct {
+				FullName string `json:"full_name"`
+			} `json:"repository"`
+			PullRequest struct {
+				Number int `json:"number"`
+				Head   struct {
+					SHA string `json:"sha"`
+				} `json:"head"`
+			} `json:"pull_request"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "Webhook 事件不是合法 JSON")
+			return
+		}
+		number := payload.Number
+		if number <= 0 {
+			number = payload.PullRequest.Number
+		}
+		action := strings.ToLower(strings.TrimSpace(payload.Action))
+		if action != "submitted" && action != "dismissed" && action != "edited" {
+			s.finishWebhookIgnored(w, "review_action_ignored")
+			return
+		}
+		preview, ok := s.refreshPreviewGateFromWebhook(r.Context(), project, number, payload.Repository.FullName, payload.PullRequest.Head.SHA)
+		if !ok {
+			s.finishWebhookIgnored(w, "gate_ignored")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "gate_refreshed", "preview": preview})
+		return
+	}
 	if eventName != "push" {
 		s.finishWebhookIgnored(w, "event_not_supported")
 		return
@@ -602,6 +707,16 @@ func (s *Server) handleGitLabWebhook(w http.ResponseWriter, r *http.Request) {
 			} `json:"project"`
 		}
 		if !readWebhookJSON(w, r, &payload) {
+			return
+		}
+		action := strings.ToLower(strings.TrimSpace(payload.ObjectAttributes.Action))
+		if action == "approved" || action == "unapproved" || action == "approval" {
+			preview, ok := s.refreshPreviewGateFromWebhook(r.Context(), project, payload.ObjectAttributes.IID, payload.Project.PathWithNamespace, payload.ObjectAttributes.LastCommit.ID)
+			if !ok {
+				s.finishWebhookIgnored(w, "gate_ignored")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"status": "gate_refreshed", "preview": preview})
 			return
 		}
 		s.processPreviewWebhook(w, r, project, previewWebhookEvent{

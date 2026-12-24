@@ -405,6 +405,8 @@ func (s *Server) Handler() http.Handler {
 				r.With(s.requirePermission(authz.DeploymentConfirm, "deployment.approval.execute")).Post("/projects/{pid}/approvals/{aid}/execute", s.handleExecuteApproval)
 				r.With(s.requirePermission(authz.ProjectRead, "project.previews.read")).Get("/projects/{pid}/previews", s.handleListProjectPreviews)
 				r.With(s.requirePermission(authz.ProjectUpdate, "project.previews.close")).Post("/projects/{pid}/previews/{prid}/close", s.handleCloseProjectPreview)
+				r.With(s.requirePermission(authz.ProjectUpdate, "project.previews.renew")).Post("/projects/{pid}/previews/{prid}/renew", s.handleRenewProjectPreview)
+				r.With(s.requirePermission(authz.ProjectUpdate, "project.previews.gate")).Post("/projects/{pid}/previews/{prid}/gate/refresh", s.handleRefreshProjectPreviewGate)
 				r.With(s.requirePermission(authz.ProjectRead, "project.webhook.read")).Get("/projects/{pid}/webhook", s.handleGetProjectWebhook)
 				r.With(s.requirePermission(authz.ProjectUpdate, "project.webhook.update")).Put("/projects/{pid}/webhook", s.handleUpdateProjectWebhook)
 				r.With(s.requirePermission(authz.ProjectUpdate, "project.webhook.rotate")).Post("/projects/{pid}/webhook/rotate", s.handleRotateProjectWebhook)

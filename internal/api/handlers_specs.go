@@ -263,6 +263,9 @@ func (s *Server) generateSpec(ctx context.Context, project model.Project, build 
 	spec.SchemaVersion = appspec.SchemaVersion
 	// 应用名由项目决定，AI 与用户都不能改写；部署与回滚按项目归属同一工作负载。
 	spec.App.Name = projectAppName(project)
+	if strings.HasPrefix(environment, "preview-pr-") {
+		applyPreviewOverrides(project, &spec)
+	}
 
 	allowedDigests, err := s.projectDigests(ctx, project.ID, artifact)
 	if err != nil {

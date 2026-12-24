@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 
 	"github.com/fast-cicd/fast-cicd/internal/appspec"
 	"github.com/fast-cicd/fast-cicd/internal/model"
+	"github.com/fast-cicd/fast-cicd/internal/notify"
 	"github.com/fast-cicd/fast-cicd/internal/store"
 )
 
@@ -22,7 +25,143 @@ const (
 	defaultPreviewTTLMinutes = 1440
 	minPreviewTTLMinutes     = 15
 	maxPreviewTTLMinutes     = 10080
+	maxPreviewEnvVars        = 50
+	maxPreviewEnvValue       = 2048
+	maxPreviewEnvBytes       = 16384
+	maxPreviewReplicas       = 10
+	maxPRGateApprovals       = 10
+	// previewExpiryReminderLead 是预览到期提醒提前量。
+	previewExpiryReminderLead = 30 * time.Minute
+	// previewGateContext 是写入代码托管平台的提交状态名称。
+	previewGateContext = "fast-cicd/preview"
 )
+
+var (
+	previewEnvKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	previewCPUPattern    = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?m?$`)
+	previewMemPattern    = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?$`)
+)
+
+// normalizePreviewEnv 规范化预览环境变量文本（每行 KEY=VALUE），拒绝非法键名与重复键。
+func normalizePreviewEnv(raw string) (string, error) {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	raw = strings.ReplaceAll(raw, "\r", "\n")
+	lines := strings.Split(raw, "\n")
+	out := make([]string, 0, len(lines))
+	seen := map[string]bool{}
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		idx := strings.Index(line, "=")
+		if idx <= 0 {
+			return "", fmt.Errorf("预览环境变量格式应为 KEY=VALUE：%s", line)
+		}
+		key := strings.TrimSpace(line[:idx])
+		value := strings.TrimSpace(line[idx+1:])
+		if !previewEnvKeyPattern.MatchString(key) {
+			return "", fmt.Errorf("预览环境变量名非法：%s", key)
+		}
+		if len(value) > maxPreviewEnvValue {
+			return "", fmt.Errorf("预览环境变量 %s 的值不能超过 %d 字节", key, maxPreviewEnvValue)
+		}
+		if seen[key] {
+			return "", fmt.Errorf("预览环境变量重复：%s", key)
+		}
+		seen[key] = true
+		out = append(out, key+"="+value)
+		if len(out) > maxPreviewEnvVars {
+			return "", fmt.Errorf("预览环境变量最多 %d 个", maxPreviewEnvVars)
+		}
+	}
+	normalized := strings.Join(out, "\n")
+	if len(normalized) > maxPreviewEnvBytes {
+		return "", fmt.Errorf("预览环境变量总大小不能超过 %d 字节", maxPreviewEnvBytes)
+	}
+	return normalized, nil
+}
+
+// previewEnvVars 把规范化后的预览环境变量转换为 AppSpec 环境变量（按 key 排序保证稳定）。
+func previewEnvVars(raw string) []appspec.EnvVar {
+	keys := []string{}
+	values := map[string]string{}
+	for _, line := range strings.Split(raw, "\n") {
+		idx := strings.Index(line, "=")
+		if idx <= 0 {
+			continue
+		}
+		key := line[:idx]
+		keys = append(keys, key)
+		values[key] = line[idx+1:]
+	}
+	sort.Strings(keys)
+	out := make([]appspec.EnvVar, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, appspec.EnvVar{Name: key, Value: values[key]})
+	}
+	return out
+}
+
+// applyPreviewOverrides 把项目级预览配置覆盖到生成的预览 AppSpec 上。
+func applyPreviewOverrides(project model.Project, spec *appspec.AppSpec) {
+	if project.PreviewReplicas > 0 {
+		spec.Replicas = project.PreviewReplicas
+	}
+	if project.PreviewCPURequest != "" {
+		spec.Resources.Requests.CPU = project.PreviewCPURequest
+	}
+	if project.PreviewCPULimit != "" {
+		spec.Resources.Limits.CPU = project.PreviewCPULimit
+	}
+	if project.PreviewMemoryRequest != "" {
+		spec.Resources.Requests.Memory = project.PreviewMemoryRequest
+	}
+	if project.PreviewMemoryLimit != "" {
+		spec.Resources.Limits.Memory = project.PreviewMemoryLimit
+	}
+	for _, env := range previewEnvVars(project.PreviewEnv) {
+		replaced := false
+		for i := range spec.Env {
+			if spec.Env[i].Name == env.Name {
+				spec.Env[i].Value = env.Value
+				spec.Env[i].SecretRef = nil
+				spec.Env[i].ConfigMapRef = nil
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			spec.Env = append(spec.Env, env)
+		}
+	}
+}
+
+func validatePreviewResource(settings *model.PreviewSettings) error {
+	if settings.Replicas < 0 || settings.Replicas > maxPreviewReplicas {
+		return fmt.Errorf("preview_replicas 必须在 0-%d 之间", maxPreviewReplicas)
+	}
+	settings.CPURequest = strings.TrimSpace(settings.CPURequest)
+	settings.CPULimit = strings.TrimSpace(settings.CPULimit)
+	settings.MemoryRequest = strings.TrimSpace(settings.MemoryRequest)
+	settings.MemoryLimit = strings.TrimSpace(settings.MemoryLimit)
+	if settings.CPURequest != "" && !previewCPUPattern.MatchString(settings.CPURequest) {
+		return errors.New("preview_cpu_request 格式非法（如 100m / 1）")
+	}
+	if settings.CPULimit != "" && !previewCPUPattern.MatchString(settings.CPULimit) {
+		return errors.New("preview_cpu_limit 格式非法（如 500m / 2）")
+	}
+	if settings.MemoryRequest != "" && !previewMemPattern.MatchString(settings.MemoryRequest) {
+		return errors.New("preview_memory_request 格式非法（如 128Mi）")
+	}
+	if settings.MemoryLimit != "" && !previewMemPattern.MatchString(settings.MemoryLimit) {
+		return errors.New("preview_memory_limit 格式非法（如 512Mi）")
+	}
+	if settings.GateRequiredApprovals < 0 || settings.GateRequiredApprovals > maxPRGateApprovals {
+		return fmt.Errorf("pr_gate_required_approvals 必须在 0-%d 之间", maxPRGateApprovals)
+	}
+	return nil
+}
 
 func normalizePreviewTTL(minutes int) (int, bool) {
 	if minutes == 0 {
@@ -193,6 +332,7 @@ func (s *Server) processPreviewWebhook(w http.ResponseWriter, r *http.Request, p
 		s.writeStoreError(w, r, err)
 		return
 	}
+	preview = s.refreshPreviewGate(ctx, project, preview, ev.CommitSHA)
 	if reused {
 		switch created.Status {
 		case model.BuildSucceeded:
@@ -261,6 +401,9 @@ func (s *Server) closePreview(ctx context.Context, preview model.ProjectPreview,
 	if err != nil {
 		return model.ProjectPreview{}, err
 	}
+	if project, loadErr := s.store.GetProject(ctx, preview.SpaceID, preview.ProjectID); loadErr == nil && project.PRGateEnabled {
+		updated = s.refreshPreviewGate(ctx, project, updated)
+	}
 	action := "preview.close"
 	if status == model.PreviewExpired {
 		action = "preview.expire"
@@ -300,10 +443,12 @@ func (s *Server) cleanupPreviewResources(ctx context.Context, preview model.Proj
 	return cluster.DeleteManifest(runCtx, dep.Namespace, []byte(dep.ManifestYAML))
 }
 
-// StartPreviewExpiryScheduler 每分钟扫描到期未关闭的 PR/MR 预览环境并清理集群资源。
+// StartPreviewExpiryScheduler 每分钟扫描到期未关闭的 PR/MR 预览环境：
+// 先清理已到期资源，再向即将到期的预览发送一次提醒。
 func (s *Server) StartPreviewExpiryScheduler(ctx context.Context) {
 	go func() {
 		s.expirePreviews(ctx)
+		s.remindExpiringPreviews(ctx)
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 		for {
@@ -312,9 +457,46 @@ func (s *Server) StartPreviewExpiryScheduler(ctx context.Context) {
 				return
 			case <-ticker.C:
 				s.expirePreviews(ctx)
+				s.remindExpiringPreviews(ctx)
 			}
 		}
 	}()
+}
+
+// remindExpiringPreviews 对 30 分钟内到期且尚未提醒过的预览发送到期通知。
+func (s *Server) remindExpiringPreviews(ctx context.Context) []model.ProjectPreview {
+	now := s.now()
+	items, err := s.store.ClaimExpiringProjectPreviews(ctx, now, now.Add(previewExpiryReminderLead), 20)
+	if err != nil {
+		if s.log != nil {
+			s.log.Warn("preview expiry reminder scan failed", "error", err)
+		}
+		return nil
+	}
+	for _, preview := range items {
+		project, err := s.store.GetProject(ctx, preview.SpaceID, preview.ProjectID)
+		if err != nil {
+			continue
+		}
+		s.notifyPreviewExpiring(project, preview)
+		s.auditContext(ctx, nil, &preview.SpaceID, "preview.remind", "project_preview", preview.ID.String(), "SUCCESS")
+	}
+	return items
+}
+
+func (s *Server) notifyPreviewExpiring(project model.Project, preview model.ProjectPreview) {
+	lines := []string{
+		"PR/MR：#" + fmt.Sprint(preview.PRNumber),
+		"标题：" + fallbackText(preview.Title, "—"),
+		"环境：" + fallbackText(preview.Environment, "—"),
+		"访问地址：" + fallbackText(preview.Host, "—"),
+		"到期时间：" + preview.ExpiresAt.Format(time.RFC3339),
+	}
+	msg := notify.Message{Title: "预览环境即将到期", Lines: lines}
+	if base := s.publicBase(context.Background()); base != "" {
+		msg.URL = base + "/#/projects/" + project.ID.String()
+	}
+	s.dispatchNotification(preview.SpaceID, preview.ProjectID, model.NotifyEventPreviewExpiring, msg)
 }
 
 func (s *Server) expirePreviews(ctx context.Context) []model.ProjectPreview {
@@ -467,12 +649,16 @@ func (s *Server) runPreviewDeploy(parent context.Context, preview model.ProjectP
 			}
 			return
 		}
+		s.refreshPreviewGate(runCtx, project, updated)
 		s.auditContext(runCtx, nil, &preview.SpaceID, "preview.active", "project_preview", updated.ID.String(), "SUCCESS")
 		return
 	}
 	code := firstNonEmptyString(latest.ErrorCode, "DEPLOY_FAILED")
 	detail := firstNonEmptyString(latest.ErrorDetail, "预览部署未成功")
-	_, _ = s.store.UpdateProjectPreviewDeploy(runCtx, preview.ID, model.PreviewFailed, &deployment.ID, "", code, detail, s.now())
+	updated, updateErr := s.store.UpdateProjectPreviewDeploy(runCtx, preview.ID, model.PreviewFailed, &deployment.ID, "", code, detail, s.now())
+	if updateErr == nil {
+		s.refreshPreviewGate(runCtx, project, updated)
+	}
 	s.auditContext(runCtx, nil, &preview.SpaceID, "preview.deploy", "project_preview", preview.ID.String(), "FAILURE")
 }
 
@@ -518,22 +704,8 @@ func (s *Server) handleCloseProjectPreview(w http.ResponseWriter, r *http.Reques
 		s.writeStoreError(w, r, err)
 		return
 	}
-	items, err := s.store.ListProjectPreviews(r.Context(), sid, pid, 100)
-	if err != nil {
-		s.writeStoreError(w, r, err)
-		return
-	}
-	var preview model.ProjectPreview
-	found := false
-	for _, item := range items {
-		if item.ID == prid {
-			preview = item
-			found = true
-			break
-		}
-	}
-	if !found {
-		writeError(w, r, http.StatusNotFound, CodeNotFound, "预览环境不存在")
+	preview, ok := s.findProjectPreview(w, r, sid, pid, prid)
+	if !ok {
 		return
 	}
 	if preview.Status == model.PreviewClosed || preview.Status == model.PreviewExpired {
@@ -546,4 +718,118 @@ func (s *Server) handleCloseProjectPreview(w http.ResponseWriter, r *http.Reques
 		payload["warning"] = "预览资源清理失败：" + cleanupErr.Error()
 	}
 	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) findProjectPreview(w http.ResponseWriter, r *http.Request, sid, pid, prid uuid.UUID) (model.ProjectPreview, bool) {
+	items, err := s.store.ListProjectPreviews(r.Context(), sid, pid, 100)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return model.ProjectPreview{}, false
+	}
+	for _, item := range items {
+		if item.ID == prid {
+			return item, true
+		}
+	}
+	writeError(w, r, http.StatusNotFound, CodeNotFound, "预览环境不存在")
+	return model.ProjectPreview{}, false
+}
+
+type renewProjectPreviewRequest struct {
+	ExtendMinutes *int `json:"extend_minutes"`
+}
+
+// handleRenewProjectPreview 手动续期预览环境：在现有到期时间上延长，清空提醒标记。
+func (s *Server) handleRenewProjectPreview(w http.ResponseWriter, r *http.Request) {
+	sid, ok := pathUUID(w, r, "sid", "资源不存在")
+	if !ok {
+		return
+	}
+	pid, ok := pathUUID(w, r, "pid", "资源不存在")
+	if !ok {
+		return
+	}
+	prid, ok := pathUUID(w, r, "prid", "资源不存在")
+	if !ok {
+		return
+	}
+	project, err := s.store.GetProject(r.Context(), sid, pid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	var req renewProjectPreviewRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	extend := previewTTLFor(project)
+	if req.ExtendMinutes != nil {
+		normalized, valid := normalizePreviewTTL(*req.ExtendMinutes)
+		if !valid || *req.ExtendMinutes == 0 {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "extend_minutes 必须在 15-10080 之间")
+			return
+		}
+		extend = normalized
+	}
+	preview, ok := s.findProjectPreview(w, r, sid, pid, prid)
+	if !ok {
+		return
+	}
+	if preview.Status == model.PreviewClosed || preview.Status == model.PreviewExpired {
+		writeError(w, r, http.StatusBadRequest, "PREVIEW_CLOSED", "已关闭或过期的预览环境不能续期")
+		return
+	}
+	now := s.now()
+	base := preview.ExpiresAt
+	if base.Before(now) {
+		base = now
+	}
+	newExpiry := base.Add(time.Duration(extend) * time.Minute)
+	maxExpiry := now.Add(maxPreviewTTLMinutes * time.Minute)
+	if newExpiry.After(maxExpiry) {
+		newExpiry = maxExpiry
+	}
+	if !newExpiry.After(preview.ExpiresAt) {
+		writeError(w, r, http.StatusBadRequest, "PREVIEW_TTL_MAX", fmt.Sprintf("续期后有效期不能超过最大 TTL（%d 分钟）", maxPreviewTTLMinutes))
+		return
+	}
+	updated, err := s.store.RenewProjectPreview(r.Context(), preview.ID, newExpiry, now)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	s.audit(r, &sid, "preview.renew", "project_preview", preview.ID.String(), "SUCCESS")
+	writeJSON(w, http.StatusOK, map[string]any{"preview": updated})
+}
+
+// handleRefreshProjectPreviewGate 手动重新计算 PR/MR 审批门禁并写入提交状态。
+func (s *Server) handleRefreshProjectPreviewGate(w http.ResponseWriter, r *http.Request) {
+	sid, ok := pathUUID(w, r, "sid", "资源不存在")
+	if !ok {
+		return
+	}
+	pid, ok := pathUUID(w, r, "pid", "资源不存在")
+	if !ok {
+		return
+	}
+	prid, ok := pathUUID(w, r, "prid", "资源不存在")
+	if !ok {
+		return
+	}
+	project, err := s.store.GetProject(r.Context(), sid, pid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	if !project.PRGateEnabled {
+		writeError(w, r, http.StatusBadRequest, "PR_GATE_DISABLED", "项目未启用 PR 审批门禁")
+		return
+	}
+	preview, ok := s.findProjectPreview(w, r, sid, pid, prid)
+	if !ok {
+		return
+	}
+	updated := s.refreshPreviewGate(r.Context(), project, preview)
+	s.audit(r, &sid, "preview.gate.refresh", "project_preview", preview.ID.String(), "SUCCESS")
+	writeJSON(w, http.StatusOK, map[string]any{"preview": updated})
 }

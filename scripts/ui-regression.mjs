@@ -263,6 +263,142 @@ try {
   await page.waitForFunction(() => !document.querySelector("#page")?.textContent.includes("UI回归规则"));
   assert.equal(await overflowX(page), 0, "项目设置自动发布规则不应横向溢出");
 
+  // 阶段 2：PR 预览配置、门禁刷新与手动续期（全部通过路由 mock，不修改真实项目配置）。
+  const stage2Sid = await page.evaluate(() => state.space && state.space.id);
+  const stage2Original = await page.evaluate(async ({ sid, pid }) => {
+    const [detailRes, webhookRes, projectsRes] = await Promise.all([
+      fetch(`/api/v1/spaces/${encodeURIComponent(sid)}/projects/${encodeURIComponent(pid)}`),
+      fetch(`/api/v1/spaces/${encodeURIComponent(sid)}/projects/${encodeURIComponent(pid)}/webhook`),
+      fetch(`/api/v1/spaces/${encodeURIComponent(sid)}/projects`),
+    ]);
+    return {
+      detail: await detailRes.json(),
+      webhook: (await webhookRes.json()).webhook || {},
+      projects: await projectsRes.json(),
+    };
+  }, { sid: stage2Sid, pid: ruleProjectId });
+  assert.ok(stage2Original.detail && stage2Original.detail.project, "需要项目详情来验证预览增强 UI");
+  const stage2Detail = stage2Original.detail;
+  stage2Detail.project.preview_enabled = true;
+  stage2Detail.project.preview_ttl_minutes = 60;
+  stage2Detail.project.preview_env = "OLD=1";
+  stage2Detail.project.preview_replicas = 0;
+  stage2Detail.project.pr_gate_enabled = true;
+  stage2Detail.project.pr_gate_required_approvals = 2;
+  const stage2Projects = stage2Original.projects;
+  for (const item of stage2Projects.items || []) {
+    if (item.id === ruleProjectId) Object.assign(item, stage2Detail.project);
+  }
+  const stage2Webhook = {
+    ...stage2Original.webhook, enabled: true, supported: true, preview_supported: true,
+    refs: [], preview_enabled: true, preview_ttl_minutes: 60, preview_env: "OLD=1",
+    preview_replicas: 0, preview_cpu_request: "", preview_cpu_limit: "",
+    preview_memory_request: "", preview_memory_limit: "",
+    pr_gate_enabled: false, pr_gate_required_approvals: 0,
+  };
+  const previewId = "11111111-1111-4111-8111-111111111111";
+  let previewItem = {
+    id: previewId, space_id: stage2Sid, project_id: ruleProjectId, provider: "gitlab", pr_number: 88,
+    title: "UI 预览增强", source_branch: "feature/ui", target_branch: "main", status: "ACTIVE",
+    build_id: null, deployment_id: null, host: "pr-88.preview.example.com", url: "https://pr-88.preview.example.com/",
+    expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+    gate_status: "PENDING", gate_approvals: 1, gate_required: 2, gate_detail: "等待审批 1/2",
+  };
+  const projectsPattern = `**/api/v1/spaces/${stage2Sid}/projects`;
+  const detailPattern = `**/api/v1/spaces/${stage2Sid}/projects/${ruleProjectId}`;
+  const webhookPattern = `**/api/v1/spaces/${stage2Sid}/projects/${ruleProjectId}/webhook`;
+  const previewsPattern = `**/api/v1/spaces/${stage2Sid}/projects/${ruleProjectId}/previews*`;
+  const renewPattern = `**/api/v1/spaces/${stage2Sid}/projects/${ruleProjectId}/previews/${previewId}/renew`;
+  const gatePattern = `**/api/v1/spaces/${stage2Sid}/projects/${ruleProjectId}/previews/${previewId}/gate/refresh`;
+  let stage2SavedWebhook = null;
+  await page.route(projectsPattern, async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(stage2Projects) });
+  });
+  await page.route(detailPattern, async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(stage2Detail) });
+  });
+  await page.route(webhookPattern, async (route) => {
+    if (route.request().method() === "GET") {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ webhook: stage2Webhook }) });
+      return;
+    }
+    if (route.request().method() === "PUT") {
+      stage2SavedWebhook = route.request().postDataJSON();
+      Object.assign(stage2Webhook, stage2SavedWebhook);
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ webhook: stage2Webhook, project: stage2Detail.project }) });
+      return;
+    }
+    return route.continue();
+  });
+  await page.route(previewsPattern, async (route) => {
+    if (route.request().method() === "GET") {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [previewItem] }) });
+      return;
+    }
+    return route.continue();
+  });
+  await page.route(renewPattern, async (route) => {
+    const body = route.request().postDataJSON();
+    previewItem = { ...previewItem, expires_at: new Date(Date.now() + (Number(body.extend_minutes) + 24 * 60) * 60 * 1000).toISOString() };
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ preview: previewItem }) });
+  });
+  await page.route(gatePattern, async (route) => {
+    previewItem = { ...previewItem, gate_status: "SUCCESS", gate_approvals: 2, gate_required: 2, gate_detail: "预览已就绪，审批 2/2" };
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ preview: previewItem }) });
+  });
+
+  await page.goto(`${BASE_URL}/#/projects/${ruleProjectId}/settings`, { waitUntil: "domcontentloaded" });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForSelector("#app-panel:not([hidden])");
+  await page.waitForFunction(() => document.querySelector("#page")?.textContent.includes("预览环境变量"));
+  const webhookForm2 = page.locator("[data-form='project-webhook']");
+  assert.equal(await webhookForm2.locator("[name='preview_env']").inputValue(), "OLD=1");
+  await webhookForm2.locator("[name='preview_env']").fill("UI_RULE=1\nFEATURE_X=yes");
+  await webhookForm2.locator("[name='preview_replicas']").fill("2");
+  await webhookForm2.locator("[name='preview_cpu_request']").fill("100m");
+  await webhookForm2.locator("[name='preview_memory_limit']").fill("256Mi");
+  await webhookForm2.locator("[name='pr_gate_enabled']").check();
+  await webhookForm2.locator("[name='pr_gate_required_approvals']").fill("2");
+  const [saveWebhookResp] = await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith(`/projects/${ruleProjectId}/webhook`) && r.request().method() === "PUT"),
+    webhookForm2.locator("button[type='submit']").click(),
+  ]);
+  assert.equal(saveWebhookResp.status(), 200);
+  assert.equal(stage2SavedWebhook.preview_env, "UI_RULE=1\nFEATURE_X=yes");
+  assert.equal(stage2SavedWebhook.preview_replicas, 2);
+  assert.equal(stage2SavedWebhook.preview_cpu_request, "100m");
+  assert.equal(stage2SavedWebhook.preview_memory_limit, "256Mi");
+  assert.equal(stage2SavedWebhook.pr_gate_enabled, true);
+  assert.equal(stage2SavedWebhook.pr_gate_required_approvals, 2);
+  await page.waitForFunction(() => document.querySelector("[data-form='project-webhook'] [name='preview_env']")?.value.includes("FEATURE_X=yes"));
+
+  await page.goto(`${BASE_URL}/#/projects/${ruleProjectId}/deployments`, { waitUntil: "domcontentloaded" });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForSelector("#app-panel:not([hidden])");
+  await page.waitForFunction(() => document.querySelector("#page")?.textContent.includes("UI 预览增强"));
+  assert.match(await page.locator("#page").textContent(), /门禁/);
+  assert.match(await page.locator("#page").textContent(), /等待中/);
+  assert.match(await page.locator("#page").textContent(), /审批 1\/2/);
+  await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith(`/gate/refresh`) && r.request().method() === "POST"),
+    page.locator("[data-action='preview-gate-refresh']").click(),
+  ]);
+  await page.waitForFunction(() => document.querySelector("#page")?.textContent.includes("已通过"));
+  await page.locator("[data-action='preview-renew']").click();
+  await page.waitForSelector("#preview-renew-form");
+  assert.equal(await page.locator("#preview-renew-form [name='extend_minutes']").inputValue(), "60");
+  await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith(`/renew`) && r.request().method() === "POST"),
+    page.locator("button[type='submit'][form='preview-renew-form']").click(),
+  ]);
+  await page.waitForFunction(() => document.body.textContent.includes("预览环境已续期"));
+  assert.equal(await overflowX(page), 0, "项目设置预览增强与预览列表不应横向溢出");
+  for (const pattern of [projectsPattern, detailPattern, webhookPattern, previewsPattern, renewPattern, gatePattern]) {
+    await page.unroute(pattern);
+  }
+
   // 移动端：390px 下核心页面无横向溢出，菜单可开合。
   const mobile = await browser.newContext({
     viewport: { width: 390, height: 844 },
@@ -386,7 +522,7 @@ try {
   await mpage.waitForFunction((n) => document.querySelectorAll("[data-env-row]").length === n, rowsBefore);
 
   assert.deepEqual(errors, [], `存在控制台或页面错误：\n${errors.join("\n")}`);
-  console.log("UI regression passed: audit/credentials/builds pagination, deployment status states, auto deploy rules, overflow, mobile menu, wizard env state, help popover");
+  console.log("UI regression passed: audit/credentials/builds pagination, deployment status states, auto deploy rules, PR preview gate/renew/config, overflow, mobile menu, wizard env state, help popover");
 } finally {
   await browser.close();
 }

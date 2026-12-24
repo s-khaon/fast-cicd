@@ -112,6 +112,12 @@ type TagLister interface {
 	ListTags(ctx context.Context) ([]string, error)
 }
 
+// PullRequestGateProvider 是可选能力：读取 PR/MR 审批数并写入提交状态，用于 PR 审批门禁。
+type PullRequestGateProvider interface {
+	PullRequestApprovalCount(ctx context.Context, number int) (int, error)
+	SetCommitStatus(ctx context.Context, sha, state, context, description, targetURL string) error
+}
+
 func isDockerfileName(name string) bool {
 	return name == "Dockerfile" || strings.HasPrefix(name, "Dockerfile.") || strings.HasSuffix(name, ".Dockerfile")
 }

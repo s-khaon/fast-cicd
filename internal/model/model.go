@@ -246,9 +246,37 @@ type ProjectPreview struct {
 	ErrorDetail  string     `json:"error_detail,omitempty"`
 	LastEventAt  time.Time  `json:"last_event_at"`
 	ExpiresAt    time.Time  `json:"expires_at"`
-	ClosedAt     *time.Time `json:"closed_at,omitempty"`
-	CreatedAt    time.Time  `json:"created_at"`
-	UpdatedAt    time.Time  `json:"updated_at"`
+	// ExpiresRemindedAt 记录到期提醒已发送时间，避免重复提醒；续期后清空。
+	ExpiresRemindedAt *time.Time `json:"expires_reminded_at,omitempty"`
+	// Gate* 是 PR 审批门禁状态：预览部署成功且达到必需审批人数后为 SUCCESS。
+	GateStatus    string     `json:"gate_status,omitempty"`
+	GateApprovals int        `json:"gate_approvals"`
+	GateRequired  int        `json:"gate_required"`
+	GateDetail    string     `json:"gate_detail,omitempty"`
+	GateUpdatedAt *time.Time `json:"gate_updated_at,omitempty"`
+	GateSHA       string     `json:"gate_sha,omitempty"`
+	ClosedAt      *time.Time `json:"closed_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+// PR/MR 审批门禁状态。
+const (
+	PreviewGatePending = "PENDING"
+	PreviewGateSuccess = "SUCCESS"
+	PreviewGateFailure = "FAILURE"
+)
+
+// PreviewSettings 是项目级 PR/MR 预览环境增强配置。
+type PreviewSettings struct {
+	Env                   string
+	Replicas              int
+	CPURequest            string
+	CPULimit              string
+	MemoryRequest         string
+	MemoryLimit           string
+	GateEnabled           bool
+	GateRequiredApprovals int
 }
 
 // StateTransition 对应 state_transition 表（方案 2.1：禁止原地改状态）。
@@ -344,6 +372,16 @@ type Project struct {
 	// Preview* 是 PR/MR 临时预览环境配置：默认关闭，TTL 默认 1440 分钟（15-10080）。
 	PreviewEnabled    bool `json:"preview_enabled"`
 	PreviewTTLMinutes int  `json:"preview_ttl_minutes"`
+	// PreviewEnv 是注入预览容器的 KEY=VALUE 行；Preview 资源字段为空/0 表示沿用生成结果。
+	PreviewEnv           string `json:"preview_env"`
+	PreviewReplicas      int    `json:"preview_replicas"`
+	PreviewCPURequest    string `json:"preview_cpu_request"`
+	PreviewCPULimit      string `json:"preview_cpu_limit"`
+	PreviewMemoryRequest string `json:"preview_memory_request"`
+	PreviewMemoryLimit   string `json:"preview_memory_limit"`
+	// PRGateEnabled 开启后，预览与审批数会写入代码托管平台的 fast-cicd/preview 提交状态。
+	PRGateEnabled           bool `json:"pr_gate_enabled"`
+	PRGateRequiredApprovals int  `json:"pr_gate_required_approvals"`
 	// DeployWindow* 是项目级「定时发布窗口」：窗口内自动发布最近一次成功构建的镜像。
 	// Start/End 是 HH:MM；Start > End 表示跨午夜窗口；Days 是 0-6 逗号列表（0=周日），空表示每天；
 	// TZ 是 IANA 时区名，空表示服务器本地时区；LastRun 记录窗口触发权被抢占的时间。
@@ -750,6 +788,7 @@ const (
 	NotifyEventApprovalApprove  = "approval.approved"
 	NotifyEventApprovalReject   = "approval.rejected"
 	NotifyEventApprovalExpired  = "approval.expired"
+	NotifyEventPreviewExpiring  = "preview.expiring"
 )
 
 // NotifyEvents 是全部支持订阅的事件（顺序稳定，供前端渲染）。
@@ -763,6 +802,7 @@ var NotifyEvents = []string{
 	NotifyEventApprovalApprove,
 	NotifyEventApprovalReject,
 	NotifyEventApprovalExpired,
+	NotifyEventPreviewExpiring,
 }
 
 // 通知发送结果。

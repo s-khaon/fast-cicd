@@ -202,15 +202,19 @@ type Store interface {
 	ClaimPromotionApprovalReminders(ctx context.Context, now time.Time) ([]model.PromotionApproval, error)
 
 	// PR/MR 预览环境：配置在 project.preview_*，预览记录保存构建/部署/清理状态。
-	UpdateProjectPreview(ctx context.Context, spaceID, projectID uuid.UUID, enabled bool, ttlMinutes int) (model.Project, error)
+	UpdateProjectPreview(ctx context.Context, spaceID, projectID uuid.UUID, enabled bool, ttlMinutes int, settings model.PreviewSettings) (model.Project, error)
 	UpsertProjectPreview(ctx context.Context, p model.ProjectPreview) (model.ProjectPreview, error)
 	GetProjectPreviewByNumber(ctx context.Context, projectID uuid.UUID, prNumber int) (model.ProjectPreview, error)
 	GetProjectPreviewByBuild(ctx context.Context, buildID uuid.UUID) (model.ProjectPreview, error)
 	UpdateProjectPreviewDeploy(ctx context.Context, id uuid.UUID, status string, deploymentID *uuid.UUID, url, errorCode, errorDetail string, at time.Time) (model.ProjectPreview, error)
+	UpdateProjectPreviewGate(ctx context.Context, id uuid.UUID, status string, approvals, required int, detail, sha string, at time.Time) (model.ProjectPreview, error)
+	RenewProjectPreview(ctx context.Context, id uuid.UUID, expiresAt, at time.Time) (model.ProjectPreview, error)
 	CloseProjectPreview(ctx context.Context, id uuid.UUID, status, errorDetail string, at time.Time) (model.ProjectPreview, error)
 	ListProjectPreviews(ctx context.Context, spaceID, projectID uuid.UUID, limit int) ([]model.ProjectPreview, error)
 	// ClaimExpiredProjectPreviews 原子领取到期未关闭的预览并标记 EXPIRED（多副本只会处理一次）。
 	ClaimExpiredProjectPreviews(ctx context.Context, now time.Time, limit int) ([]model.ProjectPreview, error)
+	// ClaimExpiringProjectPreviews 原子领取即将到期且未提醒过的预览并标记 expires_reminded_at。
+	ClaimExpiringProjectPreviews(ctx context.Context, now, before time.Time, limit int) ([]model.ProjectPreview, error)
 
 	// 项目级 Webhook：按项目 ID 跨空间查找（公开回调入口使用），配置更新与触发记录。
 	GetProjectByID(ctx context.Context, projectID uuid.UUID) (model.Project, error)

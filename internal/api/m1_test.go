@@ -168,7 +168,7 @@ func (m *m1Store) ListProjects(_ context.Context, spaceID uuid.UUID) ([]model.Pr
 	return out, nil
 }
 
-func (m *m1Store) UpdateProjectPreview(_ context.Context, spaceID, projectID uuid.UUID, enabled bool, ttlMinutes int) (model.Project, error) {
+func (m *m1Store) UpdateProjectPreview(_ context.Context, spaceID, projectID uuid.UUID, enabled bool, ttlMinutes int, settings model.PreviewSettings) (model.Project, error) {
 	p, ok := m.projects[projectID]
 	if !ok || p.SpaceID != spaceID {
 		return model.Project{}, store.ErrNotFound
@@ -178,6 +178,14 @@ func (m *m1Store) UpdateProjectPreview(_ context.Context, spaceID, projectID uui
 	}
 	p.PreviewEnabled = enabled
 	p.PreviewTTLMinutes = ttlMinutes
+	p.PreviewEnv = settings.Env
+	p.PreviewReplicas = settings.Replicas
+	p.PreviewCPURequest = settings.CPURequest
+	p.PreviewCPULimit = settings.CPULimit
+	p.PreviewMemoryRequest = settings.MemoryRequest
+	p.PreviewMemoryLimit = settings.MemoryLimit
+	p.PRGateEnabled = settings.GateEnabled
+	p.PRGateRequiredApprovals = settings.GateRequiredApprovals
 	p.UpdatedAt = time.Unix(1000, 0)
 	m.projects[projectID] = p
 	return p, nil
@@ -209,6 +217,13 @@ func (m *m1Store) UpsertProjectPreview(_ context.Context, in model.ProjectPrevie
 			in.ClosedAt = nil
 			in.ErrorCode = ""
 			in.ErrorDetail = ""
+			in.ExpiresRemindedAt = nil
+			in.GateStatus = ""
+			in.GateApprovals = 0
+			in.GateRequired = 0
+			in.GateDetail = ""
+			in.GateUpdatedAt = nil
+			in.GateSHA = ""
 			m.previews[id] = in
 			return in, nil
 		}
@@ -260,6 +275,35 @@ func (m *m1Store) UpdateProjectPreviewDeploy(_ context.Context, id uuid.UUID, st
 	return p, nil
 }
 
+func (m *m1Store) UpdateProjectPreviewGate(_ context.Context, id uuid.UUID, status string, approvals, required int, detail, sha string, at time.Time) (model.ProjectPreview, error) {
+	p, ok := m.previews[id]
+	if !ok {
+		return model.ProjectPreview{}, store.ErrNotFound
+	}
+	p.GateStatus = status
+	p.GateApprovals = approvals
+	p.GateRequired = required
+	p.GateDetail = detail
+	p.GateSHA = sha
+	updatedAt := at
+	p.GateUpdatedAt = &updatedAt
+	p.UpdatedAt = at
+	m.previews[id] = p
+	return p, nil
+}
+
+func (m *m1Store) RenewProjectPreview(_ context.Context, id uuid.UUID, expiresAt, at time.Time) (model.ProjectPreview, error) {
+	p, ok := m.previews[id]
+	if !ok || p.Status == model.PreviewClosed || p.Status == model.PreviewExpired {
+		return model.ProjectPreview{}, store.ErrNotFound
+	}
+	p.ExpiresAt = expiresAt
+	p.ExpiresRemindedAt = nil
+	p.UpdatedAt = at
+	m.previews[id] = p
+	return p, nil
+}
+
 func (m *m1Store) CloseProjectPreview(_ context.Context, id uuid.UUID, status, errorDetail string, at time.Time) (model.ProjectPreview, error) {
 	p, ok := m.previews[id]
 	if !ok {
@@ -298,6 +342,27 @@ func (m *m1Store) ClaimExpiredProjectPreviews(_ context.Context, now time.Time, 
 		p.Status = model.PreviewExpired
 		closed := now
 		p.ClosedAt = &closed
+		p.UpdatedAt = now
+		m.previews[id] = p
+		out = append(out, p)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (m *m1Store) ClaimExpiringProjectPreviews(_ context.Context, now, before time.Time, limit int) ([]model.ProjectPreview, error) {
+	out := []model.ProjectPreview{}
+	for id, p := range m.previews {
+		if p.Status != model.PreviewPending && p.Status != model.PreviewDeploying && p.Status != model.PreviewActive {
+			continue
+		}
+		if p.ExpiresRemindedAt != nil || !p.ExpiresAt.After(now) || p.ExpiresAt.After(before) {
+			continue
+		}
+		notified := now
+		p.ExpiresRemindedAt = &notified
 		p.UpdatedAt = now
 		m.previews[id] = p
 		out = append(out, p)
@@ -1054,14 +1119,32 @@ func (m *m1Store) GetTarget(ctx context.Context, spaceID, targetID uuid.UUID) (m
 }
 
 // stubProvider 是确定性的源码适配器，避免测试依赖外部 Git 服务。
+type commitStatusCall struct {
+	SHA, State, Context, Description, URL string
+}
+
 type stubProvider struct {
-	refs        []string
-	tags        []string
-	commit      string
-	found       bool
-	snapshot    []byte
-	dockerfiles []string
-	refErr      error
+	refs          []string
+	tags          []string
+	commit        string
+	found         bool
+	snapshot      []byte
+	dockerfiles   []string
+	refErr        error
+	approvalCount int
+	approvalErr   error
+	commitStatus  []commitStatusCall
+}
+
+func (p *stubProvider) PullRequestApprovalCount(context.Context, int) (int, error) {
+	return p.approvalCount, p.approvalErr
+}
+
+func (p *stubProvider) SetCommitStatus(_ context.Context, sha, state, contextName, description, targetURL string) error {
+	p.commitStatus = append(p.commitStatus, commitStatusCall{
+		SHA: sha, State: state, Context: contextName, Description: description, URL: targetURL,
+	})
+	return nil
 }
 
 func (p *stubProvider) ListDockerfiles(context.Context, string) ([]string, error) {

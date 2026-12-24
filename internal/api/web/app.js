@@ -2086,6 +2086,9 @@ function projectPreviewsCard(projectId) {
   const items = (entry && entry.items) || [];
   if (!project || (!project.preview_enabled && items.length === 0)) return "";
   const editable = can("project.update");
+  const gateEnabled = !!project.pr_gate_enabled;
+  const gateLabels = { PENDING: "等待中", SUCCESS: "已通过", FAILURE: "未通过" };
+  const gateTones = { PENDING: "warn", SUCCESS: "ok", FAILURE: "danger" };
   const rows = items.map((item) => {
     const open = !["CLOSED", "EXPIRED"].includes(item.status);
     const provider = item.provider === "github" ? "PR" : "MR";
@@ -2093,22 +2096,76 @@ function projectPreviewsCard(projectId) {
     const build = item.build_id ? `<a class="mono" href="#/builds/${esc(item.build_id)}">${esc(String(item.build_id).slice(0, 8))}</a>` : "—";
     const deployment = item.deployment_id ? `<a class="mono" href="#/deployments/${esc(item.deployment_id)}">${esc(String(item.deployment_id).slice(0, 8))}</a>` : "—";
     const url = item.url ? `<a class="mono" href="${esc(item.url)}" target="_blank" rel="noreferrer">${esc(item.host || item.url)}</a>` : (item.host ? `<span class="mono">${esc(item.host)}</span>` : "—");
-    const action = open && editable ? `<button class="btn sm danger" type="button" data-action="preview-close" data-id="${esc(item.id)}" data-project="${esc(projectId)}" data-pr="${esc(String(item.pr_number))}">关闭清理</button>` : "";
-    return [
+    const gate = gateEnabled
+      ? td(item.gate_status ? `<span class="badge ${gateTones[item.gate_status] || "muted"}">${esc(gateLabels[item.gate_status] || item.gate_status)}</span><div class="cell-sub">审批 ${esc(String(item.gate_approvals || 0))}/${esc(String(item.gate_required || 0))}</div>${item.gate_detail ? `<div class="cell-sub" title="${esc(item.gate_detail)}">${esc(shortDigest(item.gate_detail, 34))}</div>` : ""}` : `<span class="badge muted">未评估</span>`, "col-optional")
+      : null;
+    const actions = [];
+    if (open && editable) {
+      actions.push(`<button class="btn sm" type="button" data-action="preview-renew" data-id="${esc(item.id)}" data-project="${esc(projectId)}" data-pr="${esc(String(item.pr_number))}" data-ttl="${esc(String(project.preview_ttl_minutes || 1440))}">续期</button>`);
+      if (gateEnabled) actions.push(`<button class="btn sm" type="button" data-action="preview-gate-refresh" data-id="${esc(item.id)}" data-project="${esc(projectId)}">刷新门禁</button>`);
+      actions.push(`<button class="btn sm danger" type="button" data-action="preview-close" data-id="${esc(item.id)}" data-project="${esc(projectId)}" data-pr="${esc(String(item.pr_number))}">关闭清理</button>`);
+    }
+    const cells = [
       td(`<span class="cell-title">${esc(provider)} #${esc(String(item.pr_number))}</span><div class="cell-sub">${esc(item.provider === "github" ? "GitHub" : "GitLab")}</div>`),
       td(`${esc(item.title || "—")}<div class="cell-sub">${esc(branch)}${item.commit_sha ? ` · <span class="mono">${esc(item.commit_sha.slice(0, 8))}</span>` : ""}</div>`),
       td(`${previewBadge(item.status)}${item.error_code ? `<div class="cell-sub mono">${esc(item.error_code)}</div>` : ""}${item.error_detail ? `<div class="cell-sub" title="${esc(item.error_detail)}">${esc(shortDigest(item.error_detail, 40))}</div>` : ""}`),
       td(build),
       td(deployment, "col-optional"),
-      td(url, "col-optional"),
-      td(`${esc(fmtTime(item.expires_at))}${item.closed_at ? `<div class="cell-sub">关闭 ${esc(fmtTime(item.closed_at))}</div>` : ""}`, "col-optional"),
-      td(`<div class="actions">${action || "—"}</div>`, "right"),
     ];
+    if (gate) cells.push(gate);
+    cells.push(
+      td(url, "col-optional"),
+      td(`${esc(fmtTime(item.expires_at))}${item.expires_reminded_at ? `<div class="cell-sub">已发送到期提醒</div>` : ""}${item.closed_at ? `<div class="cell-sub">关闭 ${esc(fmtTime(item.closed_at))}</div>` : ""}`, "col-optional"),
+      td(`<div class="actions">${actions.length ? actions.join("") : "—"}</div>`, "right"),
+    );
+    return cells;
   });
+  const heads = [th("PR / MR"), th("标题 / 分支"), th("状态"), th("构建"), th("部署", "col-optional")];
+  if (gateEnabled) heads.push(th("门禁", "col-optional"));
+  heads.push(th("访问地址", "col-optional"), th("有效期", "col-optional"), th("", "right"));
   return `<div class="card">
       <div class="card-head"><div><div class="card-title">PR / MR 预览环境</div><div class="card-sub">每个 PR/MR 使用独立应用名与域名；关闭/合并或到期后自动清理集群资源</div></div><div class="right"><span class="badge ${items.some((item) => !["CLOSED", "EXPIRED"].includes(item.status)) ? "warn" : "muted"}">活跃 ${items.filter((item) => !["CLOSED", "EXPIRED"].includes(item.status)).length}</span></div></div>
-      <div class="card-body tight">${table([th("PR / MR"), th("标题 / 分支"), th("状态"), th("构建"), th("部署", "col-optional"), th("访问地址", "col-optional"), th("有效期", "col-optional"), th("", "right")], rows, project.preview_enabled ? "尚未收到 PR/MR 事件。在 GitHub/GitLab Webhook 中勾选 Pull request / Merge request 事件即可自动触发。" : "PR/MR 预览环境已关闭。")}</div>
+      <div class="card-body tight">${table(heads, rows, project.preview_enabled ? "尚未收到 PR/MR 事件。在 GitHub/GitLab Webhook 中勾选 Pull request / Merge request 事件即可自动触发。" : "PR/MR 预览环境已关闭。")}</div>
     </div>`;
+}
+
+function confirmRenewPreview(projectId, previewId, prNumber, defaultMinutes) {
+  const ttl = Number(defaultMinutes) || 1440;
+  openModal(`续期预览环境 #${prNumber || ""}`, `
+    <form id="preview-renew-form" data-form="preview-renew" data-project="${esc(projectId)}" data-preview="${esc(previewId)}" class="stack-form">
+      <label class="field">延长时长（分钟）<input name="extend_minutes" type="number" min="15" max="10080" step="5" value="${esc(String(Math.min(ttl, 10080)))}" required></label>
+      ${notice("info", "在原到期时间上叠加延长；续期后会清空到期提醒标记，最多保留 10080 分钟。")}
+    </form>`, `<button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn primary" type="submit" form="preview-renew-form">确认续期</button>`);
+}
+
+async function submitPreviewRenew(form) {
+  const projectId = form.dataset.project;
+  const previewId = form.dataset.preview;
+  const extendMinutes = Number(field(form, "extend_minutes").value) || 0;
+  const data = await api(`/spaces/${state.space.id}/projects/${projectId}/previews/${previewId}/renew`, {
+    method: "POST",
+    body: { extend_minutes: extendMinutes },
+  });
+  closeModal();
+  toast(`预览环境已续期至 ${fmtTime(data.preview && data.preview.expires_at)}`, "ok");
+  await loadProjectPreviews(projectId, true).catch(() => {});
+  renderCurrent();
+}
+
+async function refreshPreviewGate(projectId, previewId, button) {
+  if (button) setBusy(button, true);
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/${projectId}/previews/${previewId}/gate/refresh`, { method: "POST", body: {} });
+    const status = data.preview && data.preview.gate_status;
+    const labels = { PENDING: "等待中", SUCCESS: "已通过", FAILURE: "未通过" };
+    toast(`门禁状态：${labels[status] || status || "已刷新"}`, status === "SUCCESS" ? "ok" : status === "FAILURE" ? "warn" : "info");
+    await loadProjectPreviews(projectId, true).catch(() => {});
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+    if (button) setBusy(button, false);
+  }
 }
 
 function confirmClosePreview(projectId, previewId, prNumber) {
@@ -2643,7 +2700,15 @@ function projectWebhookCard(project) {
             <label class="check-field"><input type="checkbox" name="enabled" ${info.enabled ? "checked" : ""} ${editable ? "" : "disabled"}><span>启用 Webhook 自动构建</span></label>
             <label class="field">允许触发的分支 / tag<input name="refs" value="${esc((info.refs || []).join(", "))}" placeholder="留空表示所有分支和 tag" ${editable ? "" : "disabled"}><span class="hint">逗号分隔、精确匹配；可填 main、release 或 refs/tags/v1.0，不支持通配符（PR/MR 事件不受此过滤）</span></label>
             <label class="check-field"><input type="checkbox" name="preview_enabled" ${info.preview_enabled ? "checked" : ""} ${editable ? "" : "disabled"}><span>启用 PR / MR 预览环境（需同时启用 Webhook）</span></label>
-            <label class="field">预览环境 TTL（分钟）<input name="preview_ttl_minutes" type="number" min="15" max="10080" step="5" value="${esc(String(info.preview_ttl_minutes || 1440))}" ${editable ? "" : "disabled"}><span class="hint">15-10080 分钟；到期自动清理预览资源。需要项目 target 配置 Base Domain</span></label>
+            <label class="field">预览环境 TTL（分钟）<input name="preview_ttl_minutes" type="number" min="15" max="10080" step="5" value="${esc(String(info.preview_ttl_minutes || 1440))}" ${editable ? "" : "disabled"}><span class="hint">15-10080 分钟；到期自动清理预览资源，到期前 30 分钟发送提醒。需要项目 target 配置 Base Domain</span></label>
+            <label class="field">预览副本数覆盖<input name="preview_replicas" type="number" min="0" max="10" step="1" value="${esc(String(info.preview_replicas || 0))}" ${editable ? "" : "disabled"}><span class="hint">0 表示沿用生成的副本数；1-10 强制覆盖预览环境副本数</span></label>
+            <label class="field wide">预览环境变量（每行 KEY=VALUE）<textarea name="preview_env" rows="3" class="mono" placeholder="FEATURE_X=1&#10;API_BASE=https://api-preview.example.com" ${editable ? "" : "disabled"}>${esc(info.preview_env || "")}</textarea><span class="hint">最多 50 个；覆盖生成 spec 中的同名变量；用于键名以字母/下划线开头，值不超过 2048 字节</span></label>
+            <label class="field">CPU request<input name="preview_cpu_request" value="${esc(info.preview_cpu_request || "")}" placeholder="100m" ${editable ? "" : "disabled"}><span class="hint">留空沿用生成结果</span></label>
+            <label class="field">CPU limit<input name="preview_cpu_limit" value="${esc(info.preview_cpu_limit || "")}" placeholder="500m" ${editable ? "" : "disabled"}><span class="hint">留空沿用生成结果</span></label>
+            <label class="field">内存 request<input name="preview_memory_request" value="${esc(info.preview_memory_request || "")}" placeholder="128Mi" ${editable ? "" : "disabled"}><span class="hint">留空沿用生成结果</span></label>
+            <label class="field">内存 limit<input name="preview_memory_limit" value="${esc(info.preview_memory_limit || "")}" placeholder="256Mi" ${editable ? "" : "disabled"}><span class="hint">留空沿用生成结果</span></label>
+            <label class="check-field"><input type="checkbox" name="pr_gate_enabled" ${info.pr_gate_enabled ? "checked" : ""} ${editable ? "" : "disabled"}><span>启用 PR 审批门禁（写入 fast-cicd/preview 提交状态）</span></label>
+            <label class="field">必需审批人数<input name="pr_gate_required_approvals" type="number" min="0" max="10" step="1" value="${esc(String(info.pr_gate_required_approvals || 0))}" ${editable ? "" : "disabled"}><span class="hint">0 表示预览部署成功即可；代码平台分支保护需要求 fast-cicd/preview 检查通过才允许合并</span></label>
           </div>
           <div class="form-actions">
             <button class="btn primary" type="submit" ${disabled}>保存 Webhook 设置</button>
@@ -4452,6 +4517,7 @@ const NOTIFY_EVENT_LABELS = {
   "approval.approved": "审批通过",
   "approval.rejected": "审批拒绝",
   "approval.expired": "审批过期",
+  "preview.expiring": "预览即将到期",
 };
 
 function notifyKindLabel(kind) {
@@ -4524,7 +4590,17 @@ async function submitProjectWebhook(form) {
   const previewTTL = Number(field(form, "preview_ttl_minutes").value) || 1440;
   const data = await api(`/spaces/${state.space.id}/projects/${projectId}/webhook`, {
     method: "PUT",
-    body: { enabled, refs, preview_enabled: previewEnabled, preview_ttl_minutes: previewTTL },
+    body: {
+      enabled, refs, preview_enabled: previewEnabled, preview_ttl_minutes: previewTTL,
+      preview_env: field(form, "preview_env").value,
+      preview_replicas: Number(field(form, "preview_replicas").value) || 0,
+      preview_cpu_request: field(form, "preview_cpu_request").value.trim(),
+      preview_cpu_limit: field(form, "preview_cpu_limit").value.trim(),
+      preview_memory_request: field(form, "preview_memory_request").value.trim(),
+      preview_memory_limit: field(form, "preview_memory_limit").value.trim(),
+      pr_gate_enabled: field(form, "pr_gate_enabled").checked,
+      pr_gate_required_approvals: Number(field(form, "pr_gate_required_approvals").value) || 0,
+    },
   });
   if (data.project) {
     const idx = state.projects.findIndex((item) => item.id === projectId);
@@ -8723,6 +8799,8 @@ async function handleAction(action, element) {
     case "do-approval-decision": await applyApprovalDecision(element.dataset.project, element.dataset.id, element.dataset.decision, element); break;
     case "preview-close": confirmClosePreview(element.dataset.project, element.dataset.id, element.dataset.pr); break;
     case "do-close-preview": await closeProjectPreview(element.dataset.project, element.dataset.id, element); break;
+    case "preview-renew": confirmRenewPreview(element.dataset.project, element.dataset.id, element.dataset.pr, element.dataset.ttl); break;
+    case "preview-gate-refresh": await refreshPreviewGate(element.dataset.project, element.dataset.id, element); break;
     case "approval-remind": await remindApproval(element.dataset.project, element.dataset.id, element); break;
     case "approval-cancel": await cancelApproval(element.dataset.project, element.dataset.id, element); break;
     case "approval-execute": await executeApproval(element.dataset.project, element.dataset.id, element); break;
@@ -8843,6 +8921,7 @@ async function onSubmit(event) {
     if (kind === "project") await submitProject(form);
     else if (kind === "project-edit") await submitProjectEdit(form);
     else if (kind === "project-webhook") await submitProjectWebhook(form);
+    else if (kind === "preview-renew") await submitPreviewRenew(form);
     else if (kind === "project-environments") await submitProjectEnvironments(form);
     else if (kind === "auto-deploy-rule") await submitAutoDeployRule(form);
     else if (kind === "auto-deploy-rule-preview") await submitAutoDeployRulePreview(form);

@@ -47,8 +47,17 @@ func TestProjectPreviewStoreIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateProject: %v", err)
 	}
-	updatedProject, err := st.UpdateProjectPreview(ctx, space.ID, project.ID, true, 60)
-	if err != nil || !updatedProject.PreviewEnabled || updatedProject.PreviewTTLMinutes != 60 {
+	updatedProject, err := st.UpdateProjectPreview(ctx, space.ID, project.ID, true, 60, model.PreviewSettings{
+		Env: "API_BASE=https://preview.example.com\nFEATURE_X=1", Replicas: 2,
+		CPURequest: "100m", CPULimit: "500m", MemoryRequest: "128Mi", MemoryLimit: "256Mi",
+		GateEnabled: true, GateRequiredApprovals: 2,
+	})
+	if err != nil || !updatedProject.PreviewEnabled || updatedProject.PreviewTTLMinutes != 60 ||
+		updatedProject.PreviewEnv != "API_BASE=https://preview.example.com\nFEATURE_X=1" ||
+		updatedProject.PreviewReplicas != 2 || updatedProject.PreviewCPURequest != "100m" ||
+		updatedProject.PreviewCPULimit != "500m" || updatedProject.PreviewMemoryRequest != "128Mi" ||
+		updatedProject.PreviewMemoryLimit != "256Mi" || !updatedProject.PRGateEnabled ||
+		updatedProject.PRGateRequiredApprovals != 2 {
 		t.Fatalf("UpdateProjectPreview = %+v err=%v", updatedProject, err)
 	}
 
@@ -78,6 +87,36 @@ func TestProjectPreviewStoreIntegration(t *testing.T) {
 	listed, err := st.ListProjectPreviews(ctx, space.ID, project.ID, 10)
 	if err != nil || len(listed) != 1 || listed[0].ID != preview.ID {
 		t.Fatalf("ListProjectPreviews = %+v err=%v", listed, err)
+	}
+	gated, err := st.UpdateProjectPreviewGate(ctx, preview.ID, model.PreviewGatePending, 1, 2, "等待审批 1/2", "def5678", now)
+	if err != nil || gated.GateStatus != model.PreviewGatePending || gated.GateApprovals != 1 || gated.GateRequired != 2 || gated.GateSHA != "def5678" {
+		t.Fatalf("UpdateProjectPreviewGate = %+v err=%v", gated, err)
+	}
+	remindClaimed, err := st.ClaimExpiringProjectPreviews(ctx, now, now.Add(3*time.Hour), 10)
+	if err != nil {
+		t.Fatalf("ClaimExpiringProjectPreviews: %v", err)
+	}
+	foundReminder := false
+	for _, item := range remindClaimed {
+		if item.ID == preview.ID && item.ExpiresRemindedAt != nil {
+			foundReminder = true
+		}
+	}
+	if !foundReminder {
+		t.Fatalf("claimed expiring previews = %+v", remindClaimed)
+	}
+	remindAgain, err := st.ClaimExpiringProjectPreviews(ctx, now, now.Add(3*time.Hour), 10)
+	if err != nil {
+		t.Fatalf("second ClaimExpiringProjectPreviews: %v", err)
+	}
+	for _, item := range remindAgain {
+		if item.ID == preview.ID {
+			t.Fatalf("expiring preview reminded twice: %+v", item)
+		}
+	}
+	renewed, err := st.RenewProjectPreview(ctx, preview.ID, now.Add(4*time.Hour), now.Add(time.Second))
+	if err != nil || renewed.ExpiresRemindedAt != nil || !renewed.ExpiresAt.Equal(now.Add(4*time.Hour)) {
+		t.Fatalf("RenewProjectPreview = %+v err=%v", renewed, err)
 	}
 	closed, err := st.CloseProjectPreview(ctx, preview.ID, model.PreviewClosed, "", now.Add(2*time.Minute))
 	if err != nil || closed.Status != model.PreviewClosed || closed.ClosedAt == nil {

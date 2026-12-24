@@ -47,8 +47,21 @@ Webhook 把「代码 push / tag → 自动构建」接进平台：GitHub 或自�
 - 清理：关闭/合并/过期时按部署清单删除该预览的 Deployment、Service、Ingress 与平台托管 ConfigMap/Secret；共享的 registry imagePullSecret、PVC 与历史构建/部署记录保留。清理失败会记录 warning 与审计失败，不阻止关闭状态落库。
 - 相同 PR/MR 相同 commit 重复事件返回 200 `{"status":"deduplicated","reason":"preview_unchanged"}`，不重复构建；不同 commit 复用预览记录并更新构建，旧构建完成后不会再部署。
 - 预览环境不使用环境审批闸门，也不参与 `auto_promote`；历史预览构建记录可在项目构建列表查看，预览部署记录与普通部署共用详情页（environment 为 `preview-pr-<n>`）。
+- 预览环境增强（项目设置 Webhook 卡片）：
+  - `preview_env`：每行一个 `KEY=VALUE`，最多 50 个、单值 2048 字节、总大小 16KB；在生成预览 AppSpec 后覆盖同名环境变量（清除 Secret/ConfigMap 引用）或追加，校验失败返回 400 `VALIDATION`。
+  - `preview_replicas`：0 表示沿用生成结果，1-10 强制覆盖预览副本数；`preview_cpu_request` / `preview_cpu_limit` / `preview_memory_request` / `preview_memory_limit` 留空沿用生成结果，格式非法返回 400。
+  - 到期提醒：控制面每分钟扫描 30 分钟内到期且未提醒过的活跃预览，发送 `preview.expiring` 通知（每个 TTL 周期只提醒一次，续期后清空提醒标记）。
+  - 手动续期：`POST /api/v1/spaces/{sid}/projects/{pid}/previews/{prid}/renew`（`{"extend_minutes": 60}`，15-10080，缺省取项目 TTL），在原到期时间上延长并受最大 TTL 10080 分钟约束；已关闭/过期返回 400 `PREVIEW_CLOSED`。
+- PR/MR 审批门禁（可选，默认关闭）：
+  - 项目配置 `pr_gate_enabled`、`pr_gate_required_approvals`（0-10）。开启后控制面计算门禁并写入代码托管平台提交状态，context 固定为 `fast-cicd/preview`：
+    - 预览 `ACTIVE` 且当前有效审批人数 ≥ 必需人数 → `success`；
+    - 等待/部署中或审批人数不足 → `pending`；
+    - 预览部署失败/关闭/过期 → `failure`（关闭/过期不再写外部状态）。
+  - GitHub 通过 PR reviews 统计每个用户最新 review 状态为 `APPROVED` 的人数；GitLab 通过 MR approvals 接口读取 `approved_by` 去重人数。审批变更由 `pull_request_review`（GitHub）与 MR `approved` / `unapproved` / `approval`（GitLab）事件触发刷新，也可在控制台或 API 手动刷新。
+  - **合并门禁需配合代码平台分支保护**：在 GitHub Branch protection / GitLab Merge request approvals 中要求状态检查 `fast-cicd/preview` 通过后才允许合并；平台不直接阻止代码平台合并操作。
+  - 手动刷新：`POST /api/v1/spaces/{sid}/projects/{pid}/previews/{prid}/gate/refresh`（`project.update`）。
 - 手动关闭：`POST /api/v1/spaces/{sid}/projects/{pid}/previews/{prid}/close`（需要 `project.update`），立即清理资源并标记 `CLOSED`。
-- 审计：`webhook.preview`、`preview.deploy`、`preview.active`、`preview.close`、`preview.expire`（失败记录 `FAILURE`）。
+- 审计：`webhook.preview`、`preview.deploy`、`preview.active`、`preview.close`、`preview.expire`、`preview.renew`、`preview.remind`、`preview.gate.refresh`（失败记录 `FAILURE`）。
 
 ## 2.2 自动发布规则
 
@@ -75,13 +88,15 @@ Webhook 把「代码 push / tag → 自动构建」接进平台：GitHub 或自�
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
 | GET | `/api/v1/spaces/{sid}/projects/{pid}/webhook` | `project.read` | 读取启用状态、回调地址、ref 白名单与最近触发构建；不回显密钥 |
-| PUT | `/api/v1/spaces/{sid}/projects/{pid}/webhook` | `project.update` | 保存 `{enabled, refs, preview_enabled, preview_ttl_minutes}`；首次启用且未配置密钥时生成并返回一次 `secret`；关闭 Webhook 会同时关闭预览 |
+| PUT | `/api/v1/spaces/{sid}/projects/{pid}/webhook` | `project.update` | 保存 `{enabled, refs, preview_enabled, preview_ttl_minutes, preview_env, preview_replicas, preview_cpu_request, preview_cpu_limit, preview_memory_request, preview_memory_limit, pr_gate_enabled, pr_gate_required_approvals}`；首次启用且未配置密钥时生成并返回一次 `secret`；关闭 Webhook 会同时关闭预览 |
 | POST | `/api/v1/spaces/{sid}/projects/{pid}/webhook/rotate` | `project.update` | 生成新密钥并启用，返回一次 `secret`；旧密钥立即失效 |
 | DELETE | `/api/v1/spaces/{sid}/projects/{pid}/webhook` | `project.update` | 停用并清除密钥，保留 ref 白名单 |
 | POST | `/api/v1/webhooks/github/{pid}` | 公开（GitHub 签名） | GitHub push / ping 回调 |
 | POST | `/api/v1/webhooks/gitlab/{pid}` | 公开（`X-Gitlab-Token`） | GitLab Push Hook / Tag Push Hook / Merge Request Hook 回调 |
 | GET | `/api/v1/spaces/{sid}/projects/{pid}/previews` | `project.read` | 最近 50 条 PR/MR 预览记录（状态、构建/部署 ID、host/url、TTL） |
 | POST | `/api/v1/spaces/{sid}/projects/{pid}/previews/{prid}/close` | `project.update` | 手动关闭预览并清理集群资源 |
+| POST | `/api/v1/spaces/{sid}/projects/{pid}/previews/{prid}/renew` | `project.update` | 手动续期预览（`extend_minutes` 15-10080，默认项目 TTL），清空到期提醒标记 |
+| POST | `/api/v1/spaces/{sid}/projects/{pid}/previews/{prid}/gate/refresh` | `project.update` | 重新计算 PR/MR 审批门禁并写入 `fast-cicd/preview` 提交状态 |
 | GET | `/api/v1/spaces/{sid}/projects/{pid}/auto-deploy-rules` | `project.read` | 列出项目自动发布规则（按 priority、创建时间排序） |
 | POST | `/api/v1/spaces/{sid}/projects/{pid}/auto-deploy-rules` | `project.update` | 创建规则 `{name, ref_kind, match_mode, pattern, environment, priority, enabled}` |
 | PUT | `/api/v1/spaces/{sid}/projects/{pid}/auto-deploy-rules/{rid}` | `project.update` | 更新规则字段，语义同创建 |
@@ -105,7 +120,15 @@ Webhook 把「代码 push / tag → 自动构建」接进平台：GitHub 或自�
     "last_build_id": "…",
     "preview_enabled": false,
     "preview_supported": true,
-    "preview_ttl_minutes": 1440
+    "preview_ttl_minutes": 1440,
+    "preview_env": "",
+    "preview_replicas": 0,
+    "preview_cpu_request": "",
+    "preview_cpu_limit": "",
+    "preview_memory_request": "",
+    "preview_memory_limit": "",
+    "pr_gate_enabled": false,
+    "pr_gate_required_approvals": 0
   }
 }
 ```
