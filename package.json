@@ -1,0 +1,12 @@
+{
+  "name": "fast-cicd-web",
+  "private": true,
+  "description": "控制台前端回归测试（使用本机 Chrome，不随应用打包）",
+  "scripts": {
+    "test:ui": "node scripts/ui-regression.mjs",
+    "check:ui": "node --check internal/api/web/app.js"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.56.1"
+  }
+}
