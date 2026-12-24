@@ -513,6 +513,13 @@ func runServe() error {
 	}
 	log := newLogger(cfg.LogLevel)
 	slog.SetDefault(log)
+	serverOverrides, err := kube.ConfiguredServerOverrides()
+	if err != nil {
+		return fmt.Errorf("解析 FAST_CICD_KUBE_SERVER_OVERRIDES: %w", err)
+	}
+	for _, override := range serverOverrides {
+		log.Info("kube api server override enabled", "from", override.From, "to", override.To)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

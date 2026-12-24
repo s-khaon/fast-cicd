@@ -38,7 +38,22 @@ func (s *Server) handleListTargets(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	for i := range items {
+		items[i] = decorateTarget(items[i])
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+// decorateTarget 补充当前进程实际使用的 API Server 地址，不改变数据库中的存储值。
+func decorateTarget(target model.Target) model.Target {
+	if target.APIServer == "" {
+		return target
+	}
+	effective, err := kube.EffectiveServerURL(target.APIServer)
+	if err == nil && effective != "" && effective != target.APIServer {
+		target.EffectiveAPIServer = effective
+	}
+	return target
 }
 
 func (s *Server) handleCreateTarget(w http.ResponseWriter, r *http.Request) {
@@ -119,7 +134,7 @@ func (s *Server) handleCreateTarget(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.audit(r, &sid, "target.create", "target", created.ID.String(), "SUCCESS")
-		writeJSON(w, http.StatusCreated, created)
+		writeJSON(w, http.StatusCreated, decorateTarget(created))
 		return
 	}
 
@@ -156,7 +171,7 @@ func (s *Server) handleCreateTarget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, &sid, "target.create", "target", created.ID.String(), "SUCCESS")
-	writeJSON(w, http.StatusCreated, created)
+	writeJSON(w, http.StatusCreated, decorateTarget(created))
 }
 
 func (s *Server) handleDeleteTarget(w http.ResponseWriter, r *http.Request) {
@@ -213,7 +228,7 @@ func (s *Server) handleProbeTarget(w http.ResponseWriter, r *http.Request) {
 	}
 	s.transition(r, sid, "k3s_target", tid, target.Status, model.TargetVerified)
 	s.audit(r, &sid, "target.probe", "target", tid.String(), "SUCCESS")
-	writeJSON(w, http.StatusOK, map[string]any{"target": updated, "probe": result})
+	writeJSON(w, http.StatusOK, map[string]any{"target": decorateTarget(updated), "probe": result})
 }
 
 func (s *Server) handleTargetNamespaces(w http.ResponseWriter, r *http.Request) {

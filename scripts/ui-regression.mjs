@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 控制台前端回归：分页器、横向溢出、移动端菜单与部署向导状态保持。
+// 控制台前端回归：分页器、部署详情状态、横向溢出、移动端菜单与部署向导状态保持。
 // 用法：EMAIL=... PASSWORD=... BASE_URL=http://127.0.0.1:8080 npm run test:ui
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -145,6 +145,97 @@ try {
   assert.equal(info.current, "1 / 2");
   assert.equal(await overflowX(page), 0, "构建页不应横向溢出");
 
+  // 部署详情：实时状态异步加载、加载态、超时失败提示与按钮恢复。
+  const depTarget = await page.evaluate(async () => {
+    const sid = state.space && state.space.id;
+    if (!sid) return null;
+    const projectsRes = await fetch(`/api/v1/spaces/${encodeURIComponent(sid)}/projects`);
+    const projects = await projectsRes.json();
+    const project = (projects.items || [])[0];
+    if (!project) return null;
+    const depsRes = await fetch(`/api/v1/spaces/${encodeURIComponent(sid)}/projects/${encodeURIComponent(project.id)}/deployments?limit=1`);
+    const deps = await depsRes.json();
+    return (deps.items || [])[0] || null;
+  });
+  assert.ok(depTarget, "需要至少一个部署记录来验证部署详情实时状态");
+  let depStatusMode = "success";
+  let releaseStatus = null;
+  const statusGate = () => new Promise((resolve) => { releaseStatus = resolve; });
+  let currentStatusGate = statusGate();
+  const liveStatus = {
+    status: {
+      found: true,
+      namespace: depTarget.namespace || "default",
+      desired_replicas: 1,
+      updated_replicas: 1,
+      ready_replicas: 1,
+      available_replicas: 1,
+      unavailable_replicas: 0,
+      conditions: ["Available=True"],
+      fetched_at: new Date().toISOString(),
+      pods: [{ name: "ui-regression-pod", phase: "Running", ready: true, restarts: 0, node: "ui-regression-node", containers: [{ name: "app", ready: true, restart_count: 0 }] }],
+      events: [{ last_seen: new Date().toISOString(), type: "Normal", reason: "Started", object: "Pod/ui-regression-pod", message: "Started container app" }],
+    },
+  };
+  const statusPattern = `**/api/v1/deployments/${depTarget.id}/status`;
+  await page.route(statusPattern, async (route) => {
+    await currentStatusGate;
+    if (depStatusMode === "success") {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(liveStatus) });
+      return;
+    }
+    await route.fulfill({
+      status: 422,
+      contentType: "application/json",
+      body: JSON.stringify({ error: { code: "PREFLIGHT_FAILED", message: "读取 Deployment 状态超时，请检查目标集群网络连通性" } }),
+    });
+  });
+  await gotoHash(page, `#/deployments/${depTarget.id}`);
+  await page.waitForFunction(() => document.querySelector("#page").textContent.includes("正在从集群读取当前副本、就绪与事件"));
+  let statusBtn = page.locator("[data-action='dep-status']");
+  assert.equal(await statusBtn.isDisabled(), true, "读取实时状态期间按钮应禁用");
+  assert.match(await statusBtn.textContent(), /读取中/);
+  assert.match(await page.locator("#page").textContent(), /正在读取集群实时状态/);
+  releaseStatus();
+  await page.waitForFunction(() => document.querySelector("#page").textContent.includes("ui-regression-pod"));
+  assert.equal(await statusBtn.isDisabled(), false, "状态返回后按钮应恢复可用");
+  assert.match(await statusBtn.textContent(), /读取实时状态/);
+  assert.match(await page.locator("#page").textContent(), /集群实时快照/);
+  assert.match(await page.locator("#page").textContent(), /期望副本/);
+
+  depStatusMode = "failure";
+  currentStatusGate = statusGate();
+  await statusBtn.click();
+  await page.waitForFunction(() => document.querySelector("[data-action='dep-status']")?.disabled);
+  assert.match(await page.locator("#page").textContent(), /正在从集群读取当前副本、就绪与事件/);
+  releaseStatus();
+  await page.waitForFunction(() => document.querySelector("#page").textContent.includes("读取集群实时状态失败"));
+  statusBtn = page.locator("[data-action='dep-status']");
+  assert.equal(await statusBtn.isDisabled(), false, "状态读取失败后按钮应恢复可用");
+  const depPageText = await page.locator("#page").textContent();
+  assert.match(depPageText, /读取 Deployment 状态超时，请检查目标集群网络连通性/);
+  assert.match(depPageText, /下方仍展示部署记录里的历史快照/);
+  await page.unroute(statusPattern);
+  // 本用例模拟 422 响应，浏览器会把该资源请求记入控制台错误。
+  errors.length = 0;
+
+  // K8s 目标：若当前进程启用了 API Server 覆盖，应展示存储地址与当前实际连接地址。
+  const overriddenTarget = await page.evaluate(async () => {
+    const sid = state.space && state.space.id;
+    if (!sid) return null;
+    const res = await fetch(`/api/v1/spaces/${encodeURIComponent(sid)}/targets`);
+    const data = await res.json();
+    return (data.items || []).find((item) => item.effective_api_server && item.effective_api_server !== item.api_server) || null;
+  });
+  if (overriddenTarget) {
+    await gotoHash(page, "#/resources/targets");
+    await page.waitForFunction(() => document.querySelector("#page").textContent.includes("当前实际连接"));
+    const targetText = await page.locator("#page").textContent();
+    assert.match(targetText, new RegExp(overriddenTarget.api_server.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.match(targetText, new RegExp(overriddenTarget.effective_api_server.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.equal(await overflowX(page), 0, "目标页不应横向溢出");
+  }
+
   // 移动端：390px 下核心页面无横向溢出，菜单可开合。
   const mobile = await browser.newContext({
     viewport: { width: 390, height: 844 },
@@ -268,7 +359,7 @@ try {
   await mpage.waitForFunction((n) => document.querySelectorAll("[data-env-row]").length === n, rowsBefore);
 
   assert.deepEqual(errors, [], `存在控制台或页面错误：\n${errors.join("\n")}`);
-  console.log("UI regression passed: audit/credentials/builds pagination, overflow, mobile menu, wizard env state, help popover");
+  console.log("UI regression passed: audit/credentials/builds pagination, deployment status states, overflow, mobile menu, wizard env state, help popover");
 } finally {
   await browser.close();
 }

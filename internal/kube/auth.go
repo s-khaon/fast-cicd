@@ -192,16 +192,61 @@ func parseKubeconfig(raw []byte) (*rest.Config, error) {
 
 const envKubeServerOverrides = "FAST_CICD_KUBE_SERVER_OVERRIDES"
 
+// ServerOverride 描述一条当前进程生效的 API Server 地址覆盖。
+type ServerOverride struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+// ConfiguredServerOverrides 解析并校验当前进程配置的 API Server 覆盖列表。
+func ConfiguredServerOverrides() ([]ServerOverride, error) {
+	return parseServerOverrides(os.Getenv(envKubeServerOverrides))
+}
+
+// EffectiveServerURL 返回当前进程实际连接使用的 API Server 地址。
+func EffectiveServerURL(server string) (string, error) {
+	cfg := &rest.Config{Host: server}
+	if err := applyServerOverrides(cfg, os.Getenv(envKubeServerOverrides)); err != nil {
+		return "", err
+	}
+	return cfg.Host, nil
+}
+
 // applyServerOverrides 仅在当前进程内替换连接使用的 API Server 主机名，不改写存储的凭证地址。
 func applyServerOverrides(cfg *rest.Config, raw string) error {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	overrides, err := parseServerOverrides(raw)
+	if err != nil {
+		return err
+	}
+	if len(overrides) == 0 {
 		return nil
 	}
 	current, err := url.Parse(cfg.Host)
 	if err != nil || current.Host == "" {
 		return NewError("INVALID_SERVER_OVERRIDE", "当前 API Server 地址无法解析，不能应用连接覆盖")
 	}
+	for _, override := range overrides {
+		if !strings.EqualFold(current.Host, override.From) {
+			continue
+		}
+		toURL, err := url.Parse(override.To)
+		if err != nil {
+			return NewError("INVALID_SERVER_OVERRIDE", "FAST_CICD_KUBE_SERVER_OVERRIDES 目标地址无法解析")
+		}
+		current.Scheme = toURL.Scheme
+		current.Host = toURL.Host
+		cfg.Host = current.String()
+		return nil
+	}
+	return nil
+}
+
+func parseServerOverrides(raw string) ([]ServerOverride, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var overrides []ServerOverride
 	for _, entry := range strings.Split(raw, ",") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
@@ -209,24 +254,19 @@ func applyServerOverrides(cfg *rest.Config, raw string) error {
 		}
 		fromRaw, toRaw, ok := strings.Cut(entry, "=")
 		if !ok {
-			return NewError("INVALID_SERVER_OVERRIDE", "FAST_CICD_KUBE_SERVER_OVERRIDES 格式应为 from=to，例如 10.0.12.10:6443=VM-12-10-ubuntu:6443")
+			return nil, NewError("INVALID_SERVER_OVERRIDE", "FAST_CICD_KUBE_SERVER_OVERRIDES 格式应为 from=to，例如 10.0.12.10:6443=VM-12-10-ubuntu:6443")
 		}
 		fromURL, err := parseServerEndpoint(fromRaw)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		toURL, err := parseServerEndpoint(toRaw)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if strings.EqualFold(current.Host, fromURL.Host) {
-			current.Scheme = toURL.Scheme
-			current.Host = toURL.Host
-			cfg.Host = current.String()
-			return nil
-		}
+		overrides = append(overrides, ServerOverride{From: fromURL.Host, To: toURL.String()})
 	}
-	return nil
+	return overrides, nil
 }
 
 func parseServerEndpoint(raw string) (*url.URL, error) {

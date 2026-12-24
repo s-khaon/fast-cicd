@@ -4193,6 +4193,7 @@ const TARGET_PERMISSIONS = [
 ];
 
 function renderTargets() {
+  const hasEffectiveOverride = state.targets.some((target) => target.effective_api_server && target.effective_api_server !== target.api_server);
   const body = state.targets.map((target) => {
     const quotaBriefText = quotaBrief(target);
     const cred = (state.creds || []).find((item) => item.id === target.credential_id);
@@ -4204,12 +4205,15 @@ function renderTargets() {
     } else {
       credCell = `<span class="hint">无 credential.read 权限</span>`;
     }
+    const effectiveCell = target.effective_api_server && target.effective_api_server !== target.api_server
+      ? `<div class="cell-sub">当前实际连接：<span class="mono">${esc(target.effective_api_server)}</span></div>`
+      : "";
     return [
       td(`<span class="cell-title">${esc(target.name)}</span><div class="cell-sub mono">${esc(target.id.slice(0, 8))}</div>`),
       td(esc(target.namespace || "—")),
       td(credCell, "col-optional"),
       td(`<span class="hint">${esc(quotaBriefText)}</span>`, "col-optional"),
-      td(`<span class="mono">${esc(target.api_server || "—")}</span>`, "col-optional"),
+      td(`<span class="mono">${esc(target.api_server || "—")}</span>${effectiveCell}`, "col-optional"),
       td(badge(target.status)),
       td(esc(fmtTime(target.last_probed_at)), "col-optional"),
       td(`<div class="actions">
@@ -4223,7 +4227,7 @@ function renderTargets() {
     ${state.targets.length === 0 ? emptyState("还没有 K8s 目标", "部署需要至少一个 target；namespace、配额与域名有推荐值，保存后可自检权限。", can("target.create") ? `<button class="btn primary" type="button" data-action="target-drawer" data-preset="demo-node">添加 Kubernetes 目标</button>` : `<span class="tip" title="${esc(permissionTip("target.create"))}">添加 Kubernetes 目标需要 target.create</span>`) : ""}
     ${state.targets.length === 0 ? "" : `<div class="card">
       <div class="card-head">
-        <div><div class="card-title">K8s 目标</div><div class="card-sub">只接受 namespace 级 SA token 或 kubeconfig；拒绝 cluster-admin</div></div>
+        <div><div class="card-title">K8s 目标</div><div class="card-sub">只接受 namespace 级 SA token 或 kubeconfig；拒绝 cluster-admin${hasEffectiveOverride ? "；API Server 下方展示当前进程实际连接地址" : ""}</div></div>
         <div class="right"><span class="badge outline">${state.targets.length} 个</span></div>
       </div>
       <div class="card-body tight">${table([th("名称"), th("Namespace"), th("凭证", "col-optional"), th("配额 / LimitRange", "col-optional"), th("API Server", "col-optional"), th("状态"), th("最近自检", "col-optional"), th("", "right")], body, "尚未接入 K8s 目标。")}</div>

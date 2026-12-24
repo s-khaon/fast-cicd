@@ -194,19 +194,21 @@ func (r CredentialReferences) Total() int {
 
 // Target 对应 k3s_target 表。
 type Target struct {
-	ID            uuid.UUID       `json:"id"`
-	SpaceID       uuid.UUID       `json:"space_id"`
-	Name          string          `json:"name"`
-	APIServer     string          `json:"api_server"`
-	CredentialID  uuid.UUID       `json:"credential_id"`
-	Namespace     string          `json:"namespace"`
-	IngressClass  string          `json:"ingress_class"`
-	BaseDomain    string          `json:"base_domain"`
-	Status        string          `json:"status"`
-	QuotaSnapshot json.RawMessage `json:"quota_snapshot,omitempty"`
-	LastProbedAt  *time.Time      `json:"last_probed_at,omitempty"`
-	CreatedAt     time.Time       `json:"created_at"`
-	UpdatedAt     time.Time       `json:"updated_at"`
+	ID        uuid.UUID `json:"id"`
+	SpaceID   uuid.UUID `json:"space_id"`
+	Name      string    `json:"name"`
+	APIServer string    `json:"api_server"`
+	// EffectiveAPIServer 仅在当前进程启用连接覆盖且与存储地址不同时返回。
+	EffectiveAPIServer string          `json:"effective_api_server,omitempty"`
+	CredentialID       uuid.UUID       `json:"credential_id"`
+	Namespace          string          `json:"namespace"`
+	IngressClass       string          `json:"ingress_class"`
+	BaseDomain         string          `json:"base_domain"`
+	Status             string          `json:"status"`
+	QuotaSnapshot      json.RawMessage `json:"quota_snapshot,omitempty"`
+	LastProbedAt       *time.Time      `json:"last_probed_at,omitempty"`
+	CreatedAt          time.Time       `json:"created_at"`
+	UpdatedAt          time.Time       `json:"updated_at"`
 }
 
 // PR/MR 预览环境状态。

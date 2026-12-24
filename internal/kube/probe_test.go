@@ -221,11 +221,33 @@ func TestRestConfigServerOverrideCaseInsensitiveAndUnmatched(t *testing.T) {
 	}
 }
 
+func TestConfiguredServerOverridesAndEffectiveServerURL(t *testing.T) {
+	t.Setenv(envKubeServerOverrides, "10.0.12.10:6443=VM-12-10-ubuntu:6443")
+	overrides, err := ConfiguredServerOverrides()
+	if err != nil {
+		t.Fatalf("ConfiguredServerOverrides: %v", err)
+	}
+	if len(overrides) != 1 || overrides[0].From != "10.0.12.10:6443" || overrides[0].To != "https://VM-12-10-ubuntu:6443" {
+		t.Fatalf("overrides = %+v", overrides)
+	}
+	effective, err := EffectiveServerURL("https://10.0.12.10:6443")
+	if err != nil || effective != "https://VM-12-10-ubuntu:6443" {
+		t.Fatalf("EffectiveServerURL = %q, %v", effective, err)
+	}
+	unchanged, err := EffectiveServerURL("https://other.example.com:6443")
+	if err != nil || unchanged != "https://other.example.com:6443" {
+		t.Fatalf("EffectiveServerURL unmatched = %q, %v", unchanged, err)
+	}
+}
+
 func TestRestConfigRejectsInvalidServerOverride(t *testing.T) {
 	for _, raw := range []string{"10.0.12.10:6443", "10.0.12.10:6443=http://VM-12-10-ubuntu:6443", "=VM-12-10-ubuntu:6443"} {
 		t.Setenv(envKubeServerOverrides, raw)
 		_, err := saPayload("https://10.0.12.10:6443", "token-1", "").RestConfig()
 		assertKubeCode(t, err, "INVALID_SERVER_OVERRIDE")
+		if _, err := ConfiguredServerOverrides(); err == nil {
+			t.Errorf("ConfiguredServerOverrides should reject %q", raw)
+		}
 	}
 }
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # syntax=docker/dockerfile:1
-# v0.1.12 构建 Runner：rootless BuildKit + fast-cicd-runner（pull 模型领取任务）。
+# v0.1.40 构建 Runner：rootless BuildKit + fast-cicd-runner（pull 模型领取任务）。
 
 FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
 WORKDIR /src

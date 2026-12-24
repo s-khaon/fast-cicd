@@ -3,6 +3,12 @@
 本文件记录 fast-cicd 的所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- **集群 API Server 按进程覆盖连接地址**：新增 `FAST_CICD_KUBE_SERVER_OVERRIDES`（逗号分隔 `from=to`），只在当前进程构造集群连接时替换 API Server 主机名，不改写数据库中的凭证与目标地址，便于本地与线上通过不同网络路径访问同一套数据；控制面启动日志输出生效映射，K8s 目标页在覆盖生效时展示「当前实际连接」地址。
+
 ## [0.1.40] - 2026-12-26
 
 ### Added
