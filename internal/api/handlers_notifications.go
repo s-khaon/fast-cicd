@@ -424,6 +424,10 @@ func (s *Server) dispatchNotification(spaceID, projectID uuid.UUID, event string
 			continue
 		}
 		channel := item
+		if s.notifySync {
+			s.deliverNotification(channel, event, msg)
+			continue
+		}
 		go s.deliverNotification(channel, event, msg)
 	}
 }

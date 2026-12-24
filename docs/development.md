@@ -95,7 +95,7 @@ psql "$FAST_CICD_DATABASE_URL" -c "select id,line from build_log where build_id=
 export FAST_CICD_AI_ENDPOINT="https://api.example.com/v1"
 export FAST_CICD_AI_MODEL="your-model"
 export FAST_CICD_AI_API_KEY="******"       # 只从环境/Secret 注入，禁止写入仓库
-export FAST_CICD_AI_TIMEOUT="20s"
+export FAST_CICD_AI_TIMEOUT="60s"
 export FAST_CICD_PLAN_TTL="30m"
 ```
 

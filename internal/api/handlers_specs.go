@@ -27,7 +27,7 @@ import (
 const (
 	aiFieldConfidence   = 0.65
 	aiHostConfidence    = 0.55
-	specPromptVersion   = "v1"
+	specPromptVersion   = "v2"
 	maxSpecErrorDetails = 10
 )
 
@@ -491,7 +491,7 @@ func (s *Server) existingHosts(ctx context.Context, project model.Project, targe
 func (s *Server) selectAIProvider(ctx context.Context, choice string) (ai.Provider, time.Duration, error) {
 	timeout := s.aiTimeout
 	if timeout <= 0 {
-		timeout = 20 * time.Second
+		timeout = 60 * time.Second
 	}
 	choice = strings.ToLower(strings.TrimSpace(choice))
 	switch choice {

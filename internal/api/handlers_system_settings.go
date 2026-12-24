@@ -203,7 +203,7 @@ func (s *Server) handleTestSystemAI(w http.ResponseWriter, r *http.Request) {
 	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
-		timeout = 20 * time.Second
+		timeout = 60 * time.Second
 	}
 	provider := s.aiProvider
 	if provider == nil {

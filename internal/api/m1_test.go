@@ -1049,6 +1049,7 @@ func newM1Server(t *testing.T, st *m1Store, provider *stubProvider) (*Server, st
 		t.Fatalf("New: %v", err)
 	}
 	srv.now = func() time.Time { return time.Unix(1000, 0) }
+	srv.notifySync = true
 	if provider != nil {
 		srv.sourceFactory = func(source.Config) (source.Provider, error) { return provider, nil }
 	}

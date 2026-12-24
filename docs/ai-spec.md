@@ -78,6 +78,7 @@ Schema 常量在 `internal/appspec/schema.go`，可用字段：
 
 - 发送内容只有 `Facts`、AppSpec 骨架与缺失字段列表；**不包含 kubeconfig、凭证、集群 token**。
 - 模型输出使用 `DisallowUnknownFields` 严格反序列化；出现 `hostPath`、`privileged` 等未知字段直接判定输出非法。
+- 严格反序列化前会把模型常见的 Kubernetes 探针写法（`httpGet`/`http_get` 包裹、`initialDelaySeconds` 等 camelCase 字段）归一化为扁平探针结构，其余字段名前不做猜测。
 - AI 失败/超时降级为规则结果，并在 `evidence.warnings` 与响应 `ai.fallback` 中明示。
 - 代码、测试、文档与 values 中没有真实密钥；gitleaks 必须零命中。
 

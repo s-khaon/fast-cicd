@@ -153,8 +153,10 @@ func (s *Server) runnerTask(ctx context.Context, build model.Build) (*runnerTask
 	if err := json.Unmarshal(build.ConfigJSON, &cfg); err != nil {
 		return nil, errors.New("构建配置损坏")
 	}
-	if _, _, err := s.credentialPayload(ctx, build.SpaceID, cfg.SourceCredentialID, sourceUse(cfg.SourceKind), nil); err != nil {
-		return nil, fmt.Errorf("源码凭证不可用: %w", err)
+	if cfg.SourceKind != model.SourceDemo {
+		if _, _, err := s.credentialPayload(ctx, build.SpaceID, cfg.SourceCredentialID, sourceUse(cfg.SourceKind), nil); err != nil {
+			return nil, fmt.Errorf("源码凭证不可用: %w", err)
+		}
 	}
 	_, regRaw, err := s.credentialPayload(ctx, build.SpaceID, cfg.RegistryCredentialID, "registry_push", nil)
 	if err != nil {

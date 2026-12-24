@@ -150,6 +150,65 @@ func TestHTTPProviderOpenCodeGatewaySessionHeader(t *testing.T) {
 	}
 }
 
+func TestHTTPProviderNormalizesK8sStyleOutput(t *testing.T) {
+	content := `{
+		"schema_version": "v1",
+		"app": {"name": "web"},
+		"image": {"repository": "team/web", "digest": "sha256:` + strings.Repeat("a", 64) + `"},
+		"replicas": 2,
+		"ports": [{"name": "http", "containerPort": 3000, "servicePort": 3000}],
+		"resources": {"requests": {}, "limits": {}},
+		"probes": {
+			"readiness": {"httpGet": {"path": "/readyz", "port": 3000}, "initialDelaySeconds": 5},
+			"liveness": {"http_get": {"path": "/healthz", "port": 3000}, "periodSeconds": 10}
+		},
+		"ingress": {"enabled": true, "host": "web.example.com", "path": "/", "pathType": "Prefix", "tls": false},
+		"strategy": {"type": "RollingUpdate", "maxSurge": "25%", "maxUnavailable": "0"}
+	}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]string{"content": content}}},
+		})
+	}))
+	defer server.Close()
+	provider := New(Config{Endpoint: server.URL, Model: "m", Timeout: 5 * time.Second})
+	resp, err := provider.Complete(context.Background(), Request{})
+	if err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	spec := resp.AppSpec
+	if len(spec.Ports) != 1 || spec.Ports[0].ContainerPort != 3000 || spec.Ports[0].ServicePort != 3000 {
+		t.Fatalf("ports = %+v", spec.Ports)
+	}
+	if spec.Probes.Readiness == nil || spec.Probes.Readiness.Path != "/readyz" || spec.Probes.Readiness.Port != 3000 || spec.Probes.Readiness.InitialDelaySeconds != 5 {
+		t.Fatalf("readiness probe = %+v", spec.Probes.Readiness)
+	}
+	if spec.Probes.Liveness == nil || spec.Probes.Liveness.Path != "/healthz" || spec.Probes.Liveness.PeriodSeconds != 10 {
+		t.Fatalf("liveness probe = %+v", spec.Probes.Liveness)
+	}
+	if spec.Ingress.PathType != "Prefix" || spec.Strategy.MaxUnavailable != "0" {
+		t.Fatalf("ingress/strategy = %+v / %+v", spec.Ingress, spec.Strategy)
+	}
+}
+
+func TestHTTPProviderRejectsUnknownFieldsInProbe(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		content := `{"probes":{"readiness":{"httpGet":{"path":"/","port":8080,"hostPath":"/etc"}}}}`
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]string{"content": content}}},
+		})
+	}))
+	defer server.Close()
+	provider := New(Config{Endpoint: server.URL, Model: "m", Timeout: 5 * time.Second})
+	_, err := provider.Complete(context.Background(), Request{})
+	if err == nil {
+		t.Fatal("unknown field in probe must be rejected")
+	}
+	if AsError(err).Code != CodeInvalidOutput {
+		t.Fatalf("code = %s", AsError(err).Code)
+	}
+}
+
 func TestIsOpenCodeGateway(t *testing.T) {
 	cases := map[string]bool{
 		"https://opencode.ai/inference/go/openai/v1":     true,

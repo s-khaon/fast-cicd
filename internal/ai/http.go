@@ -22,14 +22,30 @@ import (
 
 const (
 	maxAIResponseBytes = 1 << 20
-	systemPrompt       = `你是 fast-cicd 的部署规格补全器。你只输出一个 JSON 对象，符合 AppSpec v1 Schema。
+	systemPrompt       = `你是 fast-cicd 的部署规格补全器。你只输出一个 JSON 对象，必须严格符合下面的 AppSpec v1 结构，字段名使用 snake_case：
+{
+  "schema_version": "v1",
+  "app": {"name": "app-name"},
+  "image": {"repository": "registry/app", "digest": "sha256:..."},
+  "replicas": 1,
+  "ports": [{"name": "http", "container_port": 8080, "service_port": 8080, "protocol": "TCP"}],
+  "env": [{"name": "KEY", "value": "VALUE"}],
+  "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"cpu": "500m", "memory": "512Mi"}},
+  "probes": {
+    "readiness": {"path": "/healthz", "port": 8080, "initial_delay_seconds": 5, "period_seconds": 10, "timeout_seconds": 2, "failure_threshold": 3},
+    "liveness": {"path": "/healthz", "port": 8080, "initial_delay_seconds": 15, "period_seconds": 20, "timeout_seconds": 2, "failure_threshold": 3}
+  },
+  "ingress": {"enabled": false, "tls": false},
+  "strategy": {"type": "RollingUpdate"}
+}
 规则：
 1. 只允许输出 AppSpec 字段：schema_version, app, image, replicas, ports, env, resources, probes, ingress, strategy。
 2. 禁止输出 securityContext、privileged、hostPath、hostNetwork、hostPort、volumes、runAsUser 等任何字段。
-3. 不要输出 YAML、kubectl 命令、解释文字或 Markdown 代码块。
-4. 端口必须来自 Dockerfile EXPOSE 或仓库已有清单；镜像 digest 不得修改。
-5. 无法确定的字段保持缺省，不要猜测敏感值（密码、token、密钥）。
-6. 只做补全，不覆盖调用方已给出的高置信度字段。`
+3. probes.readiness 与 probes.liveness 是扁平对象，直接写 path、port 与超时参数；不要使用 Kubernetes 的 httpGet、http_get、initialDelaySeconds 等命名。
+4. 不要输出 YAML、kubectl 命令、解释文字或 Markdown 代码块。
+5. 端口必须来自 Dockerfile EXPOSE 或仓库已有清单；镜像 digest 不得修改。
+6. 无法确定的字段保持缺省，不要猜测敏感值（密码、token、密钥）。
+7. 只做补全，不覆盖调用方已给出的高置信度字段。`
 )
 
 // HTTPProvider 调用 OpenAI 兼容的 /chat/completions 接口。
@@ -148,7 +164,7 @@ func (p *HTTPProvider) Complete(ctx context.Context, req Request) (Response, err
 	if len(parsed.Choices) == 0 {
 		return Response{}, NewError(CodeInvalidOutput, "AI 响应缺少 choices")
 	}
-	content := stripCodeFence(parsed.Choices[0].Message.Content)
+	content := normalizeAIAppSpecJSON(stripCodeFence(parsed.Choices[0].Message.Content))
 
 	dec := json.NewDecoder(strings.NewReader(content))
 	dec.DisallowUnknownFields()

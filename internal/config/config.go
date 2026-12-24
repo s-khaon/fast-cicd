@@ -25,7 +25,7 @@ const (
 	defaultBuildTimeout    = 40 * time.Minute
 	defaultSnapshotLimit   = 200 << 20
 	defaultRunnerLease     = 10 * time.Minute
-	defaultAITimeout       = 20 * time.Second
+	defaultAITimeout       = 60 * time.Second
 	defaultPlanTTL         = 30 * time.Minute
 	defaultDeployTimeout   = 5 * time.Minute
 	defaultDeployPoll      = 2 * time.Second

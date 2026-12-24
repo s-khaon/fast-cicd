@@ -63,7 +63,11 @@ func (s *Server) runDeployWindowCycle(ctx context.Context, store deployWindowSto
 		if project.DeployWindowLastRun != nil && !project.DeployWindowLastRun.Before(windowStart) {
 			continue
 		}
-		go s.runScheduledDeploy(context.Background(), project, windowStart)
+		s.deployWindowWG.Add(1)
+		go func(project model.Project, windowStart time.Time) {
+			defer s.deployWindowWG.Done()
+			s.runScheduledDeploy(context.Background(), project, windowStart)
+		}(project, windowStart)
 	}
 }
 

@@ -723,7 +723,7 @@ func (s *Server) handleDeploymentStatus(w http.ResponseWriter, r *http.Request) 
 		s.writeClusterError(w, r, err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	fetched, err := cluster.Inspect(ctx, deployment.Namespace, deployment.AppName)
 	if err != nil {

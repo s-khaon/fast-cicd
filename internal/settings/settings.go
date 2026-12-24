@@ -314,7 +314,7 @@ var Definitions = []Definition{
 	},
 	{
 		Key: KeyAITimeout, Group: "ai", Label: "AI 超时", Type: "duration",
-		Default: "20s", EnvVar: "FAST_CICD_AI_TIMEOUT", validate: durationValue(5*time.Second, 2*time.Minute),
+		Default: "60s", EnvVar: "FAST_CICD_AI_TIMEOUT", validate: durationValue(5*time.Second, 2*time.Minute),
 	},
 	{
 		Key: KeyPlanTTL, Group: "runtime", Label: "DeployPlan 有效期", Type: "duration",

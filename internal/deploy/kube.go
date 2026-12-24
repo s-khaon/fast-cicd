@@ -7,8 +7,10 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -519,6 +521,9 @@ func (c *KubeCluster) Inspect(ctx context.Context, namespace, appName string) (W
 	case apierrors.IsForbidden(err):
 		return status, NewError(ErrRBACDenied, "无权读取 Deployment "+appName, "请在 target SA 的 Role 增加 deployments 的 get（只读）")
 	default:
+		if isTimeoutError(err) {
+			return status, NewError(ErrPreflight, "读取 Deployment 状态超时，请检查目标集群网络连通性")
+		}
 		return status, NewError(ErrPreflight, "读取 Deployment 状态失败")
 	}
 	// Pod 的致命状态（ImagePullBackOff 等）在这里不作为错误，详情页需要如实展示。
@@ -527,6 +532,18 @@ func (c *KubeCluster) Inspect(ctx context.Context, namespace, appName string) (W
 	}
 	status.Events = c.listAppEvents(ctx, namespace, appName, status.Pods)
 	return status, nil
+}
+
+// isTimeoutError 识别集群请求超时，便于把网络不可达与权限/解析类错误区分开。
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // listAppEvents 汇总 Deployment 与所属 Pod 的 namespace 事件，按最近时间倒序保留最近 50 条。

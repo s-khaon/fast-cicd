@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -102,12 +103,16 @@ type Server struct {
 
 	// notifySender 仅用于测试注入；生产为 nil，使用 notify.WebhookSender。
 	notifySender notify.Sender
+	// notifySync 仅用于测试：同步投递通知，避免测试替身被后台 goroutine 并发读写。
+	notifySync bool
 
 	deployFactory func(kube.AuthPayload) (deploy.Cluster, error)
 	deployTimeout time.Duration
 	deployPoll    time.Duration
 	deployDryRun  bool
-	deployAsync   bool
+	// deployWindowWG 跟踪定时窗口触发部署的 goroutine，便于测试同步。
+	deployWindowWG sync.WaitGroup
+	deployAsync    bool
 
 	// P1-lite 平台镜像自升级：selfKube 为空表示未启用或不在集群内。
 	selfKube       kubernetes.Interface
@@ -144,7 +149,7 @@ func New(cfg config.Config, st store.Store, log *slog.Logger, build BuildInfo) (
 		cfg.PlanTTL = 30 * time.Minute
 	}
 	if cfg.AITimeout <= 0 {
-		cfg.AITimeout = 20 * time.Second
+		cfg.AITimeout = 60 * time.Second
 	}
 	if cfg.DeployTimeout <= 0 {
 		cfg.DeployTimeout = 5 * time.Minute

@@ -200,19 +200,7 @@ func TestDeployWindowSchedulerDeploysLatestBuild(t *testing.T) {
 
 	// 一轮调度后自动发布最近成功构建。
 	srv.runDeployWindowCycle(context.Background(), st)
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		if len(st.deployments) == 1 {
-			var item model.Deployment
-			for _, d := range st.deployments {
-				item = d
-			}
-			if item.Status == model.DeploySucceeded {
-				break
-			}
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	srv.deployWindowWG.Wait()
 	if len(st.deployments) != 1 {
 		t.Fatalf("window deploy expected, deployments=%d", len(st.deployments))
 	}
@@ -249,7 +237,7 @@ func TestDeployWindowSchedulerDeploysLatestBuild(t *testing.T) {
 
 	// 触发权已被抢占：同一窗口内重复调度不再发布。
 	srv.runDeployWindowCycle(context.Background(), st)
-	time.Sleep(300 * time.Millisecond)
+	srv.deployWindowWG.Wait()
 	if len(st.deployments) != 1 || len(st.autoDeploys) != 1 {
 		t.Fatalf("window must deploy once per window: deployments=%d attempts=%d", len(st.deployments), len(st.autoDeploys))
 	}
