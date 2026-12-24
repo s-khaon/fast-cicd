@@ -122,7 +122,7 @@ func (s *Server) runScheduledDeploy(ctx context.Context, project model.Project, 
 		s.log.Info("deploy window: scheduled deploy started", "project_id", project.ID, "build_id", build.ID)
 	}
 	s.auditContext(runCtx, nil, &project.SpaceID, "deploy_window.start", "project", project.ID.String(), "SUCCESS")
-	s.runAutoDeploy(runCtx, attempt, project, build, artifact,
+	s.runAutoDeploy(runCtx, attempt, project, build, artifact, "",
 		"定时发布窗口触发：发布构建 "+shortSHA(build.CommitSHA)+"（ref: "+firstNonEmptyString(build.Ref, "-")+"）")
 }
 

@@ -89,7 +89,25 @@ func (s *Server) maybeAutoDeploy(ctx context.Context, build model.Build, artifac
 		s.log.Warn("auto deploy: load project failed", "build_id", build.ID, "error", err)
 		return
 	}
-	if !project.AutoDeployEnabled || !autoDeployRefMatch(project.AutoDeployRefs, build.Ref) {
+	environment := ""
+	ruleNote := ""
+	rules, supported, ruleErr := s.listAutoDeployRules(ctx, project)
+	if ruleErr != nil {
+		s.log.Warn("auto deploy: list rules failed", "project_id", project.ID, "error", ruleErr)
+		return
+	}
+	if supported && len(rules) > 0 {
+		// 配置了自动发布规则后由规则接管；全部停用即不自动发布，不回退旧开关。
+		matched := matchAutoDeployRule(rules, build.Ref, build.RefKind)
+		if matched == nil {
+			return
+		}
+		environment = matched.Environment
+		ruleNote = "，命中规则「" + matched.Name + "」"
+		if environment != "" {
+			ruleNote += "，目标环境 " + environment
+		}
+	} else if !project.AutoDeployEnabled || !autoDeployRefMatch(project.AutoDeployRefs, build.Ref) {
 		return
 	}
 	artifact := pickAutoDeployArtifact(project, artifacts)
@@ -100,25 +118,25 @@ func (s *Server) maybeAutoDeploy(ctx context.Context, build model.Build, artifac
 		BuildID:   build.ID,
 		Ref:       build.Ref,
 		Status:    model.AutoDeployStarted,
-		Reason:    "构建 " + shortSHA(build.CommitSHA) + " 成功，开始自动发布",
+		Reason:    "构建 " + shortSHA(build.CommitSHA) + " 成功" + ruleNote + "，开始自动发布",
 	})
 	if err != nil {
 		s.log.Error("auto deploy: create attempt failed", "build_id", build.ID, "error", err)
 		return
 	}
 	s.auditContext(ctx, nil, &build.SpaceID, "auto_deploy.start", "build", build.ID.String(), "SUCCESS")
-	note := "由构建 " + shortSHA(build.CommitSHA) + "（ref: " + firstNonEmptyString(build.Ref, "-") + "）成功后自动触发发布"
+	note := "由构建 " + shortSHA(build.CommitSHA) + "（ref: " + firstNonEmptyString(build.Ref, "-") + "）成功后自动触发发布" + ruleNote
 	if s.deployAsync {
 		// 部署可能持续数分钟，必须脱离请求生命周期执行。
-		go s.runAutoDeploy(context.Background(), attempt, project, build, artifact, note)
+		go s.runAutoDeploy(context.Background(), attempt, project, build, artifact, environment, note)
 		return
 	}
-	s.runAutoDeploy(ctx, attempt, project, build, artifact, note)
+	s.runAutoDeploy(ctx, attempt, project, build, artifact, environment, note)
 }
 
 // runAutoDeploy 走与手动部署一致的路径：生成 spec → 渲染 plan → 创建部署 → 执行，
 // 并在构建上留下 STARTED/SUCCEEDED/FAILED/SKIPPED 的站内记录；note 写入部署事件说明触发来源。
-func (s *Server) runAutoDeploy(ctx context.Context, attempt model.AutoDeployAttempt, project model.Project, build model.Build, artifact model.ImageArtifact, note string) {
+func (s *Server) runAutoDeploy(ctx context.Context, attempt model.AutoDeployAttempt, project model.Project, build model.Build, artifact model.ImageArtifact, environment, note string) {
 	runCtx, cancel := context.WithTimeout(ctx, autoDeployTimeout)
 	defer cancel()
 
@@ -140,7 +158,14 @@ func (s *Server) runAutoDeploy(ctx context.Context, attempt model.AutoDeployAtte
 		}
 	}()
 
-	environment, target, hasTarget, err := s.primaryEnvironmentTarget(runCtx, project)
+	var target model.Target
+	var hasTarget bool
+	var err error
+	if strings.TrimSpace(environment) == "" {
+		environment, target, hasTarget, err = s.primaryEnvironmentTarget(runCtx, project)
+	} else {
+		target, hasTarget, _, err = s.resolveProjectTarget(runCtx, project, environment)
+	}
 	if err != nil {
 		finish(model.AutoDeployFailed, "TARGET_LOAD_FAILED", "读取部署目标失败："+err.Error())
 		return

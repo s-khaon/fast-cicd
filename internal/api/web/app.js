@@ -412,6 +412,7 @@ const state = {
   webhookSecret: null,
   runnerTokenSecret: null,
   projectEnvironments: {},
+  projectAutoDeployRules: {},
   projectApprovals: {},
   projectPreviews: {},
   adminUsers: null,
@@ -1138,6 +1139,7 @@ async function loadRouteData(route) {
     if (route.tab === "builds" || route.tab === "settings") tasks.push(loadProjectRefs(route.id));
     if (route.tab === "settings" && can("project.read")) tasks.push(loadProjectWebhook(route.id).catch(() => {}));
     if (route.tab === "settings" && can("project.read")) tasks.push(loadProjectEnvironments(route.id).catch(() => {}));
+    if (route.tab === "settings" && can("project.read")) tasks.push(loadProjectAutoDeployRules(route.id).catch(() => {}));
     if (route.tab === "settings" && can("notification.read")) tasks.push(loadProjectNotifications(route.id).catch(() => {}));
     if (can("project.read")) tasks.push(loadProjectPreviews(route.id).catch(() => {}));
     if (can("deployment.read")) tasks.push(loadProjectApprovals(route.id).catch(() => {}));
@@ -2285,6 +2287,7 @@ function projectSettingsTab(project, projectId, detail) {
       </div>
     </div>
     ${projectEnvironmentsCard(project)}
+    ${projectAutoDeployRulesCard(project)}
     ${projectWebhookCard(project)}
     ${projectNotifyCard(project)}`;
 }
@@ -2425,6 +2428,164 @@ async function submitProjectEnvironments(form) {
   }
   toast("部署环境与晋级链已保存", "ok");
   renderCurrent();
+}
+
+// 项目设置里的自动发布规则：按 ref 类型与模式匹配，并决定自动发布到哪个环境。
+function projectAutoDeployRulesCard(project) {
+  const editable = can("project.update");
+  const disabled = disabledAttr(editable, "project.update");
+  const entry = state.projectAutoDeployRules[project.id];
+  if (!entry) {
+    return `<div class="card">
+      <div class="card-head"><div><div class="card-title">自动发布规则</div><div class="card-sub">按分支 / Tag 匹配并选择部署环境</div></div></div>
+      <div class="card-body"><div class="row between"><span class="hint">自动发布规则暂未加载或不可用。</span><button class="btn sm" type="button" data-action="refresh">重新加载</button></div></div>
+    </div>`;
+  }
+  const items = entry.items || [];
+  const maxRules = Number(entry.max_rules) || 50;
+  const envs = (state.projectEnvironments[project.id] && state.projectEnvironments[project.id].items) || [];
+  const envLabel = (name) => name ? esc(name) : `主环境${envs[0] ? `（${esc(envs[0].name)}）` : ""}`;
+  const refKindLabel = { any: "任意", branch: "分支", tag: "Tag" };
+  const matchLabel = { glob: "通配符", exact: "精确", regex: "正则" };
+  const heads = ["规则", "Ref 类型", "匹配方式", "部署环境", "优先级", "状态", "操作"];
+  const rows = items.map((rule) => [
+    td(`<span class="cell-title">${esc(rule.name)}</span><div class="cell-sub mono">${esc(rule.pattern)}</div>`),
+    td(esc(refKindLabel[rule.ref_kind] || rule.ref_kind)),
+    td(esc(matchLabel[rule.match_mode] || rule.match_mode)),
+    td(envLabel(rule.environment)),
+    td(esc(String(rule.priority))),
+    td(rule.enabled ? `<span class="badge ok">启用</span>` : `<span class="badge muted">停用</span>`),
+    td(`<div class="actions">
+      <button class="btn sm" type="button" data-action="auto-deploy-rule-edit" data-project="${project.id}" data-rule="${rule.id}" ${disabled}>编辑</button>
+      <button class="btn sm danger" type="button" data-action="auto-deploy-rule-delete" data-project="${project.id}" data-rule="${rule.id}" ${disabled}>删除</button>
+    </div>`),
+  ]);
+  const addDisabled = !editable || items.length >= maxRules;
+  return `<div class="card">
+      <div class="card-head"><div><div class="card-title">自动发布规则</div><div class="card-sub">按构建的 ref 类型与模式匹配，选择对应部署环境；优先级数字越小越先匹配</div></div><div class="right"><span class="badge outline">${items.length}/${maxRules} 条</span></div></div>
+      <div class="card-body">
+        ${editable ? "" : notice("warn", esc(permissionTip("project.update")))}
+        ${notice("info", "配置任意规则后由规则接管自动发布：全部停用即不自动发布；未配置规则时沿用「构建成功后立即自动发布」开关与精确白名单。规则命中的分支或 Tag 也会放行 Webhook 精确白名单，以触发构建。")}
+        ${table(heads, rows, "还没有配置自动发布规则。点击「新增规则」按分支或 Tag 自动发布到指定环境。")}
+        <div class="form-actions">
+          <button class="btn primary" type="button" data-action="auto-deploy-rule-add" data-project="${project.id}" ${addDisabled ? "disabled" : ""}>+ 新增规则</button>
+          <button class="btn" type="button" data-action="auto-deploy-rule-preview" data-project="${project.id}" ${can("project.read") ? "" : "disabled"}>测试匹配</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+async function loadProjectAutoDeployRules(projectId, force = false) {
+  const cached = state.projectAutoDeployRules[projectId];
+  if (!force && cached && Date.now() - (cached.loadedAt || 0) < 8000) return cached;
+  const data = await api(`/spaces/${state.space.id}/projects/${projectId}/auto-deploy-rules`);
+  state.projectAutoDeployRules[projectId] = {
+    items: data.items || [],
+    max_rules: data.max_rules || 50,
+    loadedAt: Date.now(),
+  };
+  return state.projectAutoDeployRules[projectId];
+}
+
+function openAutoDeployRuleModal(projectId, ruleId = "") {
+  const entry = state.projectAutoDeployRules[projectId];
+  const rule = ((entry && entry.items) || []).find((item) => item.id === ruleId) || {
+    name: "", ref_kind: "branch", match_mode: "glob", pattern: "", environment: "", priority: 100, enabled: true,
+  };
+  const envs = (state.projectEnvironments[projectId] && state.projectEnvironments[projectId].items) || [];
+  const primaryLabel = envs[0] ? `主环境（${envs[0].name}）` : "主环境";
+  const envOptions = `<option value="">${esc(primaryLabel)}</option>${envs.map((env) => `<option value="${esc(env.name)}" ${env.name === rule.environment ? "selected" : ""}>${esc(env.name)}</option>`).join("")}`;
+  openModal(ruleId ? "编辑自动发布规则" : "新增自动发布规则", `
+    <form id="auto-deploy-rule-form" data-form="auto-deploy-rule" data-project="${projectId}" data-rule="${ruleId}" class="stack-form">
+      <div class="form-grid">
+        <label class="field">规则名称<input name="name" required maxlength="80" value="${esc(rule.name || "")}" placeholder="例如：生产 Tag 发布"></label>
+        <label class="field">Ref 类型<select name="ref_kind">
+          <option value="any" ${rule.ref_kind === "any" ? "selected" : ""}>任意分支或 Tag</option>
+          <option value="branch" ${rule.ref_kind === "branch" ? "selected" : ""}>分支</option>
+          <option value="tag" ${rule.ref_kind === "tag" ? "selected" : ""}>Tag</option>
+        </select></label>
+        <label class="field">匹配方式<select name="match_mode">
+          <option value="glob" ${rule.match_mode === "glob" ? "selected" : ""}>通配符（* 和 ?）</option>
+          <option value="exact" ${rule.match_mode === "exact" ? "selected" : ""}>精确匹配</option>
+          <option value="regex" ${rule.match_mode === "regex" ? "selected" : ""}>正则表达式</option>
+        </select></label>
+        <label class="field">匹配模式<input name="pattern" required maxlength="255" value="${esc(rule.pattern || "")}" placeholder="release/* 或 v*"></label>
+        <label class="field">部署环境<select name="environment">${envOptions}</select></label>
+        <label class="field">优先级<input name="priority" type="number" min="0" max="9999" value="${esc(String(rule.priority == null ? 100 : rule.priority))}"><span class="hint">数字越小越先匹配</span></label>
+        <label class="check-field"><input type="checkbox" name="enabled" ${rule.enabled ? "checked" : ""}><span>启用规则</span></label>
+      </div>
+      <p class="hint">通配符模式锚定匹配整个 ref 名称，* 匹配任意字符（含 /），? 匹配单个字符。规则命中的 ref 会在 Webhook 白名单之外额外放行构建。</p>
+    </form>`, `<button class="btn" type="button" data-action="close-modal">取消</button><button class="btn primary" type="submit" form="auto-deploy-rule-form">保存规则</button>`);
+}
+
+async function submitAutoDeployRule(form) {
+  const projectId = form.dataset.project;
+  const ruleId = form.dataset.rule || "";
+  const fd = new FormData(form);
+  const body = {
+    name: String(fd.get("name") || "").trim(),
+    ref_kind: String(fd.get("ref_kind") || "any"),
+    match_mode: String(fd.get("match_mode") || "glob"),
+    pattern: String(fd.get("pattern") || "").trim(),
+    environment: String(fd.get("environment") || ""),
+    priority: Number(fd.get("priority") || 100),
+    enabled: !!(form.querySelector('[name="enabled"]') || {}).checked,
+  };
+  const base = `/spaces/${state.space.id}/projects/${projectId}/auto-deploy-rules`;
+  await api(ruleId ? `${base}/${ruleId}` : base, { method: ruleId ? "PUT" : "POST", body });
+  closeModal();
+  await loadProjectAutoDeployRules(projectId, true);
+  renderCurrent();
+  toast(ruleId ? "自动发布规则已更新" : "自动发布规则已创建", "ok");
+}
+
+function confirmDeleteAutoDeployRule(projectId, ruleId) {
+  const entry = state.projectAutoDeployRules[projectId];
+  const rule = ((entry && entry.items) || []).find((item) => item.id === ruleId);
+  if (!rule) return;
+  openModal("删除自动发布规则", `<p>确认删除规则「${esc(rule.name)}」？删除后命中的 ref 将不再自动发布。</p>`,
+    `<button class="btn" type="button" data-action="close-modal">取消</button><button class="btn danger" type="button" data-action="auto-deploy-rule-delete-confirm" data-project="${projectId}" data-rule="${ruleId}">删除</button>`);
+}
+
+async function deleteAutoDeployRule(projectId, ruleId) {
+  await api(`/spaces/${state.space.id}/projects/${projectId}/auto-deploy-rules/${ruleId}`, { method: "DELETE" });
+  closeModal();
+  await loadProjectAutoDeployRules(projectId, true);
+  renderCurrent();
+  toast("自动发布规则已删除", "ok");
+}
+
+function openAutoDeployRulePreviewModal(projectId) {
+  openModal("测试自动发布规则", `
+    <form id="auto-deploy-rule-preview-form" data-form="auto-deploy-rule-preview" data-project="${projectId}" class="stack-form">
+      <p class="hint">输入分支或 Tag 名称，查看当前会命中哪条规则或旧版自动发布配置；不会创建构建或部署。</p>
+      <div class="form-grid">
+        <label class="field">Ref 名称<input name="ref" required placeholder="release/1.0 或 v1.2.3"></label>
+        <label class="field">Ref 类型<select name="ref_kind">
+          <option value="branch">分支</option>
+          <option value="tag">Tag</option>
+        </select></label>
+      </div>
+      <div id="auto-deploy-rule-preview-result"></div>
+    </form>`, `<button class="btn" type="button" data-action="close-modal">关闭</button><button class="btn primary" type="submit" form="auto-deploy-rule-preview-form">测试匹配</button>`);
+}
+
+async function submitAutoDeployRulePreview(form) {
+  const projectId = form.dataset.project;
+  const fd = new FormData(form);
+  const data = await api(`/spaces/${state.space.id}/projects/${projectId}/auto-deploy-rules/preview`, {
+    method: "POST",
+    body: { ref: String(fd.get("ref") || "").trim(), ref_kind: String(fd.get("ref_kind") || "branch") },
+  });
+  const slot = $("#auto-deploy-rule-preview-result");
+  if (!slot) return;
+  const matched = data.matched_rule;
+  const modeLabel = data.mode === "rules" ? "规则模式" : "旧版自动发布";
+  const details = matched
+    ? `<div class="cell-sub">命中规则：${esc(matched.name)} · ${esc(matched.pattern)} · ${matched.environment ? `环境 ${esc(matched.environment)}` : "主环境"}</div>`
+    : "";
+  slot.innerHTML = notice(data.would_auto_deploy ? "info" : "warn",
+    `<b>${data.would_auto_deploy ? "会触发自动发布" : "不会触发自动发布"}</b>（${modeLabel}）：${esc(data.reason || "")}${details}`);
 }
 
 // 项目设置里的 Webhook 自动构建区块：GitHub / GitLab push & tag 事件触发构建。
@@ -8506,6 +8667,11 @@ async function handleAction(action, element) {
     case "project-drawer": openProjectDrawer(); break;
     case "env-add": envAdd(element.dataset.project); break;
     case "env-remove": envRemove(element.dataset.project, Number(element.dataset.index)); break;
+    case "auto-deploy-rule-add": openAutoDeployRuleModal(element.dataset.project); break;
+    case "auto-deploy-rule-edit": openAutoDeployRuleModal(element.dataset.project, element.dataset.rule); break;
+    case "auto-deploy-rule-delete": confirmDeleteAutoDeployRule(element.dataset.project, element.dataset.rule); break;
+    case "auto-deploy-rule-delete-confirm": await deleteAutoDeployRule(element.dataset.project, element.dataset.rule); break;
+    case "auto-deploy-rule-preview": openAutoDeployRulePreviewModal(element.dataset.project); break;
     case "env-move-up": envMove(element.dataset.project, Number(element.dataset.index), -1); break;
     case "env-move-down": envMove(element.dataset.project, Number(element.dataset.index), 1); break;
     case "project-detect": await detectProject(element); break;
@@ -8678,6 +8844,8 @@ async function onSubmit(event) {
     else if (kind === "project-edit") await submitProjectEdit(form);
     else if (kind === "project-webhook") await submitProjectWebhook(form);
     else if (kind === "project-environments") await submitProjectEnvironments(form);
+    else if (kind === "auto-deploy-rule") await submitAutoDeployRule(form);
+    else if (kind === "auto-deploy-rule-preview") await submitAutoDeployRulePreview(form);
     else if (kind === "change-password") await submitChangePassword(form);
     else if (kind === "credential") await submitCredential(form);
     else if (kind === "credential-rotate") await submitCredentialRotate(form);

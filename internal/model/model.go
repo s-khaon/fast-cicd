@@ -494,12 +494,14 @@ const (
 
 // Build 对应 build 表（含 M1 扩展字段）。
 type Build struct {
-	ID              uuid.UUID       `json:"id"`
-	SpaceID         uuid.UUID       `json:"space_id"`
-	ProjectID       uuid.UUID       `json:"project_id"`
-	CommitSHA       string          `json:"commit_sha"`
-	SnapshotHash    string          `json:"snapshot_hash"`
-	Ref             string          `json:"ref"`
+	ID           uuid.UUID `json:"id"`
+	SpaceID      uuid.UUID `json:"space_id"`
+	ProjectID    uuid.UUID `json:"project_id"`
+	CommitSHA    string    `json:"commit_sha"`
+	SnapshotHash string    `json:"snapshot_hash"`
+	Ref          string    `json:"ref"`
+	// RefKind 记录触发 ref 的类型（branch/tag），旧构建可能为空。
+	RefKind         string          `json:"ref_kind,omitempty"`
 	IdempotencyKey  string          `json:"idempotency_key"`
 	Status          string          `json:"status"`
 	ErrorCode       string          `json:"error_code"`
@@ -515,6 +517,39 @@ type Build struct {
 	CreatedAt       time.Time       `json:"created_at"`
 	UpdatedAt       time.Time       `json:"updated_at"`
 }
+
+// 构建 ref 类型常量。
+const (
+	BuildRefKindBranch = "branch"
+	BuildRefKindTag    = "tag"
+)
+
+// AutoDeployRule 是项目级自动发布规则：按 ref 类型与模式匹配，并选择部署环境。
+type AutoDeployRule struct {
+	ID          uuid.UUID `json:"id"`
+	SpaceID     uuid.UUID `json:"space_id"`
+	ProjectID   uuid.UUID `json:"project_id"`
+	Name        string    `json:"name"`
+	RefKind     string    `json:"ref_kind"`
+	MatchMode   string    `json:"match_mode"`
+	Pattern     string    `json:"pattern"`
+	Environment string    `json:"environment"`
+	Priority    int       `json:"priority"`
+	Enabled     bool      `json:"enabled"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// 自动发布规则 ref 类型与匹配模式。
+const (
+	AutoDeployRefAny    = "any"
+	AutoDeployRefBranch = "branch"
+	AutoDeployRefTag    = "tag"
+
+	AutoDeployMatchGlob  = "glob"
+	AutoDeployMatchExact = "exact"
+	AutoDeployMatchRegex = "regex"
+)
 
 // BuildLog 是构建日志行（build_log 表）。
 type BuildLog struct {

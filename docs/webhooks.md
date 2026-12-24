@@ -1,6 +1,6 @@
 # Webhook 自动构建与 PR/MR 预览环境
 
-Webhook 把「代码 push / tag → 自动构建」接进平台：GitHub 或自建 GitLab 项目配置回调后，推送事件会按项目绑定的源码凭证与镜像仓库凭证触发与手动构建一致的构建流程；构建成功后如果项目启用了「发布自动化」，仍按原有自动发布与定时发布窗口规则继续执行。
+Webhook 把「代码 push / tag → 自动构建」接进平台：GitHub 或自建 GitLab 项目配置回调后，推送事件会按项目绑定的源码凭证与镜像仓库凭证触发与手动构建一致的构建流程；构建成功后可继续按项目级「自动发布规则」或旧版自动发布开关与定时发布窗口执行。
 
 可选开启 **PR / MR 预览环境**（默认关闭）：为每个 GitHub Pull Request / GitLab Merge Request 构建并部署独立的临时预览应用与访问域名，PR 关闭/合并或到期后自动清理集群资源。
 
@@ -33,11 +33,11 @@ Webhook 把「代码 push / tag → 自动构建」接进平台：GitHub 或自�
   - GitLab：`Push Hook`、`Tag Push Hook` 与 `Merge Request Hook`（open / update / reopen / close / merge）；其他事件返回 200 ignored。
 - 只接受 `refs/heads/<branch>` 与 `refs/tags/<tag>`；其他 ref 返回 200 ignored。
 - 删除分支 / 删除 tag 的事件（`after` 全为 0 或 `deleted=true`）不创建构建，返回 `ref_deleted`。
-- `refs` 白名单是**精确匹配**，可带或不带 `refs/heads/`、`refs/tags/` 前缀；不区分 branch 与 tag 同名（与自动发布白名单一致），最多 20 项、不支持通配符和空格。
+- `refs` 白名单是**精确匹配**，可带或不带 `refs/heads/`、`refs/tags/` 前缀；不区分 branch 与 tag 同名，最多 20 项、不支持通配符和空格。若 ref 未命中该白名单，但命中了项目已启用的自动发布规则，仍会放行触发构建。
 - 事件仓库路径必须与项目绑定仓库一致（`owner/repo` 或 `group/project`，忽略大小写）；不一致返回 422 `WEBHOOK_REPO_MISMATCH`。
 - 项目未通过校验（`status != READY`）时返回 200 ignored `project_not_ready`，不创建构建。
 - 幂等：使用与手动构建相同的 `idempotency_key`（项目、commit、ref、Dockerfile、构建参数、registry 凭证与密钥列表），相同输入重放返回 200 `deduplicated` 和已有构建，不产生重复构建。
-- 构建成功后的自动发布与定时发布窗口逻辑不变：由项目「发布自动化」开关与 `auto_deploy_refs` / `deploy_window_*` 控制，与 Webhook 的 `refs` 白名单分别生效；PR/MR 预览构建不会触发主发布或定时发布窗口（最近成功构建查询会排除预览构建）。
+- 构建成功后的自动发布：项目配置了任意自动发布规则时由规则接管（按优先级、ref 类型与模式匹配，并选择规则绑定的部署环境；全部停用即不自动发布，不回退旧开关）；未配置规则时沿用项目「发布自动化」开关与 `auto_deploy_refs` / `deploy_window_*` 精确白名单。PR/MR 预览构建不会触发主发布或定时发布窗口（最近成功构建查询会排除预览构建）。
 
 ## 2.1 PR / MR 预览环境
 
@@ -49,6 +49,14 @@ Webhook 把「代码 push / tag → 自动构建」接进平台：GitHub 或自�
 - 预览环境不使用环境审批闸门，也不参与 `auto_promote`；历史预览构建记录可在项目构建列表查看，预览部署记录与普通部署共用详情页（environment 为 `preview-pr-<n>`）。
 - 手动关闭：`POST /api/v1/spaces/{sid}/projects/{pid}/previews/{prid}/close`（需要 `project.update`），立即清理资源并标记 `CLOSED`。
 - 审计：`webhook.preview`、`preview.deploy`、`preview.active`、`preview.close`、`preview.expire`（失败记录 `FAILURE`）。
+
+## 2.2 自动发布规则
+
+- 每个项目最多 50 条规则，字段：`name`、`ref_kind`（`any` / `branch` / `tag`）、`match_mode`（`glob` / `exact` / `regex`）、`pattern`、`environment`（留空表示主环境，否则必须是项目已配置的部署环境）、`priority`（0-9999，数字越小越先匹配）、`enabled`。
+- `glob` 支持 `*`（匹配任意字符，含 `/`）与 `?`（单个字符），锚定匹配整个 ref 名称；`regex` 使用 Go 正则直接匹配 ref 名称；匹配前会去掉 `refs/heads/`、`refs/tags/`、`tags/` 前缀。
+- 规则命中的 ref 会在 Webhook 精确白名单之外额外放行构建；构建记录保存 `ref_kind`（branch/tag），用于区分同名分支与 Tag。旧构建 `ref_kind` 为空时只按 ref 模式匹配。
+- 自动发布尝试的初始 reason 与部署事件会记录命中规则名称与目标环境；配置了规则但全部停用时不会回退到旧版自动发布开关。
+- 配置支持「测试匹配」接口，只返回命中结果与原因，不会创建构建或部署。
 
 ## 3. 安全模型
 
@@ -74,6 +82,11 @@ Webhook 把「代码 push / tag → 自动构建」接进平台：GitHub 或自�
 | POST | `/api/v1/webhooks/gitlab/{pid}` | 公开（`X-Gitlab-Token`） | GitLab Push Hook / Tag Push Hook / Merge Request Hook 回调 |
 | GET | `/api/v1/spaces/{sid}/projects/{pid}/previews` | `project.read` | 最近 50 条 PR/MR 预览记录（状态、构建/部署 ID、host/url、TTL） |
 | POST | `/api/v1/spaces/{sid}/projects/{pid}/previews/{prid}/close` | `project.update` | 手动关闭预览并清理集群资源 |
+| GET | `/api/v1/spaces/{sid}/projects/{pid}/auto-deploy-rules` | `project.read` | 列出项目自动发布规则（按 priority、创建时间排序） |
+| POST | `/api/v1/spaces/{sid}/projects/{pid}/auto-deploy-rules` | `project.update` | 创建规则 `{name, ref_kind, match_mode, pattern, environment, priority, enabled}` |
+| PUT | `/api/v1/spaces/{sid}/projects/{pid}/auto-deploy-rules/{rid}` | `project.update` | 更新规则字段，语义同创建 |
+| DELETE | `/api/v1/spaces/{sid}/projects/{pid}/auto-deploy-rules/{rid}` | `project.update` | 删除规则 |
+| POST | `/api/v1/spaces/{sid}/projects/{pid}/auto-deploy-rules/preview` | `project.read` | 测试 `{ref, ref_kind}` 命中哪条规则或旧版配置；不创建构建/部署 |
 
 配置响应示例：
 
@@ -118,4 +131,7 @@ A：不是。`ref_filtered` / `ref_deleted` / `event_not_supported` 属于预期
 A：不能，旧密钥立即失效。轮换后需把新密钥更新到 GitHub Secret 或 GitLab Secret token。
 
 **Q：Webhook 构建可以自动发布吗？**
-A：可以。Webhook 只负责触发构建；项目设置里的「构建成功后立即自动发布」和「定时发布窗口」按各自规则生效，两者独立配置。
+A：可以。Webhook 只负责触发构建；构建成功后的环境选择由项目「自动发布规则」决定（支持分支/Tag 类型、通配符/精确/正则与优先级）；未配置规则时沿用「构建成功后立即自动发布」和「定时发布窗口」的旧版配置。
+
+**Q：为什么配了自动发布规则，构建成功后没有自动发布？**
+A：确认项目是否已有规则但全部处于停用状态（规则模式不会回退旧开关），以及规则的 ref 类型、匹配模式和优先级是否命中该次构建；可在项目设置点击「测试匹配」验证。另需注意规则绑定的部署环境必须存在且 target 可用。

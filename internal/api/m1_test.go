@@ -28,20 +28,21 @@ const testRunnerToken = "runner-token-for-tests-0123456789"
 // m1Store 在 M0 fakeStore 之上补齐 M1 需要的存储方法（内存实现）。
 type m1Store struct {
 	*fakeStore
-	spaces        map[uuid.UUID]model.Space
-	projects      map[uuid.UUID]model.Project
-	sources       map[uuid.UUID]model.SourceConnection
-	builds        map[uuid.UUID]model.Build
-	logs          map[uuid.UUID][]model.BuildLog
-	artifacts     map[uuid.UUID][]model.ImageArtifact
-	runners       map[string]model.Runner
-	environments  map[uuid.UUID][]model.ProjectEnvironment
-	approvals     map[uuid.UUID]model.PromotionApproval
-	approvalVotes map[uuid.UUID][]model.PromotionApprovalVote
-	transitions   []model.StateTransition
-	rateBuckets   map[string]testRateBucket
-	loginAttempts map[string]testLoginAttempt
-	previews      map[uuid.UUID]model.ProjectPreview
+	spaces          map[uuid.UUID]model.Space
+	projects        map[uuid.UUID]model.Project
+	sources         map[uuid.UUID]model.SourceConnection
+	builds          map[uuid.UUID]model.Build
+	logs            map[uuid.UUID][]model.BuildLog
+	artifacts       map[uuid.UUID][]model.ImageArtifact
+	runners         map[string]model.Runner
+	environments    map[uuid.UUID][]model.ProjectEnvironment
+	approvals       map[uuid.UUID]model.PromotionApproval
+	approvalVotes   map[uuid.UUID][]model.PromotionApprovalVote
+	transitions     []model.StateTransition
+	rateBuckets     map[string]testRateBucket
+	loginAttempts   map[string]testLoginAttempt
+	previews        map[uuid.UUID]model.ProjectPreview
+	autoDeployRules map[uuid.UUID][]model.AutoDeployRule
 }
 
 type testRateBucket struct {
@@ -59,20 +60,21 @@ type testLoginAttempt struct {
 
 func newM1Store() *m1Store {
 	return &m1Store{
-		fakeStore:     newFakeStore(),
-		spaces:        map[uuid.UUID]model.Space{},
-		projects:      map[uuid.UUID]model.Project{},
-		sources:       map[uuid.UUID]model.SourceConnection{},
-		builds:        map[uuid.UUID]model.Build{},
-		logs:          map[uuid.UUID][]model.BuildLog{},
-		artifacts:     map[uuid.UUID][]model.ImageArtifact{},
-		runners:       map[string]model.Runner{},
-		environments:  map[uuid.UUID][]model.ProjectEnvironment{},
-		approvals:     map[uuid.UUID]model.PromotionApproval{},
-		approvalVotes: map[uuid.UUID][]model.PromotionApprovalVote{},
-		rateBuckets:   map[string]testRateBucket{},
-		loginAttempts: map[string]testLoginAttempt{},
-		previews:      map[uuid.UUID]model.ProjectPreview{},
+		fakeStore:       newFakeStore(),
+		spaces:          map[uuid.UUID]model.Space{},
+		projects:        map[uuid.UUID]model.Project{},
+		sources:         map[uuid.UUID]model.SourceConnection{},
+		builds:          map[uuid.UUID]model.Build{},
+		logs:            map[uuid.UUID][]model.BuildLog{},
+		artifacts:       map[uuid.UUID][]model.ImageArtifact{},
+		runners:         map[string]model.Runner{},
+		environments:    map[uuid.UUID][]model.ProjectEnvironment{},
+		approvals:       map[uuid.UUID]model.PromotionApproval{},
+		approvalVotes:   map[uuid.UUID][]model.PromotionApprovalVote{},
+		rateBuckets:     map[string]testRateBucket{},
+		loginAttempts:   map[string]testLoginAttempt{},
+		previews:        map[uuid.UUID]model.ProjectPreview{},
+		autoDeployRules: map[uuid.UUID][]model.AutoDeployRule{},
 	}
 }
 
@@ -336,6 +338,63 @@ func (m *m1Store) ListProjectEnvironments(_ context.Context, spaceID, projectID 
 	}
 	out := append([]model.ProjectEnvironment(nil), m.environments[projectID]...)
 	return out, nil
+}
+
+func (m *m1Store) ListAutoDeployRules(_ context.Context, spaceID, projectID uuid.UUID) ([]model.AutoDeployRule, error) {
+	p, ok := m.projects[projectID]
+	if !ok || p.SpaceID != spaceID {
+		return nil, store.ErrNotFound
+	}
+	out := append([]model.AutoDeployRule(nil), m.autoDeployRules[projectID]...)
+	return out, nil
+}
+
+func (m *m1Store) CreateAutoDeployRule(_ context.Context, rule model.AutoDeployRule) (model.AutoDeployRule, error) {
+	p, ok := m.projects[rule.ProjectID]
+	if !ok || p.SpaceID != rule.SpaceID {
+		return model.AutoDeployRule{}, store.ErrNotFound
+	}
+	if rule.ID == uuid.Nil {
+		rule.ID = uuid.New()
+	}
+	now := time.Unix(1000, 0).Add(time.Duration(len(m.autoDeployRules[rule.ProjectID])) * time.Second)
+	if rule.CreatedAt.IsZero() {
+		rule.CreatedAt = now
+	}
+	rule.UpdatedAt = now
+	m.autoDeployRules[rule.ProjectID] = append(m.autoDeployRules[rule.ProjectID], rule)
+	return rule, nil
+}
+
+func (m *m1Store) UpdateAutoDeployRule(_ context.Context, rule model.AutoDeployRule) (model.AutoDeployRule, error) {
+	rules := m.autoDeployRules[rule.ProjectID]
+	for i := range rules {
+		if rules[i].ID != rule.ID {
+			continue
+		}
+		rule.CreatedAt = rules[i].CreatedAt
+		rule.UpdatedAt = rules[i].CreatedAt.Add(time.Second)
+		rules[i] = rule
+		m.autoDeployRules[rule.ProjectID] = rules
+		return rule, nil
+	}
+	return model.AutoDeployRule{}, store.ErrNotFound
+}
+
+func (m *m1Store) DeleteAutoDeployRule(_ context.Context, spaceID, projectID, ruleID uuid.UUID) error {
+	p, ok := m.projects[projectID]
+	if !ok || p.SpaceID != spaceID {
+		return store.ErrNotFound
+	}
+	rules := m.autoDeployRules[projectID]
+	for i := range rules {
+		if rules[i].ID != ruleID {
+			continue
+		}
+		m.autoDeployRules[projectID] = append(rules[:i], rules[i+1:]...)
+		return nil
+	}
+	return store.ErrNotFound
 }
 
 func (m *m1Store) approvalWithVotes(a model.PromotionApproval) model.PromotionApproval {

@@ -27,6 +27,7 @@ import (
 
 type createBuildRequest struct {
 	Ref                  string                 `json:"ref"`
+	RefKind              string                 `json:"-"`
 	RegistryCredentialID string                 `json:"registry_credential_id"`
 	ImageRepository      string                 `json:"image_repository"`
 	DockerfilePaths      []string               `json:"dockerfile_paths"`
@@ -280,6 +281,14 @@ func (s *Server) triggerBuild(ctx context.Context, project model.Project, req cr
 	if ref == "" {
 		ref = sc.DefaultBranch
 	}
+	refKind := strings.TrimSpace(req.RefKind)
+	if refKind != model.BuildRefKindBranch && refKind != model.BuildRefKindTag {
+		if strings.HasPrefix(ref, "refs/tags/") || strings.HasPrefix(ref, "tags/") {
+			refKind = model.BuildRefKindTag
+		} else {
+			refKind = model.BuildRefKindBranch
+		}
+	}
 	commit, err := provider.ResolveRef(ctx, ref)
 	if err != nil {
 		return model.Build{}, false, err
@@ -395,6 +404,7 @@ func (s *Server) triggerBuild(ctx context.Context, project model.Project, req cr
 		ProjectID:      pid,
 		CommitSHA:      commit,
 		Ref:            ref,
+		RefKind:        refKind,
 		IdempotencyKey: idempotencyKey,
 		Status:         model.BuildQueued,
 		ConfigJSON:     configJSON,

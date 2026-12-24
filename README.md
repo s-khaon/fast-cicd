@@ -24,7 +24,7 @@ fast-cicd 把这条链路收进一个自托管平台：**平台不安装/不升�
 | 模块 | 能力 |
 |---|---|
 | 接入 | GitHub（PAT / App）、自建 GitLab（PAT）、SSH 服务器路径；分支与 Dockerfile 在线校验；只读快照流式转发，源码不落控制面磁盘 |
-| 触发 | 手动构建；GitHub / 自建 GitLab Webhook push/tag 自动触发构建，精确分支/tag 白名单，GitHub HMAC-SHA256 签名与 GitLab Token 校验，事件幂等去重 |
+| 触发 | 手动构建；GitHub / 自建 GitLab Webhook push/tag 自动触发构建，精确分支/tag 白名单；项目级自动发布规则（分支/Tag、通配符/精确/正则、优先级、目标环境）；GitHub HMAC-SHA256 签名与 GitLab Token 校验，事件幂等去重 |
 | 构建 | rootless BuildKit Runner（pull 模型），无 `docker.sock`、无 `privileged`/`hostPath`；构建参数与 `--secret`；代理与镜像源；Harbor digest 回读；SSE 日志与失败分类；幂等构建 |
 | AI AppSpec | 从 Dockerfile、已有 K8s 清单、`.env.example` 抽取证据（文件 + 行号）；固定 Schema；逐字段置信度；内置规则 Provider 离线可用，可接 OpenAI 兼容网关 |
 | 确认闸门 | 语义校验拦截端口、digest、privileged、hostPath、hostNetwork、Ingress host 冲突；确定性渲染；清单预览与 diff；不可变 DeployPlan（默认 30 分钟过期） |
@@ -442,7 +442,7 @@ Runner 内部 API（`X-Runner-Token`，支持平台管理员签发的单 Runner 
 - 部署为异步执行，进程重启后停留在 `DEPLOYING` 的记录不会自动恢复。
 - 注册仅在有效空间邀请下开放（必须携带 invite token 且邮箱匹配）；已登录用户可通过 `POST /api/v1/me/password` 修改密码；启用 SMTP 后可通过 `POST /api/v1/auth/forgot-password` 自助找回（30 分钟一次性邮件链接），否则由平台管理员在「设置与审计 → 用户」重置密码、禁用/启用账号。成员邀请流程见 [docs/members.md](docs/members.md)。
 - 会话为无状态签名 Cookie：退出仅清除客户端 Cookie；修改密码、管理员重置密码或禁用账号会使目标用户此前签发的旧会话失效，启用不会恢复旧会话；轮换 `FAST_CICD_SESSION_SECRET` 可使全部会话失效。
-- 构建支持手动触发与 GitHub / 自建 GitLab Webhook push/tag 自动构建；ref 白名单为精确匹配，不支持通配符/规则引擎，也不配合分支保护与人工审批。可选开启 PR/MR 预览环境（默认关闭）：每个 PR/MR 在项目主 target namespace 中以独立应用名 `<project-app>-pr-<n>` 部署，需要 target 配置 Base Domain；PR 关闭/合并或超过 TTL 后清理 Deployment/Service/Ingress 与平台托管 ConfigMap/Secret，共享 PVC、镜像仓库 imagePullSecret 与历史构建/部署记录保留；不支持自定义预览 namespace 或 PR 审批门禁。
+- 构建支持手动触发与 GitHub / 自建 GitLab Webhook push/tag 自动构建；Webhook 的 `refs` 白名单仍为精确匹配、不区分同名分支与 Tag；自动发布侧支持项目级规则（分支/Tag 类型、通配符/精确/正则、优先级与目标环境），配置规则后由规则接管自动发布，命中规则的分支/Tag 也会放行 Webhook 白名单以触发构建，但尚未集成分支保护与人工 PR 审批门禁。可选开启 PR/MR 预览环境（默认关闭）：每个 PR/MR 在项目主 target namespace 中以独立应用名 `<project-app>-pr-<n>` 部署，需要 target 配置 Base Domain；PR 关闭/合并或超过 TTL 后清理 Deployment/Service/Ingress 与平台托管 ConfigMap/Secret，共享 PVC、镜像仓库 imagePullSecret 与历史构建/部署记录保留；不支持自定义预览 namespace 或 PR 审批门禁。
 - Runner 每个任务启动独立 `buildkitd`，不复用跨任务构建缓存；高并发建议横向扩容副本。Runner 管理页支持排空/恢复领取；平台管理员可签发/轮换/吊销单 Runner 独立 Token（绑定 Runner ID，旧 Token 立即失效），Helm 内置 Runner 默认仍使用部署级共享 Token。
 - Runner 崩溃后构建会停留在 BUILDING，直到租约到期；未实现自动回收。
 - 登录失败锁定、凭证测试与邀请/找回密码限流使用 PostgreSQL 共享状态（本地固定窗口作为第一层），多副本共享阈值；状态每 48 小时清理一次，生产仍建议在 Ingress/网关层叠加入口限流。

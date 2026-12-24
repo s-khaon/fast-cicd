@@ -1573,6 +1573,71 @@ func (p *Postgres) ListProjectEnvironments(ctx context.Context, spaceID, project
 	return out, rows.Err()
 }
 
+const autoDeployRuleColumns = `id, space_id, project_id, name, ref_kind, match_mode, pattern, environment,
+	priority, enabled, created_at, updated_at`
+
+func scanAutoDeployRule(row pgx.Row) (model.AutoDeployRule, error) {
+	var rule model.AutoDeployRule
+	err := row.Scan(&rule.ID, &rule.SpaceID, &rule.ProjectID, &rule.Name, &rule.RefKind, &rule.MatchMode,
+		&rule.Pattern, &rule.Environment, &rule.Priority, &rule.Enabled, &rule.CreatedAt, &rule.UpdatedAt)
+	return rule, mapErr(err)
+}
+
+func (p *Postgres) ListAutoDeployRules(ctx context.Context, spaceID, projectID uuid.UUID) ([]model.AutoDeployRule, error) {
+	rows, err := p.pool.Query(ctx, `SELECT `+autoDeployRuleColumns+`
+		FROM project_auto_deploy_rule
+		WHERE space_id=$1 AND project_id=$2
+		ORDER BY priority ASC, created_at ASC, id ASC`, spaceID, projectID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.AutoDeployRule{}
+	for rows.Next() {
+		rule, err := scanAutoDeployRule(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rule)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) CreateAutoDeployRule(ctx context.Context, rule model.AutoDeployRule) (model.AutoDeployRule, error) {
+	if rule.ID == uuid.Nil {
+		rule.ID = uuid.New()
+	}
+	row := p.pool.QueryRow(ctx, `
+		INSERT INTO project_auto_deploy_rule (id, space_id, project_id, name, ref_kind, match_mode, pattern, environment, priority, enabled)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		RETURNING `+autoDeployRuleColumns,
+		rule.ID, rule.SpaceID, rule.ProjectID, rule.Name, rule.RefKind, rule.MatchMode, rule.Pattern, rule.Environment, rule.Priority, rule.Enabled)
+	return scanAutoDeployRule(row)
+}
+
+func (p *Postgres) UpdateAutoDeployRule(ctx context.Context, rule model.AutoDeployRule) (model.AutoDeployRule, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE project_auto_deploy_rule
+		SET name=$4, ref_kind=$5, match_mode=$6, pattern=$7, environment=$8, priority=$9, enabled=$10, updated_at=now()
+		WHERE id=$1 AND space_id=$2 AND project_id=$3
+		RETURNING `+autoDeployRuleColumns,
+		rule.ID, rule.SpaceID, rule.ProjectID, rule.Name, rule.RefKind, rule.MatchMode, rule.Pattern, rule.Environment, rule.Priority, rule.Enabled)
+	return scanAutoDeployRule(row)
+}
+
+func (p *Postgres) DeleteAutoDeployRule(ctx context.Context, spaceID, projectID, ruleID uuid.UUID) error {
+	tag, err := p.pool.Exec(ctx, `
+		DELETE FROM project_auto_deploy_rule
+		WHERE id=$1 AND space_id=$2 AND project_id=$3`, ruleID, spaceID, projectID)
+	if err != nil {
+		return mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
 // ReplaceProjectEnvironments 整体替换项目环境列表，并把首个环境的 target 同步为项目默认 target。
 func (p *Postgres) ReplaceProjectEnvironments(ctx context.Context, spaceID, projectID uuid.UUID, envs []model.ProjectEnvironment) (model.Project, []model.ProjectEnvironment, error) {
 	tx, err := p.pool.Begin(ctx)
@@ -2272,14 +2337,14 @@ func (p *Postgres) DeleteDemoProject(ctx context.Context, spaceID, projectID uui
 	return tx.Commit(ctx)
 }
 
-const buildColumns = `id, space_id, project_id, commit_sha, snapshot_hash, ref, idempotency_key,
+const buildColumns = `id, space_id, project_id, commit_sha, snapshot_hash, ref, ref_kind, idempotency_key,
 	status, error_code, error_detail, config_json, build_args, snapshot_bytes, runner_id,
 	cancel_requested, lease_expires_at, started_at, finished_at, created_at, updated_at`
 
 func scanBuild(row pgx.Row) (model.Build, error) {
 	var b model.Build
 	var config, args []byte
-	err := row.Scan(&b.ID, &b.SpaceID, &b.ProjectID, &b.CommitSHA, &b.SnapshotHash, &b.Ref,
+	err := row.Scan(&b.ID, &b.SpaceID, &b.ProjectID, &b.CommitSHA, &b.SnapshotHash, &b.Ref, &b.RefKind,
 		&b.IdempotencyKey, &b.Status, &b.ErrorCode, &b.ErrorDetail, &config, &args,
 		&b.SnapshotBytes, &b.RunnerID, &b.CancelRequested, &b.LeaseExpiresAt,
 		&b.StartedAt, &b.FinishedAt, &b.CreatedAt, &b.UpdatedAt)
@@ -2299,12 +2364,12 @@ func (p *Postgres) CreateBuild(ctx context.Context, b model.Build) (model.Build,
 		b.BuildArgs = json.RawMessage(`{}`)
 	}
 	row := p.pool.QueryRow(ctx, `
-		INSERT INTO build (id, space_id, project_id, commit_sha, snapshot_hash, ref, idempotency_key,
+		INSERT INTO build (id, space_id, project_id, commit_sha, snapshot_hash, ref, ref_kind, idempotency_key,
 			status, config_json, build_args)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
 		ON CONFLICT (idempotency_key) DO NOTHING
 		RETURNING `+buildColumns,
-		b.ID, b.SpaceID, b.ProjectID, b.CommitSHA, b.SnapshotHash, b.Ref, b.IdempotencyKey,
+		b.ID, b.SpaceID, b.ProjectID, b.CommitSHA, b.SnapshotHash, b.Ref, b.RefKind, b.IdempotencyKey,
 		b.Status, b.ConfigJSON, b.BuildArgs)
 	created, err := scanBuild(row)
 	if err == nil {

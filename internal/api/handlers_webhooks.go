@@ -438,12 +438,12 @@ func (s *Server) finishWebhookIgnored(w http.ResponseWriter, reason string) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ignored", "reason": reason})
 }
 
-func (s *Server) triggerWebhookBuild(w http.ResponseWriter, r *http.Request, project model.Project, ref string) {
+func (s *Server) triggerWebhookBuild(w http.ResponseWriter, r *http.Request, project model.Project, ref, refKind string) {
 	if project.Status != model.ProjectReady {
 		s.finishWebhookIgnored(w, "project_not_ready")
 		return
 	}
-	created, reused, err := s.triggerBuild(r.Context(), project, createBuildRequest{Ref: ref}, nil)
+	created, reused, err := s.triggerBuild(r.Context(), project, createBuildRequest{Ref: ref, RefKind: refKind}, nil)
 	if err != nil {
 		if s.log != nil {
 			s.log.Warn("webhook build trigger failed", "project_id", project.ID, "ref", ref, "error", err)
@@ -645,7 +645,7 @@ func (s *Server) processWebhookDelivery(w http.ResponseWriter, r *http.Request, 
 		writeError(w, r, http.StatusUnprocessableEntity, "WEBHOOK_REPO_MISMATCH", "Webhook 事件仓库与项目仓库不匹配")
 		return
 	}
-	refName, _, ok := parseWebhookRef(delivery.Ref)
+	refName, refKind, ok := parseWebhookRef(delivery.Ref)
 	if !ok {
 		s.finishWebhookIgnored(w, "ref_not_supported")
 		return
@@ -654,9 +654,9 @@ func (s *Server) processWebhookDelivery(w http.ResponseWriter, r *http.Request, 
 		s.finishWebhookIgnored(w, "ref_deleted")
 		return
 	}
-	if !autoDeployRefMatch(project.WebhookRefs, refName) {
+	if !autoDeployRefMatch(project.WebhookRefs, refName) && !s.autoDeployRuleAllowsRef(r.Context(), project, refName, refKind) {
 		s.finishWebhookIgnored(w, "ref_filtered")
 		return
 	}
-	s.triggerWebhookBuild(w, r, project, refName)
+	s.triggerWebhookBuild(w, r, project, refName, refKind)
 }

@@ -236,6 +236,33 @@ try {
     assert.equal(await overflowX(page), 0, "目标页不应横向溢出");
   }
 
+  // 项目设置：自动发布规则新增、测试匹配与删除。
+  const ruleProjectId = await page.evaluate(async () => {
+    const sid = state.space && state.space.id;
+    if (!sid) return null;
+    const res = await fetch(`/api/v1/spaces/${encodeURIComponent(sid)}/projects`);
+    const data = await res.json();
+    return (data.items || [])[0]?.id || null;
+  });
+  assert.ok(ruleProjectId, "需要至少一个项目来验证自动发布规则");
+  await gotoHash(page, `#/projects/${ruleProjectId}/settings`);
+  await page.waitForFunction(() => document.querySelector("#page")?.textContent.includes("自动发布规则"));
+  await page.locator("[data-action='auto-deploy-rule-add']").click();
+  await page.fill("#auto-deploy-rule-form [name='name']", "UI回归规则");
+  await page.selectOption("#auto-deploy-rule-form [name='ref_kind']", "branch");
+  await page.fill("#auto-deploy-rule-form [name='pattern']", "ui-regression/*");
+  await page.locator("button[type='submit'][form='auto-deploy-rule-form']").click();
+  await page.waitForFunction(() => document.querySelector("#page")?.textContent.includes("UI回归规则"));
+  await page.locator("[data-action='auto-deploy-rule-preview']").click();
+  await page.fill("#auto-deploy-rule-preview-form [name='ref']", "ui-regression/test");
+  await page.locator("button[type='submit'][form='auto-deploy-rule-preview-form']").click();
+  await page.waitForFunction(() => (document.querySelector("#auto-deploy-rule-preview-result")?.textContent || "").includes("会触发自动发布"));
+  await page.locator("#modal-root .modal-head [data-action='close-modal']").click();
+  await page.locator("[data-action='auto-deploy-rule-delete']").first().click();
+  await page.locator("[data-action='auto-deploy-rule-delete-confirm']").click();
+  await page.waitForFunction(() => !document.querySelector("#page")?.textContent.includes("UI回归规则"));
+  assert.equal(await overflowX(page), 0, "项目设置自动发布规则不应横向溢出");
+
   // 移动端：390px 下核心页面无横向溢出，菜单可开合。
   const mobile = await browser.newContext({
     viewport: { width: 390, height: 844 },
@@ -359,7 +386,7 @@ try {
   await mpage.waitForFunction((n) => document.querySelectorAll("[data-env-row]").length === n, rowsBefore);
 
   assert.deepEqual(errors, [], `存在控制台或页面错误：\n${errors.join("\n")}`);
-  console.log("UI regression passed: audit/credentials/builds pagination, deployment status states, overflow, mobile menu, wizard env state, help popover");
+  console.log("UI regression passed: audit/credentials/builds pagination, deployment status states, auto deploy rules, overflow, mobile menu, wizard env state, help popover");
 } finally {
   await browser.close();
 }
