@@ -224,6 +224,7 @@ kubectl -n fast-cicd delete pvc -l app.kubernetes.io/name=fast-cicd
 | `FAST_CICD_DEPLOY_TIMEOUT` | 否 | `5m` | 部署 rollout/readiness 等待上限（30s–15m） |
 | `FAST_CICD_DEPLOY_POLL` | 否 | `2s` | rollout 轮询间隔（500ms–30s） |
 | `FAST_CICD_DEPLOY_DRY_RUN` | 否 | `false` | 为 `true` 时不访问集群，直接标记部署成功（仅演示/无集群环境） |
+| `FAST_CICD_KUBE_SERVER_OVERRIDES` | 否 | - | 仅当前进程生效的集群 API Server 地址覆盖，逗号分隔 `from=to`（如 `10.0.12.10:6443=VM-12-10-ubuntu:6443`）；不改写已存储凭证，用于本地网络与线上不同路径 |
 | `FAST_CICD_PUBLIC_URL` | 否 | - | 对外访问地址，用于生成邀请链接；页面值优先，留空按请求 Host/协议推导 |
 | `FAST_CICD_SMTP_ENABLED` | 否 | `true` | 邮件总开关（页面值优先） |
 | `FAST_CICD_SMTP_HOST` | 否 | - | SMTP 主机；与 `FAST_CICD_SMTP_FROM` 同时配置才启用邀请邮件 |

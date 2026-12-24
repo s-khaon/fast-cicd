@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -109,6 +110,9 @@ func (p AuthPayload) RestConfig() (*rest.Config, error) {
 			cfg.TLSClientConfig.CAData = []byte(ca)
 		}
 	}
+	if err := applyServerOverrides(cfg, os.Getenv(envKubeServerOverrides)); err != nil {
+		return nil, err
+	}
 	cfg.Timeout = 15 * time.Second
 	cfg.UserAgent = "fast-cicd-permission-probe"
 	// 自检需要连续发起约 35 次 SSAR，提高客户端限速避免探针被人为拖慢。
@@ -184,6 +188,56 @@ func parseKubeconfig(raw []byte) (*rest.Config, error) {
 		return nil, NewError("KUBECONFIG_PARSE_ERROR", "kubeconfig 无法生成客户端配置", err.Error())
 	}
 	return cfg, nil
+}
+
+const envKubeServerOverrides = "FAST_CICD_KUBE_SERVER_OVERRIDES"
+
+// applyServerOverrides 仅在当前进程内替换连接使用的 API Server 主机名，不改写存储的凭证地址。
+func applyServerOverrides(cfg *rest.Config, raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	current, err := url.Parse(cfg.Host)
+	if err != nil || current.Host == "" {
+		return NewError("INVALID_SERVER_OVERRIDE", "当前 API Server 地址无法解析，不能应用连接覆盖")
+	}
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		fromRaw, toRaw, ok := strings.Cut(entry, "=")
+		if !ok {
+			return NewError("INVALID_SERVER_OVERRIDE", "FAST_CICD_KUBE_SERVER_OVERRIDES 格式应为 from=to，例如 10.0.12.10:6443=VM-12-10-ubuntu:6443")
+		}
+		fromURL, err := parseServerEndpoint(fromRaw)
+		if err != nil {
+			return err
+		}
+		toURL, err := parseServerEndpoint(toRaw)
+		if err != nil {
+			return err
+		}
+		if strings.EqualFold(current.Host, fromURL.Host) {
+			current.Scheme = toURL.Scheme
+			current.Host = toURL.Host
+			cfg.Host = current.String()
+			return nil
+		}
+	}
+	return nil
+}
+
+func parseServerEndpoint(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	if err := validateHTTPS(raw); err != nil {
+		return nil, NewError("INVALID_SERVER_OVERRIDE", "FAST_CICD_KUBE_SERVER_OVERRIDES 只能配置合法的 HTTPS 地址")
+	}
+	return url.Parse(raw)
 }
 
 func validateHTTPS(server string) error {

@@ -183,6 +183,52 @@ func TestAuthPayloadRequiresFields(t *testing.T) {
 	}
 }
 
+func TestRestConfigAppliesServerOverride(t *testing.T) {
+	t.Setenv(envKubeServerOverrides, " 10.12.0.1:6443=host-a:6443 , 10.0.12.10:6443=VM-12-10-ubuntu:6443 ")
+	payload := saPayload("https://10.0.12.10:6443", "token-1", "")
+	cfg, err := payload.RestConfig()
+	if err != nil {
+		t.Fatalf("RestConfig: %v", err)
+	}
+	if cfg.Host != "https://VM-12-10-ubuntu:6443" {
+		t.Fatalf("Host = %q, want https://VM-12-10-ubuntu:6443", cfg.Host)
+	}
+	if cfg.BearerToken != "token-1" {
+		t.Fatalf("BearerToken = %q, want token-1", cfg.BearerToken)
+	}
+	if server, err := payload.ServerURL(); err != nil || server != "https://10.0.12.10:6443" {
+		t.Fatalf("ServerURL = %q, %v; stored address must stay unchanged", server, err)
+	}
+}
+
+func TestRestConfigServerOverrideCaseInsensitiveAndUnmatched(t *testing.T) {
+	t.Setenv(envKubeServerOverrides, "other:6443=unused:6443")
+	cfg, err := saPayload("https://10.0.12.10:6443", "token-1", "").RestConfig()
+	if err != nil {
+		t.Fatalf("RestConfig: %v", err)
+	}
+	if cfg.Host != "https://10.0.12.10:6443" {
+		t.Fatalf("Host = %q, want unchanged", cfg.Host)
+	}
+
+	t.Setenv(envKubeServerOverrides, "VM-12-10-Ubuntu:6443=127.0.0.1:16443")
+	cfg, err = saPayload("https://vm-12-10-ubuntu:6443", "token-1", "").RestConfig()
+	if err != nil {
+		t.Fatalf("RestConfig: %v", err)
+	}
+	if cfg.Host != "https://127.0.0.1:16443" {
+		t.Fatalf("Host = %q, want https://127.0.0.1:16443", cfg.Host)
+	}
+}
+
+func TestRestConfigRejectsInvalidServerOverride(t *testing.T) {
+	for _, raw := range []string{"10.0.12.10:6443", "10.0.12.10:6443=http://VM-12-10-ubuntu:6443", "=VM-12-10-ubuntu:6443"} {
+		t.Setenv(envKubeServerOverrides, raw)
+		_, err := saPayload("https://10.0.12.10:6443", "token-1", "").RestConfig()
+		assertKubeCode(t, err, "INVALID_SERVER_OVERRIDE")
+	}
+}
+
 func assertKubeCode(t *testing.T, err error, want string) {
 	t.Helper()
 	if err == nil {
