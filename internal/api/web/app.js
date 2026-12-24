@@ -385,6 +385,7 @@ const state = {
   depStatus: null,
   podLog: null,
   depTimer: null,
+  depPolling: false,
   planTimer: null,
   spec: null,
   specRaw: null,
@@ -454,13 +455,32 @@ function paginate(items, key, size) {
   return { rows: items.slice(start, start + ls.size), total, ls };
 }
 
-function pager(key, total, page, size) {
-  if (total <= 1) return "";
-  const parts = [`<span>共 ${total} 页</span>`];
-  parts.push(`<button type="button" class="btn sm" data-action="page" data-key="${esc(key)}" data-page="${page - 1}" ${page <= 1 ? "disabled" : ""}>上一页</button>`);
-  parts.push(`<span class="current">${page}</span>`);
-  parts.push(`<button type="button" class="btn sm" data-action="page" data-key="${esc(key)}" data-page="${page + 1}" ${page >= total ? "disabled" : ""}>下一页</button>`);
+function pager(key, total, page, size, count) {
+  const ls = listState(key);
+  const safeSize = Number(size) || ls.size || 10;
+  if (!(count > 0) && total <= 1) return "";
+  const parts = [];
+  if (typeof count === "number") {
+    const from = count ? (page - 1) * safeSize + 1 : 0;
+    const to = Math.min(count, page * safeSize);
+    parts.push(`<span class="pager-info">第 ${from}–${to} 条 / 共 ${count} 条</span>`);
+  } else {
+    parts.push(`<span class="pager-info">共 ${total} 页</span>`);
+  }
+  const nav = [];
+  nav.push(`<button type="button" class="btn sm" data-action="page" data-key="${esc(key)}" data-page="${page - 1}" ${page <= 1 ? "disabled" : ""}>上一页</button>`);
+  nav.push(`<span class="current">${page} / ${total}</span>`);
+  nav.push(`<button type="button" class="btn sm" data-action="page" data-key="${esc(key)}" data-page="${page + 1}" ${page >= total ? "disabled" : ""}>下一页</button>`);
+  const sizes = [10, 20, 50];
+  const options = sizes.map((n) => `<option value="${n}" ${safeSize === n ? "selected" : ""}>${n}</option>`).join("");
+  parts.push(`<div class="pager-nav">${nav.join("")}</div>`);
+  parts.push(`<label class="pager-size">每页 <select class="pager-select" data-pager-size data-key="${esc(key)}" aria-label="每页条数">${options}</select> 条</label>`);
   return `<div class="pager">${parts.join("")}</div>`;
+}
+
+// 帮助气泡：点击展开，避免常驻的蓝色说明条抢占视觉焦点。
+function helpPop(html, label = "查看说明") {
+  return `<details class="pop"><summary class="pop-btn" aria-label="${esc(label)}" title="${esc(label)}">?</summary><div class="pop-body">${html}</div></details>`;
 }
 
 function table(headers, rows, empty = "暂无数据", dense = false) {
@@ -1129,8 +1149,7 @@ async function loadRouteData(route) {
   if (route.name === "deployments") { await loadAllDeps(); return; }
   if (route.name === "deployment") {
     await loadDeployment(route.id);
-    // 实时状态读集群，失败不影响部署详情本身（例如凭证已失效时仍能看历史）。
-    await loadDeploymentStatus(route.id).catch(() => {});
+    // 实时状态读集群可能较慢或失败；详情先渲染，状态由 afterRender 异步补全。
     return;
   }
   if (route.name === "deploy") {
@@ -1302,16 +1321,38 @@ async function loadDeployment(id, force = false) {
 }
 
 // 集群实时状态：Deployment 副本/就绪、Pod 列表与 namespace 事件。
+function depStatusFor(id) {
+  return state.depStatus && state.depStatus.id === id ? state.depStatus : null;
+}
+
 async function loadDeploymentStatus(id, force = false) {
-  if (!force && state.depStatus && state.depStatus.id === id && Date.now() - state.depStatus.at < 5000) return state.depStatus.data;
-  const data = await api(`/deployments/${id}/status`);
-  state.depStatus = { id, data, at: Date.now() };
-  return data;
+  const cur = depStatusFor(id);
+  if (!force && cur && cur.at && Date.now() - cur.at < 5000) return cur.data;
+  if (!force && cur && cur.pending) return cur.data;
+  state.depStatus = { id, data: cur ? cur.data : null, error: "", pending: true, at: cur ? cur.at : 0 };
+  renderCurrent();
+  try {
+    const data = await api(`/deployments/${id}/status`);
+    if (depStatusFor(id)) state.depStatus = { id, data, error: "", pending: false, at: Date.now() };
+    return data;
+  } catch (err) {
+    if (depStatusFor(id)) state.depStatus = { id, data: cur ? cur.data : null, error: err.message || "读取实时状态失败", pending: false, at: Date.now() };
+    throw err;
+  } finally {
+    if (state.route && state.route.name === "deployment" && state.route.id === id) renderCurrent();
+  }
 }
 
 async function refreshDeploymentStatus(id) {
-  await loadDeploymentStatus(id, true);
-  renderCurrent();
+  try {
+    await loadDeploymentStatus(id, true);
+  } catch { /* 错误在运行状态卡片内展示 */ }
+}
+
+function ensureDeploymentStatus(id) {
+  const cur = depStatusFor(id);
+  if (cur && (cur.pending || (cur.at && Date.now() - cur.at < 5000))) return;
+  loadDeploymentStatus(id, false).catch(() => {});
 }
 
 // 单个 Pod 的日志是纯文本，走独立的 fetch（api() 只解析 JSON）。
@@ -1469,7 +1510,7 @@ function renderProjects() {
       </div>
       <div class="card-body tight">
         ${table([th("项目"), th("来源", "col-optional"), th("镜像仓库", "col-optional"), th("状态"), th("更新时间", "col-optional"), th("", "right")], body, "暂无项目，点击右上角新建。", current.dense)}
-        ${pager("projects", total, current.page, current.size)}
+        ${pager("projects", total, current.page, current.size, items.length)}
       </div>
     </div>`}`;
 }
@@ -2004,7 +2045,7 @@ function projectBuildsTab(projectId, builds, project, detail) {
       <div class="card-head"><div><div class="card-title">构建历史</div><div class="card-sub">点击查看 SSE 日志与镜像产物</div></div><div class="right"><button class="btn sm" type="button" data-action="refresh">刷新</button></div></div>
       <div class="card-body tight">
         ${table([th("构建"), th("分支"), th("版本", "col-optional"), th("状态"), th("耗时", "col-optional"), th("时间", "col-optional"), th("", "right")], body, "暂无构建记录。", current.dense)}
-        ${pager(`pbuilds:${projectId}`, total, current.page, current.size)}
+        ${pager(`pbuilds:${projectId}`, total, current.page, current.size, builds.length)}
       </div>
     </div>`;
 }
@@ -2200,7 +2241,7 @@ function projectSettingsTab(project, projectId, detail) {
           <div class="form-section">
             <div class="form-section-title">基础</div>
             <div class="form-grid">
-              <label class="field">项目名称<span class="req-badge">必填</span><input name="name" value="${esc(project.name)}" required></label>
+              <label class="field"><span class="label">项目名称<span class="req-badge">必填</span></span><input name="name" value="${esc(project.name)}" required></label>
               <label class="field">默认分支<input name="default_branch" value="${esc(sc.default_branch || "")}" list="${esc(branchListID)}" placeholder="main">${branchDatalist}${branchHint}</label>
               <label class="field">Dockerfile 路径<input name="dockerfile_path" value="${esc(project.dockerfile_path || "Dockerfile")}" placeholder="Dockerfile"></label>
               <label class="field">镜像仓库<input name="image_repository" value="${esc(project.image_repository || "")}" placeholder="namespace/app"></label>
@@ -2521,7 +2562,7 @@ function renderBuilds() {
       </div>
       <div class="card-body tight">
         ${table([th("构建"), th("项目", "col-optional"), th("分支", "col-optional"), th("状态"), th("耗时", "col-optional"), th("时间", "col-optional"), th("", "right")], body, can("project.read") ? "暂无构建记录。" : "缺少 project.read，无法聚合跨项目构建。", current.dense)}
-        ${pager("builds", total, current.page, current.size)}
+        ${pager("builds", total, current.page, current.size, filtered.length)}
       </div>
     </div>`;
 }
@@ -2664,7 +2705,7 @@ function renderDeployments() {
       </div>
       <div class="card-body tight">
         ${table([th("Revision"), th("状态"), th("镜像 digest", "col-optional"), th("Namespace", "col-optional"), th("错误码", "col-optional"), th("时间", "col-optional"), th("", "right")], body, can("project.read") ? "暂无部署记录。" : "缺少 project.read，无法聚合跨项目部署。", current.dense)}
-        ${pager("deployments", total, current.page, current.size)}
+        ${pager("deployments", total, current.page, current.size, filtered.length)}
       </div>
     </div>`;
 }
@@ -2694,7 +2735,10 @@ function renderDeployment(route) {
         ${(preflight.warnings || []).length ? notice("warn", esc(preflight.warnings.join("；"))) : ""}
       </div>
     </div>` : "";
-  const live = state.depStatus && state.depStatus.id === dep.id ? ((state.depStatus.data || {}).status || null) : null;
+  const statusState = depStatusFor(dep.id);
+  const live = statusState && statusState.data ? (statusState.data.status || null) : null;
+  const statusPending = !!(statusState && statusState.pending);
+  const statusError = statusState && statusState.error ? statusState.error : "";
   const livePods = live && live.pods && live.pods.length ? live.pods : pods;
   const clusterEvents = (live && live.events) || [];
   const podLog = state.podLog && state.podLog.deploymentId === dep.id ? state.podLog : null;
@@ -2731,7 +2775,12 @@ function renderDeployment(route) {
         <div class="meta-item"><div class="m-label">未就绪</div><div class="m-value">${esc(String(live.unavailable_replicas || 0))}</div></div>
         <div class="meta-item"><div class="m-label">状态条件</div><div class="m-value">${esc((live.conditions || []).join(" · ") || "—")}</div></div>
       </div>`
-    : `<p class="hint">尚未读取集群实时状态。点击「读取实时状态」查看当前 Deployment 副本、Pod 与事件；部署记录里的 Pod 信息只是结束时的快照。</p>`;
+    : statusPending
+      ? `<p class="hint">正在读取集群实时状态…</p>`
+      : statusError
+        ? ""
+        : `<p class="hint">尚未读取集群实时状态。点击「读取实时状态」查看当前 Deployment 副本、Pod 与事件；部署记录里的 Pod 信息只是结束时的快照。</p>`;
+  const statusNotice = statusError ? notice("warn", `读取集群实时状态失败：${esc(statusError)}。可稍后点击「读取实时状态」重试；下方仍展示部署记录里的历史快照。`) : "";
   const liveNotFound = live && !live.found ? notice("warn", "集群中还没有该 Deployment（可能已被删除或尚未 apply）；下面的 Pod 信息为空。") : "";
   const eventText = events.map((event) => `[${event.phase}] ${event.message}`).join("\n");
   const terminal = ["SUCCEEDED", "FAILED", "ROLLED_BACK"].includes(dep.status);
@@ -2775,15 +2824,15 @@ function renderDeployment(route) {
       ${preflightHTML}
       <div class="card">
         <div class="card-head">
-          <div><div class="card-title">运行状态</div><div class="card-sub">${live ? `集群实时快照 · ${esc(fmtTime(live.fetched_at))}` : "读取集群当前副本、就绪与事件"}</div></div>
-          <div class="right"><button class="btn sm" type="button" data-action="dep-status" data-id="${dep.id}" ${disabledAttr(can("deployment.read"), "deployment.read")}>读取实时状态</button></div>
+          <div><div class="card-title">运行状态</div><div class="card-sub">${statusPending ? "正在从集群读取当前副本、就绪与事件…" : live ? `集群实时快照 · ${esc(fmtTime(live.fetched_at))}` : statusError ? "集群实时状态读取失败" : "读取集群当前副本、就绪与事件"}</div></div>
+          <div class="right"><button class="btn sm" type="button" data-action="dep-status" data-id="${dep.id}" ${can("deployment.read") ? (statusPending ? "disabled" : "") : disabledAttr(false, "deployment.read")}>${statusPending ? "读取中…" : "读取实时状态"}</button></div>
         </div>
-        <div class="card-body">${liveNotFound}${replicas}</div>
+        <div class="card-body">${statusNotice}${liveNotFound}${replicas}</div>
       </div>
 
       <div class="card">
         <div class="card-head"><div><div class="card-title">Pod 与日志</div><div class="card-sub">readiness 未通过会阻塞 rollout；逐个 Pod 可查看当前与上次崩溃日志</div></div></div>
-        <div class="card-body tight">${table([th("Pod"), th("Phase"), th("Ready"), th("重启", "col-optional"), th("节点", "col-optional"), th("容器状态", "col-optional"), th("", "right")], podRows, "暂无 Pod 信息。可点「读取实时状态」刷新。")}</div>
+        <div class="card-body tight">${table([th("Pod"), th("Phase"), th("Ready"), th("重启", "col-optional"), th("节点", "col-optional"), th("容器状态", "col-optional"), th("", "right")], podRows, statusPending ? "正在读取集群 Pod…" : "暂无 Pod 信息。可点「读取实时状态」刷新。")}</div>
       </div>
 
       ${podLog ? `<div class="card">
@@ -2796,7 +2845,7 @@ function renderDeployment(route) {
 
       <div class="card">
         <div class="card-head"><div><div class="card-title">集群事件</div><div class="card-sub">Deployment 与其 Pod 的 namespace 事件，按最近时间排序</div></div></div>
-        <div class="card-body tight">${table([th("时间", "col-optional"), th("类型"), th("原因"), th("对象", "col-optional"), th("消息")], clusterEventRows, live ? "没有与该应用相关的事件。" : "尚未读取实时状态。")}</div>
+        <div class="card-body tight">${table([th("时间", "col-optional"), th("类型"), th("原因"), th("对象", "col-optional"), th("消息")], clusterEventRows, statusPending ? "正在读取集群事件…" : statusError ? "读取实时状态失败，暂无集群事件。" : live ? "没有与该应用相关的事件。" : "尚未读取实时状态。")}</div>
       </div>
 
       <div class="card">
@@ -2841,7 +2890,11 @@ async function initWizard(query) {
       dirty: false,
       error: "",
       volumeRowsExtra: 0,
+      envDrafts: [],
+      envRowsExtra: 0,
+      envExpanded: false,
       envFromRowsExtra: 0,
+      sections: {},
       cmRowsExtra: 0,
       secRowsExtra: 0,
       cmPairExtras: {},
@@ -2923,15 +2976,13 @@ function renderWizard() {
       </div>
     </div>`;
 
-  return `${pageHead("新建部署", `${esc(project ? project.name : "选择项目与成功构建")} · AppSpec → 4 步确认 → DeployPlan`, `
+  return `${pageHead("新建部署", `${esc(project ? project.name : "选择项目与成功构建")} · 只需确认关键项，其余可载入示例或保持默认`, `
       <a class="btn" href="#/deployments">部署列表</a>
     `)}
     ${wizard.error ? notice("err", esc(wizard.error)) : ""}
     ${approvalNotice}
-    <div class="card">
-      <div class="card-body">${steps}</div>
-      <div class="card-body step-panel">${body}</div>
-    </div>
+    <div class="wizard-progress card">${steps}</div>
+    <div class="wizard-body step-panel">${body}</div>
     ${footer}`;
 }
 
@@ -2964,34 +3015,42 @@ function wizardPreflight(project) {
 }
 
 // wizardGenerationNotices 展示本次生成读取了哪些线上配置、是否使用 AI，避免“黑盒生成”。
+// info 类信息默认折叠成一行摘要，只有异常（warn）才常驻显示，降低对表单的视觉干扰。
 function wizardGenerationNotices(wizard) {
-  const notices = [];
+  const infos = [];
+  const warns = [];
   const sync = wizard.clusterSync;
   if (sync) {
     if (sync.found) {
       const resources = (sync.resources || []).join("、") || "deployment";
-      notices.push(notice("info", `已从集群同步当前部署（${esc(sync.namespace || "")}/${esc(sync.app_name || "")}）：继承 ${sync.synced_fields || 0} 个字段，来源资源 ${esc(resources)}；镜像 digest 仍以本次构建产物为准。`));
+      infos.push(`<p><b>集群同步</b>：已从 ${esc(sync.namespace || "")}/${esc(sync.app_name || "")} 继承 ${sync.synced_fields || 0} 个字段（来源资源：${esc(resources)}）；镜像 digest 仍以本次构建产物为准。</p>`);
     } else if ((sync.warnings || []).length) {
-      notices.push(notice("warn", `未能从集群读取已部署资源，已降级为仓库规则生成：${esc(sync.warnings.join("；"))}`));
+      warns.push(`未能从集群读取已部署资源，已降级为仓库规则生成：${esc(sync.warnings.join("；"))}`);
     } else {
-      notices.push(notice("info", "集群中尚未发现该应用的同名 Deployment，本次由仓库规则生成。"));
+      infos.push("<p><b>集群同步</b>：集群中尚未发现该应用的同名 Deployment，本次由仓库规则生成。</p>");
     }
     if (sync.found && (sync.warnings || []).length) {
-      notices.push(notice("warn", `集群同步提示：${esc(sync.warnings.join("；"))}`));
+      warns.push(`集群同步提示：${esc(sync.warnings.join("；"))}`);
     }
   }
   const ai = wizard.ai;
   if (ai) {
     if (ai.mode === "ai") {
       const adopted = (ai.adopted_fields || []).join("、");
-      notices.push(notice("info", `本次使用 AI 补全：${esc(ai.provider || "")}${ai.model ? ` / ${esc(ai.model)}` : ""}；采纳字段：${esc(adopted || "（未覆盖规则高置信度字段）")}。AI 只输出结构化 AppSpec，不接触凭证、不执行命令。`));
+      infos.push(`<p><b>AI 补全</b>：${esc(ai.provider || "")}${ai.model ? ` / ${esc(ai.model)}` : ""}；采纳字段：${esc(adopted || "（未覆盖规则高置信度字段）")}。AI 只输出结构化 AppSpec，不接触凭证、不执行命令。</p>`);
     } else if (ai.fallback) {
-      notices.push(notice("warn", "AI 调用失败，已回退内置规则生成；可在字段来源中看到回退结果。"));
+      warns.push("AI 调用失败，已回退内置规则生成；可在字段来源中看到回退结果。");
     } else {
-      notices.push(notice("info", `本次未调用 AI：${esc(ai.configured ? "规则已填满必填字段，无需 AI 补全" : "未启用/未配置 AI 网关，使用内置规则")}（provider=${esc(ai.provider || "rules-only")}）。`));
+      infos.push(`<p><b>本次未调用 AI</b>：${esc(ai.configured ? "规则已填满必填字段，无需 AI 补全" : "未启用/未配置 AI 网关，使用内置规则")}（provider=${esc(ai.provider || "rules-only")}）。</p>`);
     }
   }
-  return notices.join("");
+  const chips = [];
+  if (sync) chips.push(sync.found ? `<span class="badge ok">集群同步 ${sync.synced_fields || 0} 字段</span>` : `<span class="badge muted">未同步集群</span>`);
+  if (ai) chips.push(ai.mode === "ai" ? `<span class="badge ai">AI 补全 ${(ai.adopted_fields || []).length} 项</span>` : `<span class="badge muted">${ai.fallback ? "AI 回退规则" : "规则模式"}</span>`);
+  const infoBlock = infos.length
+    ? `<details class="gen-note"><summary>${chips.join("")}<span>查看生成说明</span></summary><div class="gen-note-body">${infos.join("")}</div></details>`
+    : "";
+  return `${warns.map((text) => notice("warn", text)).join("")}${infoBlock}`;
 }
 
 function wizardStepBasic(wizard, project, builds) {
@@ -3031,9 +3090,8 @@ function wizardStepBasic(wizard, project, builds) {
     : "（由平台管理员在 设置 → 系统配置 → AI 配置）";
   const base = `<div class="form-section"><div class="form-section-title">部署前置检查</div>
       ${wizardPreflight(project)}
-      <div class="notice info"><b>「生成 AppSpec」是什么：</b>读取所选成功构建的只读源码快照（Dockerfile、.env.example、K8s 清单），并读取目标集群中当前已部署的 Deployment/Service/Ingress 与平台托管的配置对象，继承线上访问地址、副本、端口、环境变量与探针，生成一份可编辑的部署规格；<b>不会修改集群</b>。后续步骤补全字段并点击「确认并生成 DeployPlan」后才会进入部署。</div>
     </div>
-    <div class="form-section"><div class="form-section-title">来源</div>
+    <div class="form-section"><div class="form-section-title">来源 ${helpPop("<b>「生成 AppSpec」是什么</b><br>读取所选成功构建的只读源码快照（Dockerfile、.env.example、K8s 清单），并读取目标集群中当前已部署的 Deployment/Service/Ingress 与平台托管的配置对象，继承线上访问地址、副本、端口、环境变量与探针，生成一份可编辑的部署规格。<br><br>生成过程<b>不会修改集群</b>；后续步骤补全字段并点击「确认并生成 DeployPlan」后才会进入部署。")}</div>
       <div class="form-grid">
         <label class="field">项目<select name="project_id" data-wizard-project>${projectOptions}</select></label>
         <label class="field">成功构建<select name="build_id" data-wizard-build>${buildOptions}</select></label>
@@ -3043,13 +3101,13 @@ function wizardStepBasic(wizard, project, builds) {
           return `<option value="${esc(env.name)}" ${wizard.environment === env.name ? "selected" : ""}>${esc(env.name)} · ${esc(envTarget ? `${envTarget.name} · ${envTarget.namespace}` : env.target_id)}</option>`;
         }).join("")}</select><span class="hint">生成与部署都将绑定该环境的 target 与 namespace；切换环境需重新生成 AppSpec</span></label>` : ""}
       </div>
-      <div class="form-actions">
+      <div class="wz-actions">
         <button class="btn primary" type="button" data-action="wizard-generate" ${generateReason ? `disabled title="${esc(generateReason)}"` : ""}>生成 AppSpec</button>
         ${wizard.artifact && wizard.artifact.digest ? `<span class="hint mono">digest ${esc(shortDigest(wizard.artifact.digest, 24))}</span>` : `<span class="hint">会重新读取只读快照并抽取证据</span>`}
       </div>
       ${generateReason ? `<p class="preflight-reason" role="note">生成 AppSpec 暂不可用：${esc(generateReason)}${project && !wizard.buildId ? ` <a class="help-inline-link" href="#/projects/${project.id}/builds">去项目构建页触发构建</a>` : ""}</p>` : ""}
     </div>
-    <div class="form-section"><div class="form-section-title">同步与 AI</div>
+    <div class="form-section"><div class="form-section-title">同步与 AI ${helpPop(`<b>集群同步</b><br>读取 ${esc(targetNamespace)} 中同名 Deployment/Service/Ingress 与平台托管的 ConfigMap/Secret，继承线上已生效配置；线上尚无资源或读取失败时自动降级为仓库规则，不影响生成。<br><br><b>AI 状态</b><br>${esc(aiSummary)}${aiConfigHint}<br>AI 仅用于 AppSpec 生成阶段补全低置信度必填字段，只接收事实与骨架，不接触凭证、不执行命令。`)}</div>
       <div class="form-grid">
         <label class="check-field"><input type="checkbox" data-wizard-sync ${wizard.syncCluster === false ? "" : "checked"}><span>生成时同步集群当前部署（${esc(targetNamespace)}${selectedEnvInfo ? ` · 环境 ${esc(selectedEnvInfo.name)}` : ""}）</span></label>
         <label class="field">AI 补全方式<select data-wizard-ai>
@@ -3057,11 +3115,9 @@ function wizardStepBasic(wizard, project, builds) {
           <option value="rules" ${wizard.aiProvider === "rules" ? "selected" : ""}>仅使用内置规则（不调用 AI）</option>
         </select></label>
       </div>
-      <p class="hint">集群同步：读取 ${esc(targetNamespace)} 中同名 Deployment/Service/Ingress 与平台托管的 ConfigMap/Secret，继承线上已生效配置；线上尚无资源或读取失败时自动降级为仓库规则，不影响生成。<br>
-      AI 状态：${esc(aiSummary)}${aiConfigHint}。AI 仅用于 AppSpec 生成阶段补全低置信度必填字段，只接收事实与骨架，不接触凭证、不执行命令。</p>
     </div>`;
   if (!spec) {
-    return `${base}<div class="empty-inline">尚未生成 AppSpec。选择项目与成功构建后点击「生成 AppSpec」。</div>`;
+    return `<div class="wz-card"><div class="wz-body">${base}<div class="empty-inline">尚未生成 AppSpec。选择项目与成功构建后点击「生成 AppSpec」；生成后这里会出现可编辑的部署规格与配置示例。</div></div></div>`;
   }
   const ports = (spec.ports && spec.ports[0]) || {};
   const resources = spec.resources || { requests: {}, limits: {} };
@@ -3077,7 +3133,7 @@ function wizardStepBasic(wizard, project, builds) {
   const issueNotice = pendingIssues.length
     ? notice("warn", `生成的 AppSpec 还有 ${pendingIssues.length} 个字段需要补全：${esc(pendingIssues.slice(0, 6).map((item) => `${issueLabel(item)}（${item.message}）`).join("；"))}${pendingIssues.length > 6 ? " 等" : ""}。空的环境变量请在步骤 2 的「环境变量」中补值；ConfigMap / Secret 请在步骤 2 的「配置与密钥」声明，并通过 envFrom 整组注入或 secret_ref 单项引用。`)
     : "";
-  return `${base}${wizardGenerationNotices(wizard)}${issueNotice}
+  return `<div class="wz-card"><div class="wz-body">${base}</div></div>${wizardGenerationNotices(wizard)}${issueNotice}
     <form id="wizard-form" data-form="wizard">
       <div class="form-section">
         <div class="form-section-title">应用</div>
@@ -3088,17 +3144,33 @@ function wizardStepBasic(wizard, project, builds) {
             <option value="Always" ${(!spec.image || !spec.image.image_pull_policy || spec.image.image_pull_policy === "Always") ? "selected" : ""}>Always（每次从仓库校验，多节点一致）</option>
             <option value="IfNotPresent" ${spec.image && spec.image.image_pull_policy === "IfNotPresent" ? "selected" : ""}>IfNotPresent（优先使用节点本地缓存）</option>
           </select></label>
-          <label class="field">副本数<span class="req-badge">必填</span><input name="replicas" type="number" min="1" max="50" value="${esc(spec.replicas || 1)}"></label>
+          <label class="field"><span class="label">副本数<span class="req-badge">必填</span></span><input name="replicas" type="number" min="1" max="50" value="${esc(spec.replicas || 1)}"></label>
           <label class="field">更新策略<select name="strategy">
             <option value="RollingUpdate" ${(!spec.strategy || spec.strategy.type === "RollingUpdate") ? "selected" : ""}>RollingUpdate</option>
             <option value="Recreate" ${spec.strategy && spec.strategy.type === "Recreate" ? "selected" : ""}>Recreate</option>
           </select></label>
-          <label class="field">容器端口<span class="req-badge">必填</span><input name="container_port" type="number" min="1" max="65535" value="${esc(ports.container_port || "")}" required></label>
+          <div class="field">
+            <label class="label" for="wz-container-port">容器端口<span class="req-badge">必填</span></label>
+            <input id="wz-container-port" name="container_port" type="number" min="1" max="65535" value="${esc(ports.container_port || "")}" required>
+          </div>
           <label class="field">Service 端口<input name="service_port" type="number" min="1" max="65535" value="${esc(ports.service_port || ports.container_port || "")}"></label>
+        </div>
+        <div class="preset-row">
+          <span class="preset-label"><span class="spark">✦</span>示例</span>
+          <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="port-80">Web 80</button>
+          <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="port-3000">Node 3000</button>
+          <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="port-8080">服务 8080</button>
+          <span class="hint">同项目已有端口时可直接沿用，不确定选「服务 8080」。</span>
         </div>
       </div>
       <div class="form-section">
         <div class="form-section-title">资源</div>
+        <div class="preset-row">
+          <span class="preset-label"><span class="spark">✦</span>规格示例</span>
+          <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="res-small">轻量（100m / 128Mi）</button>
+          <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="res-standard">标准（250m / 256Mi）</button>
+          <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="res-large">较大（500m / 512Mi）</button>
+        </div>
         <div class="form-grid">
           <label class="field">CPU requests<input name="cpu_req" value="${esc(resources.requests.cpu || "")}" placeholder="100m"></label>
           <label class="field">内存 requests<input name="mem_req" value="${esc(resources.requests.memory || "")}" placeholder="128Mi"></label>
@@ -3109,67 +3181,265 @@ function wizardStepBasic(wizard, project, builds) {
     </form>`;
 }
 
+// 折叠区块的展开状态存在 wizard.sections；首次渲染按「是否已有内容」决定。
+function wizardSectionOpen(wizard, key, hasContent) {
+  const stored = wizard.sections && wizard.sections[key];
+  if (typeof stored === "boolean") return stored;
+  return Boolean(hasContent);
+}
+
+const ENV_PREVIEW_LIMIT = 6;
+
+function envRowHtml(row, index, hidden = false) {
+  const kind = row.secret_ref ? "secret" : row.config_map_ref ? "cm" : "value";
+  const ref = row.secret_ref || row.config_map_ref || {};
+  const valHidden = kind === "value" ? "" : "hidden";
+  const refHidden = kind === "value" ? "hidden" : "";
+  return `<div class="env-item" data-env-row ${hidden ? "hidden" : ""}>
+    <div class="env-field"><input data-env-name value="${esc(row.name || "")}" placeholder="变量名，如 APP_ENV" aria-label="环境变量名" autocomplete="off"></div>
+    <div class="env-field"><select data-env-kind aria-label="值来源">
+      <option value="value" ${kind === "value" ? "selected" : ""}>明文值</option>
+      <option value="secret" ${kind === "secret" ? "selected" : ""}>Secret 引用</option>
+      <option value="cm" ${kind === "cm" ? "selected" : ""}>ConfigMap 引用</option>
+    </select></div>
+    <div class="env-field" data-env-value-field ${valHidden}><input data-env-value value="${esc(row.value || "")}" placeholder="变量值" aria-label="变量值" autocomplete="off"></div>
+    <div class="env-field env-ref" data-env-ref-field ${refHidden}>
+      <div class="env-field"><input data-env-ref-name value="${esc(ref.name || "")}" placeholder="对象名" aria-label="引用对象名" autocomplete="off"></div>
+      <div class="env-field"><input data-env-ref-key value="${esc(ref.key || "")}" placeholder="键名" aria-label="引用键名" autocomplete="off"></div>
+    </div>
+    <button class="icon-btn sm" type="button" data-action="wizard-env-remove" data-index="${index}" title="移除该变量" aria-label="移除变量">×</button>
+  </div>`;
+}
+
+function envRowCount(wizard) {
+  const spec = wizard && wizard.raw ? wizard.raw : {};
+  const items = Array.isArray(spec.env) ? spec.env : [];
+  const drafts = wizard && Array.isArray(wizard.envDrafts) ? wizard.envDrafts : [];
+  return items.length + (drafts.length || Math.max(0, Number(wizard && wizard.envRowsExtra) || 0));
+}
+
+function envRowsHtml(wizard) {
+  const spec = wizard.raw || {};
+  const items = Array.isArray(spec.env) ? spec.env : [];
+  const expanded = !!wizard.envExpanded;
+  const html = items.map((item, index) => envRowHtml(item || {}, index, !expanded && index >= ENV_PREVIEW_LIMIT));
+  const drafts = Array.isArray(wizard.envDrafts) ? wizard.envDrafts : [];
+  if (drafts.length) {
+    // 新增的待填行始终可见，避免收起态下点「添加变量」看不到新行。
+    drafts.forEach((draft, i) => html.push(envRowHtml(draft || {}, items.length + i)));
+  } else {
+    const extra = Math.max(0, Number(wizard.envRowsExtra) || 0);
+    for (let i = 0; i < extra; i += 1) html.push(envRowHtml({ name: "", value: "" }, items.length + i, !expanded && items.length + i >= ENV_PREVIEW_LIMIT));
+  }
+  return html.join("");
+}
+
+function envRowSearchText(row) {
+  const part = (selector) => {
+    const input = row.querySelector(selector);
+    return input ? input.value : "";
+  };
+  const kindSel = row.querySelector("[data-env-kind]");
+  const kind = kindSel && kindSel.selectedOptions[0] ? kindSel.selectedOptions[0].textContent : "";
+  return [part("[data-env-name]"), kind, part("[data-env-value]"), part("[data-env-ref-name]"), part("[data-env-ref-key]")].join(" ").toLowerCase();
+}
+
+function isEnvDraftRow(wizard, index) {
+  const spec = wizard && wizard.raw && Array.isArray(wizard.raw.env) ? wizard.raw.env : [];
+  const drafts = wizard && Array.isArray(wizard.envDrafts) ? wizard.envDrafts : [];
+  return index >= spec.length && index < spec.length + drafts.length;
+}
+
+function applyEnvFilter(card) {
+  if (!card) return;
+  const filterInput = card.querySelector("[data-env-filter]");
+  const query = filterInput ? filterInput.value.trim().toLowerCase() : "";
+  const wizard = state.wizard;
+  const expanded = !!(wizard && wizard.envExpanded);
+  const rows = [...card.querySelectorAll("[data-env-row]")];
+  let visible = 0;
+  rows.forEach((row, index) => {
+    const match = !query || envRowSearchText(row).includes(query);
+    const pinned = isEnvDraftRow(wizard, index);
+    const show = match && (query || expanded || pinned || index < ENV_PREVIEW_LIMIT);
+    row.hidden = !show;
+    if (show) visible += 1;
+  });
+  const more = card.querySelector("[data-env-more]");
+  if (more) more.hidden = Boolean(query) || rows.length <= ENV_PREVIEW_LIMIT;
+  const info = card.querySelector("[data-env-filter-info]");
+  if (info) info.textContent = query ? `匹配 ${visible} / ${rows.length} 项` : "";
+}
+
+function toggleEnvRows(button) {
+  const card = button.closest(".wz-card") || document;
+  const wizard = state.wizard;
+  if (!wizard) return;
+  wizard.envExpanded = !wizard.envExpanded;
+  const filterInput = card.querySelector("[data-env-filter]");
+  if (filterInput) filterInput.value = "";
+  const rows = [...card.querySelectorAll("[data-env-row]")];
+  rows.forEach((row, index) => {
+    row.hidden = !wizard.envExpanded && !isEnvDraftRow(wizard, index) && index >= ENV_PREVIEW_LIMIT;
+  });
+  button.textContent = wizard.envExpanded ? "收起多余项" : `展开全部（共 ${rows.length} 项）`;
+  const hint = card.querySelector("[data-env-more-hint]");
+  if (hint) hint.textContent = wizard.envExpanded ? "已展开全部变量" : `默认先显示前 ${ENV_PREVIEW_LIMIT} 项`;
+  const info = card.querySelector("[data-env-filter-info]");
+  if (info) info.textContent = "";
+}
+
 function wizardStepNetwork(wizard) {
   const spec = wizard.raw;
-  if (!spec) return `<div class="empty-inline">请先在步骤 1 生成 AppSpec。</div>`;
+  if (!spec) return `<div class="wz-card"><div class="wz-body"><div class="empty-inline">请先在步骤 1 生成 AppSpec。</div></div></div>`;
   const ingress = spec.ingress || {};
-  return `<form id="wizard-form" data-form="wizard">
-    <div class="form-section">
-      <div class="form-section-title">Ingress</div>
-      <div class="form-grid">
-        <label class="check-field"><input type="checkbox" name="ingress_enabled" ${ingress.enabled ? "checked" : ""}><span>启用 Ingress</span></label>
-        <label class="check-field"><input type="checkbox" name="ingress_tls" ${ingress.tls ? "checked" : ""}><span>启用 TLS</span></label>
-        <label class="field">Host<input name="ingress_host" value="${esc(ingress.host || "")}" placeholder="app.example.com"></label>
-        <label class="field">Path<input name="ingress_path" value="${esc(ingress.path || "/")}" placeholder="/"></label>
-        <label class="field">PathType<select name="ingress_path_type">
-          <option value="Prefix" ${(!ingress.path_type || ingress.path_type === "Prefix") ? "selected" : ""}>Prefix</option>
+  const appName = (spec.app && spec.app.name) || "app";
+  const project = projectOf(wizard.projectId);
+  const envs = project ? projectEnvironmentsOf(project.id) : [];
+  const envInfo = envs.find((item) => item.name === wizard.environment);
+  const target = state.targets.find((item) => item.id === ((envInfo && envInfo.target_id) || (project && project.target_id)));
+  const baseDomain = (target && target.base_domain) || "";
+  const hostPlaceholder = baseDomain ? `${appName}.${baseDomain}` : "app.example.com";
+  const containerPort = (spec.ports && spec.ports[0] && spec.ports[0].container_port) || "";
+  const envItems = Array.isArray(spec.env) ? spec.env : [];
+  const volumes = volumeRowPairs(spec);
+  const cms = managedRowList(spec, "cm");
+  const secs = managedRowList(spec, "sec");
+  const envFrom = Array.isArray(spec.env_from) ? spec.env_from : [];
+  const ingressOpen = Boolean(ingress.enabled);
+  const chevron = `<svg class="chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>`;
+  const toggleBtn = (key, open) => `<button class="wz-toggle ${open ? "" : "is-collapsed"}" type="button" data-action="wizard-toggle-section" data-section="${key}" aria-expanded="${open}">${open ? "收起" : "展开"}${chevron}</button>`;
+  const head = (title, tag, sub, right) => `<div class="wz-head"><div class="wz-head-main"><div class="wz-title">${title}${tag ? `<span class="wz-tag">${tag}</span>` : ""}</div>${sub ? `<div class="wz-sub">${sub}</div>` : ""}</div>${right ? `<div class="wz-head-right">${right}</div>` : ""}</div>`;
+
+  const ingressCard = `<div class="wz-card">
+    ${head("对外访问", "Ingress", "按域名把服务暴露到集群外；不对外暴露时关闭即可，稍后也能重新开启。", `<label class="switch"><input type="checkbox" name="ingress_enabled" data-ingress-enabled ${ingressOpen ? "checked" : ""}><span class="switch-track"></span><span>启用</span></label>${helpPop("Ingress 通过 host + path 把流量转发到 Service。启用 TLS 需要目标 namespace 中已存在对应的 Secret；如果集群使用 cert-manager，可先填计划中的 Secret 名称或留空。")}`)}
+    <div class="wz-body">
+      <div class="preset-row">
+        <span class="preset-label"><span class="spark">✦</span>配置示例</span>
+        <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="ingress-https">HTTPS 域名</button>
+        <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="ingress-http">仅 HTTP</button>
+        <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="ingress-off">不对外暴露</button>
+        ${baseDomain ? `<span class="hint">目标域名后缀：<code>${esc(baseDomain)}</code></span>` : ""}
+      </div>
+      <div class="wz-off-note" data-ingress-off ${ingressOpen ? "hidden" : ""}>当前未启用 Ingress：容器仅通过集群内 Service 访问，适合内部服务或已在集群内配置网关的场景。</div>
+      <div class="form-grid" data-ingress-fields ${ingressOpen ? "" : "hidden"}>
+        <label class="field"><span class="label">Host<span class="req-badge">必填</span></span><input name="ingress_host" value="${esc(ingress.host || "")}" placeholder="${esc(hostPlaceholder)}" autocomplete="off"></label>
+        <div class="field">
+          <label class="label" for="wz-ingress-path">Path</label>
+          <input id="wz-ingress-path" name="ingress_path" value="${esc(ingress.path || "/")}" placeholder="/" autocomplete="off">
+        </div>
+        <label class="field">路径匹配 PathType<select name="ingress_path_type">
+          <option value="Prefix" ${(!ingress.path_type || ingress.path_type === "Prefix") ? "selected" : ""}>Prefix（推荐）</option>
           <option value="ImplementationSpecific" ${ingress.path_type === "ImplementationSpecific" ? "selected" : ""}>ImplementationSpecific</option>
           <option value="Exact" ${ingress.path_type === "Exact" ? "selected" : ""}>Exact</option>
-        </select></label>
-        <label class="field">TLS Secret<input name="ingress_tls_secret" value="${esc(ingress.tls_secret || "")}" placeholder="可选，目标 namespace 中已存在"></label>
-      </div>
-      <div class="notice info">存储卷只引用目标 namespace 中已存在的 PVC；平台不会创建或删除 PVC。请先 kubectl apply 并确认 Bound；RWO 卷请使用 Recreate 策略。</div>
-    </div>
-    <div class="form-section">
-      <div class="form-section-title">存储卷</div>
-      <div class="volume-list" data-volume-list>${volumeRows(wizard)}</div>
-      <div class="form-actions">
-        <button class="btn sm" type="button" data-action="wizard-add-volume">添加存储卷</button>
-        <span class="hint">卷名与挂载名一致；只读挂载请勾选「只读」；subPath 可选。</span>
+        </select><span class="help">默认 Prefix 即可；Exact 仅匹配完全相同的路径。</span></label>
+        <div class="field">
+          <span class="label">TLS</span>
+          <label class="check-field"><input type="checkbox" name="ingress_tls" data-ingress-tls ${ingress.tls ? "checked" : ""}><span>启用 HTTPS（TLS）</span></label>
+        </div>
+        <label class="field" data-ingress-tls-field ${ingress.tls ? "" : "hidden"}>TLS Secret<input name="ingress_tls_secret" value="${esc(ingress.tls_secret || "")}" placeholder="例如 ${esc(appName)}-tls（可留空）" autocomplete="off"><span class="help">必须是目标 namespace 中已存在的 Secret 名称。</span></label>
       </div>
     </div>
-    <div class="form-section">
-      <div class="form-section-title">环境变量</div>
+  </div>`;
+
+  const envTotal = envRowCount(wizard);
+  const envToolbar = envTotal > ENV_PREVIEW_LIMIT ? `<div class="env-toolbar">
+        <input class="input env-filter" type="search" data-env-filter placeholder="筛选环境变量（名称 / 值 / 引用）" aria-label="筛选环境变量" autocomplete="off">
+        <span class="hint" data-env-filter-info></span>
+      </div>` : "";
+  const envMore = envTotal > ENV_PREVIEW_LIMIT ? `<div class="env-more" data-env-more>
+        <button class="btn sm" type="button" data-action="wizard-env-toggle-all">${wizard.envExpanded ? "收起多余项" : `展开全部（共 ${envTotal} 项）`}</button>
+        <span class="hint" data-env-more-hint>${wizard.envExpanded ? "已展开全部变量" : `默认先显示前 ${ENV_PREVIEW_LIMIT} 项`}</span>
+      </div>` : "";
+  const envCard = `<div class="wz-card">
+    ${head("环境变量", "env", "键值对形式的运行配置；敏感值建议改用 Secret 引用，不把明文写进部署规格。", `<span class="wz-count ${envTotal ? "on" : ""}">${envTotal} 项</span>${helpPop("每行一个变量。<b>明文值</b>直接写入清单；<b>Secret 引用</b> / <b>ConfigMap 引用</b>只记录对象名与键名，不会把明文存进平台。<br><br>生成 AppSpec 时已自动带出变量，只需补全空值或点击示例补齐常见项。")}`)}
+    <div class="wz-body">
+      <div class="preset-row">
+        <span class="preset-label"><span class="spark">✦</span>常见示例</span>
+        <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="env-basic">基础运行环境</button>
+        <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="env-web">监听端口 PORT${containerPort ? `=${esc(String(containerPort))}` : ""}</button>
+        <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="env-timezone">时区 Asia/Shanghai</button>
+      </div>
+      ${envToolbar}
+      <div class="env-editor" data-env-list>${envRowsHtml(wizard) || `<div class="empty-inline">还没有环境变量；可从上方示例载入，或点击「添加变量」手动填写。</div>`}</div>
+      ${envMore}
+      <div class="wz-actions">
+        <button class="btn sm" type="button" data-action="wizard-env-add">添加变量</button>
+        <span class="hint">较长的配置建议放进下方 ConfigMap，再用 envFrom 整组注入。</span>
+      </div>
       <details class="advanced">
-        <summary>高级：编辑环境变量 JSON</summary>
+        <summary>高级：查看 env JSON</summary>
         <div class="advanced-body">
-          <label class="field">env（JSON 数组，敏感值请使用 secret_ref，ConfigMap 单键使用 config_map_ref）<textarea name="env" rows="7">${esc(JSON.stringify(spec.env || [], null, 2))}</textarea><span class="field-error" id="wizard-env-error"></span></label>
+          <label class="field">env（JSON 数组，由上方结构化编辑自动同步）<textarea name="env" rows="6" readonly>${esc(JSON.stringify(spec.env || [], null, 2))}</textarea><span class="field-error" id="wizard-env-error"></span></label>
         </div>
       </details>
     </div>
-    <div class="form-section">
-      <div class="form-section-title">配置与密钥</div>
-      <div class="notice info">ConfigMap / Secret 由平台声明式管理：与 Deployment 一起 apply，修改随 revision 生效，回滚时一起回退。名称必须等于应用名或以「应用名-」开头。</div>
-      <div class="managed-list">${configMapRows(wizard) || `<div class="empty-inline">未声明 ConfigMap。需要注入配置文件或环境数据时点击「添加 ConfigMap」。</div>`}</div>
-      <div class="form-actions">
-        <button class="btn sm" type="button" data-action="wizard-add-configmap">添加 ConfigMap</button>
-        <span class="hint">mount_path 非空时整目录只读挂载进容器；留空则仅供 env 引用。</span>
+  </div>`;
+
+  const storageOpen = wizardSectionOpen(wizard, "storage", volumes.length > 0);
+  const storageCard = `<div class="wz-card">
+    ${head("存储卷", "PVC", "只引用目标 namespace 中已存在的 PVC；平台不会创建或删除 PVC。", `<span class="wz-count ${volumes.length ? "on" : ""}">${volumes.length ? `${volumes.length} 个卷` : "未配置"}</span>${helpPop("存储卷只引用目标 namespace 中已存在的 PVC。请先 <code>kubectl apply</code> 并确认状态为 Bound；RWO 卷建议使用 Recreate 策略。<br><br>卷名与挂载名一致；只读挂载请开启「只读」；subPath 可选。")}${toggleBtn("storage", storageOpen)}`)}
+    <div class="wz-body" data-wz-body="storage" ${storageOpen ? "" : "hidden"}>
+      <div class="preset-row">
+        <span class="preset-label"><span class="spark">✦</span>示例</span>
+        <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="volume-data">数据目录 /data</button>
+        <span class="hint">会填入卷名 data、PVC ${esc(appName)}-data；PVC 名可按实际集群修改。</span>
       </div>
-      <div class="managed-list">${secretRows(wizard) || `<div class="empty-inline">未声明 Secret。需要注入密钥时点击「添加 Secret」。</div>`}</div>
-      <div class="form-actions">
-        <button class="btn sm" type="button" data-action="wizard-add-secret">添加 Secret</button>
-        <span class="hint">密钥值只写不读：显示 ****** 表示保持已保存值；可在 env 用 secret_ref 按名引用，或通过 mount_path 挂载成文件。</span>
+      <div class="volume-list" data-volume-list>${volumeRows(wizard)}</div>
+      <div class="wz-actions">
+        <button class="btn sm" type="button" data-action="wizard-add-volume">添加存储卷</button>
       </div>
     </div>
-    <div class="form-section">
-      <div class="form-section-title">环境变量注入（envFrom）</div>
-      <div class="notice info">把 ConfigMap / Secret 的全部键批量注入为容器环境变量（对应 Kubernetes envFrom），适合整组 .env 配置；单项覆盖仍使用上面的 env。</div>
+  </div>`;
+
+  const managedHas = cms.length + secs.length > 0;
+  const managedOpen = wizardSectionOpen(wizard, "config", managedHas);
+  const configCard = `<div class="wz-card">
+    ${head("配置与密钥", "ConfigMap / Secret", "由平台声明式管理：与 Deployment 一起 apply，随 revision 生效，回滚时一起回退。", `<span class="wz-count ${managedHas ? "on" : ""}">${managedHas ? `${cms.length} CM · ${secs.length} Secret` : "未声明"}</span>${helpPop("ConfigMap / Secret 名称必须等于应用名或以「应用名-」开头，避免与其他应用冲突。<br><br><b>ConfigMap</b>：明文配置，可整目录挂载或供 env 引用。<br><b>Secret</b>：密钥值只写不读，显示 <code>******</code> 表示保持已保存值；可被 env 的 secret_ref 引用，或通过 mount_path 挂载成文件。")}${toggleBtn("config", managedOpen)}`)}
+    <div class="wz-body" data-wz-body="config" ${managedOpen ? "" : "hidden"}>
+      <div class="preset-row">
+        <span class="preset-label"><span class="spark">✦</span>示例</span>
+        <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="cm-example">ConfigMap 示例</button>
+        <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="secret-example">Secret 示例</button>
+        <span class="hint">载入后在示例值上直接修改即可。</span>
+      </div>
+      <div class="wz-group">
+        <div class="wz-subhead"><b>ConfigMap</b><span class="hint">mount_path 非空时整目录只读挂载；留空则仅供 env / envFrom 引用。</span></div>
+        <div class="managed-list">${configMapRows(wizard) || `<div class="empty-inline">未声明 ConfigMap。需要注入配置文件或环境数据时点击「添加 ConfigMap」。</div>`}</div>
+        <div class="wz-actions"><button class="btn sm" type="button" data-action="wizard-add-configmap">添加 ConfigMap</button></div>
+      </div>
+      <div class="wz-group">
+        <div class="wz-subhead"><b>Secret</b><span class="hint">密钥值只写不读；显示 ****** 表示保持已保存值。</span></div>
+        <div class="managed-list">${secretRows(wizard) || `<div class="empty-inline">未声明 Secret。需要注入密钥时点击「添加 Secret」。</div>`}</div>
+        <div class="wz-actions"><button class="btn sm" type="button" data-action="wizard-add-secret">添加 Secret</button></div>
+      </div>
+    </div>
+  </div>`;
+
+  const envFromOpen = wizardSectionOpen(wizard, "envfrom", envFrom.length > 0);
+  const declaredCM = cms.map((item) => item.name).filter(Boolean);
+  const declaredSec = secs.map((item) => item.name).filter(Boolean);
+  const quickButtons = [
+    ...declaredCM.map((name) => `<button class="preset-chip" type="button" data-action="wizard-preset" data-preset="envfrom" data-kind="config_map" data-name="${esc(name)}">+ ${esc(name)}</button>`),
+    ...declaredSec.map((name) => `<button class="preset-chip" type="button" data-action="wizard-preset" data-preset="envfrom" data-kind="secret" data-name="${esc(name)}">+ ${esc(name)}</button>`),
+  ].join("");
+  const envFromCard = `<div class="wz-card">
+    ${head("整组注入", "envFrom", "把 ConfigMap / Secret 的全部键批量注入为环境变量；单项覆盖仍使用上面的环境变量。", `<span class="wz-count ${envFrom.length ? "on" : ""}">${envFrom.length ? `${envFrom.length} 项` : "未配置"}</span>${helpPop("对应 Kubernetes envFrom，适合整组 .env 配置。引用名称可以是本规格声明的对象，也可以是目标 namespace 已存在的同名 ConfigMap / Secret。")}${toggleBtn("envfrom", envFromOpen)}`)}
+    <div class="wz-body" data-wz-body="envfrom" ${envFromOpen ? "" : "hidden"}>
+      ${declaredCM.length || declaredSec.length ? `<div class="preset-row"><span class="preset-label"><span class="spark">✦</span>一键注入已声明对象</span><div class="quick-inject">${quickButtons}</div></div>` : ""}
       <div class="managed-list">${envFromRows(wizard) || `<div class="empty-inline">未配置 envFrom。可在声明 ConfigMap / Secret 后点击「添加 envFrom」整组注入。</div>`}</div>
-      <div class="form-actions">
-        <button class="btn sm" type="button" data-action="wizard-add-envfrom">添加 envFrom</button>
-        <span class="hint">引用名称可以是本 spec 声明的对象，也可以是目标 namespace 已存在的同名 ConfigMap / Secret。</span>
-      </div>
+      <div class="wz-actions"><button class="btn sm" type="button" data-action="wizard-add-envfrom">添加 envFrom</button></div>
+      <datalist id="wz-cm-names">${declaredCM.map((name) => `<option value="${esc(name)}"></option>`).join("")}</datalist>
+      <datalist id="wz-sec-names">${declaredSec.map((name) => `<option value="${esc(name)}"></option>`).join("")}</datalist>
     </div>
+  </div>`;
+
+  return `<form id="wizard-form" data-form="wizard">
+    ${ingressCard}
+    ${envCard}
+    ${storageCard}
+    ${configCard}
+    ${envFromCard}
   </form>`;
 }
 
@@ -3180,7 +3450,7 @@ function envFromRowHtml(row, index) {
       <option value="config_map" ${row.kind !== "secret" ? "selected" : ""}>ConfigMap</option>
       <option value="secret" ${row.kind === "secret" ? "selected" : ""}>Secret</option>
     </select></label>
-    <label class="field">名称<input data-ef-name value="${esc(row.name)}" placeholder="influencer-hub-config"></label>
+    <label class="field">名称<input data-ef-name value="${esc(row.name)}" list="${row.kind === "secret" ? "wz-sec-names" : "wz-cm-names"}" placeholder="选择已声明对象或输入已存在的名称" autocomplete="off"></label>
     <label class="field">前缀（可选）<input data-ef-prefix value="${esc(row.prefix)}" placeholder="例如 APP_"></label>
     <button class="btn sm danger" type="button" data-action="wizard-remove-envfrom" data-index="${index}">移除</button>
   </div>`;
@@ -3269,7 +3539,7 @@ function managedRowHtml(kind, appName, row, index) {
       </div>`).join("");
   return `<div class="managed-row" data-${prefix}-row>
     <div class="managed-row-head">
-      <label class="field">名称<span class="req-badge">必填</span><input data-${prefix}-name value="${esc(row.name)}" placeholder="${esc(row.name || (appName ? `${appName}-config` : "app-config"))}"></label>
+      <label class="field"><span class="label">名称<span class="req-badge">必填</span></span><input data-${prefix}-name value="${esc(row.name)}" placeholder="${esc(row.name || (appName ? `${appName}-config` : "app-config"))}"></label>
       <label class="field">挂载路径（可选）<input data-${prefix}-mount value="${esc(row.mount)}" placeholder="/etc/app"></label>
       <button class="btn sm danger" type="button" data-action="${removeAction}" data-index="${index}">移除</button>
     </div>
@@ -3291,8 +3561,19 @@ function managedRowsHtml(wizard, kind) {
       : row.entries;
     return managedRowHtml(kind, appName, { name: row.name, mount: row.mount, entries }, index);
   });
+  // 新增行直接带出可用的默认名称（appName-config / appName-secret），减少手工输入。
+  const usedNames = new Set(rows.map((row) => row.name).filter(Boolean));
+  const baseName = `${appName || "app"}-${kind === "cm" ? "config" : "secret"}`;
+  const nextDefaultName = () => {
+    if (!usedNames.has(baseName)) { usedNames.add(baseName); return baseName; }
+    let n = 2;
+    while (usedNames.has(`${baseName}-${n}`)) n += 1;
+    const name = `${baseName}-${n}`;
+    usedNames.add(name);
+    return name;
+  };
   for (let i = 0; i < rowsExtra; i += 1) {
-    html.push(managedRowHtml(kind, appName, { name: "", mount: "", entries: [] }, rows.length + i));
+    html.push(managedRowHtml(kind, appName, { name: nextDefaultName(), mount: "", entries: [] }, rows.length + i));
   }
   return html.join("");
 }
@@ -3305,16 +3586,27 @@ function secretRows(wizard) {
   return managedRowsHtml(wizard, "sec");
 }
 
-function wizardStepHealth(wizard) {  const spec = wizard.raw;
-  if (!spec) return `<div class="empty-inline">请先在步骤 1 生成 AppSpec。</div>`;
+function wizardStepHealth(wizard) {
+  const spec = wizard.raw;
+  if (!spec) return `<div class="wz-card"><div class="wz-body"><div class="empty-inline">请先在步骤 1 生成 AppSpec。</div></div></div>`;
   const readiness = (spec.probes && spec.probes.readiness) || {};
   const liveness = (spec.probes && spec.probes.liveness) || {};
+  const containerPort = (spec.ports && spec.ports[0] && spec.ports[0].container_port) || "";
   return `<form id="wizard-form" data-form="wizard">
     <div class="form-section">
-      <div class="form-section-title">Readiness</div>
+      <div class="preset-row">
+        <span class="preset-label"><span class="spark">✦</span>探针示例</span>
+        <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="probe-healthz">Readiness /healthz</button>
+        <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="probe-ready">Readiness /ready</button>
+        <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="probe-root">Readiness /</button>
+        <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="liveness-livez">启用 Liveness /livez</button>
+      </div>
+    </div>
+    <div class="form-section">
+      <div class="form-section-title">Readiness ${helpPop("就绪探针决定何时把流量切入 Pod。平台固定渲染为 HTTP GET，指向业务健康检查路径（端口默认等于容器端口）；不会执行自定义命令。")}</div>
       <div class="form-grid">
-        <label class="field">HTTP 路径<span class="req-badge">必填</span><input name="probe_path" value="${esc(readiness.path || "/healthz")}" placeholder="/healthz" required></label>
-        <label class="field">端口<span class="req-badge">必填</span><input name="probe_port" type="number" min="1" max="65535" value="${esc(readiness.port || (spec.ports && spec.ports[0] && spec.ports[0].container_port) || "")}" required></label>
+        <label class="field"><span class="label">HTTP 路径<span class="req-badge">必填</span></span><input name="probe_path" value="${esc(readiness.path || "/healthz")}" placeholder="/healthz" required><span class="help">常见取值：/healthz、/ready、/</span></label>
+        <label class="field"><span class="label">端口<span class="req-badge">必填</span></span><input name="probe_port" type="number" min="1" max="65535" value="${esc(readiness.port || containerPort || "")}" required><span class="help">一般与容器端口一致${containerPort ? `（当前容器端口 ${esc(String(containerPort))}）` : ""}</span></label>
       </div>
       <details class="advanced">
         <summary>高级：探测时序与阈值</summary>
@@ -3329,12 +3621,11 @@ function wizardStepHealth(wizard) {  const spec = wizard.raw;
       </details>
     </div>
     <div class="form-section">
-      <div class="form-section-title">Liveness</div>
+      <div class="form-section-title">Liveness ${helpPop("存活探针用于自动重启卡死的进程；路径留空则不启用。多数应用不需要与 Readiness 不同的路径，可用 <code>/livez</code> 或与健康检查相同的路径。")}</div>
       <div class="form-grid">
-        <label class="field">HTTP 路径（留空则不启用）<input name="live_path" value="${esc(liveness.path || "")}" placeholder="/livez"></label>
-        <label class="field">端口<input name="live_port" type="number" min="1" max="65535" value="${esc(liveness.port || "")}"></label>
+        <label class="field">HTTP 路径（留空则不启用）<input name="live_path" value="${esc(liveness.path || "")}" placeholder="/livez"><span class="help">不确定可留空；需要自动重启时填 /livez。</span></label>
+        <label class="field">端口<input name="live_port" type="number" min="1" max="65535" value="${esc(liveness.port || "")}"><span class="help">留空时沿用容器端口。</span></label>
       </div>
-      <p class="hint">探针由平台固定渲染为 HTTP GET；不会执行自定义命令。</p>
     </div>
   </form>`;
 }
@@ -3400,6 +3691,7 @@ function wizardStepConfirm(wizard) {  const spec = wizard.raw;
   const oneLine = `把 ${shortDigest(digest, 26)}（构建 #${String(wizard.buildId || "").slice(0, 8)}）部署到 ${namespace}。${host ? `对外地址 ${host}，` : ""}首次部署为 revision 1。`;
   return `<div class="stack">
     ${lowFields.length ? `<div class="notice warn low-confidence">${lowFields.length} 个字段置信度较低：${lowFields.slice(0, 4).map((path) => `${esc(path)}（${Math.round((fields[path].confidence || 0) * 100)}%）`).join("、")}。<button class="help-inline-link" type="button" data-action="wizard-accept-recs">使用全部推荐值</button></div>` : ""}
+    <div class="wizard-body">
     <div class="one-line-summary">${esc(oneLine)}</div>
     <div class="card">
       <div class="card-head"><div><div class="card-title">部署摘要</div><div class="card-sub">确认前请检查镜像 digest、端口与资源</div></div><div class="right">${ready ? `<span class="badge ok">${status === "CONFIRMED" ? "已确认" : "可确认"}</span>` : `<span class="badge warn">${esc(status || "待校验")}</span>`}</div></div>
@@ -3420,17 +3712,18 @@ function wizardStepConfirm(wizard) {  const spec = wizard.raw;
     </div>
 
     <div class="grid g2">
-      <div class="card">
-        <div class="card-head"><div><div class="card-title">字段来源与置信度</div><div class="card-sub">灰色规则 / 紫色 AI / 蓝色集群同步 / 橙色低置信度</div></div></div>
-        <div class="card-body"><ul class="evidence-list scroll-panel">${evidenceItems}</ul></div>
-      </div>
-      <div class="card">
-        <div class="card-head"><div><div class="card-title">语义校验</div><div class="card-sub">危险字段与配额问题会阻止确认</div></div></div>
-        <div class="card-body"><ul class="issue-list scroll-panel">${issueItems}</ul></div>
-      </div>
+      <details class="fold-card" ${issues.length || lowFields.length ? "open" : ""}>
+        <summary><span class="card-title">语义校验</span><span class="badge ${issues.length ? "warn" : "ok"}">${issues.length ? `${issues.length} 项待处理` : "通过"}</span><svg class="chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></summary>
+        <div class="fold-body"><ul class="issue-list scroll-panel">${issueItems}</ul></div>
+      </details>
+      <details class="fold-card" ${lowFields.length ? "open" : ""}>
+        <summary><span class="card-title">字段来源与置信度</span><span class="badge muted">${Object.keys(fields).length} 个字段</span><svg class="chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></summary>
+        <div class="fold-body"><p class="hint">灰色规则 / 紫色 AI / 蓝色集群同步 / 橙色低置信度</p><ul class="evidence-list scroll-panel">${evidenceItems}</ul></div>
+      </details>
     </div>
 
     <div id="plan-box">${renderPlanBox(wizard)}</div>
+    </div>
   </div>`;
 }
 
@@ -3476,8 +3769,11 @@ function afterRender(route) {
   if (route.name === "build") openBuildStream(route.id);
   if (route.name === "deployment") {
     const data = state.deployment && state.deployment.id === route.id ? state.deployment.data : null;
-    if (data && !["SUCCEEDED", "FAILED", "ROLLED_BACK"].includes(data.deployment.status)) {
-      scheduleDeploymentPoll(route.id);
+    if (data) {
+      ensureDeploymentStatus(route.id);
+      if (!["SUCCEEDED", "FAILED", "ROLLED_BACK"].includes(data.deployment.status)) {
+        scheduleDeploymentPoll(route.id);
+      }
     }
   }
   if (route.name === "deploy" && state.wizard && state.wizard.plan) startPlanTimer();
@@ -3539,18 +3835,21 @@ function closeBuildStream() {
 }
 
 function scheduleDeploymentPoll(id) {
-  if (state.depTimer) clearTimeout(state.depTimer);
+  if (state.depTimer || state.depPolling) return;
   state.depTimer = setTimeout(async () => {
     state.depTimer = null;
     if (state.route.name !== "deployment" || state.route.id !== id) return;
+    state.depPolling = true;
     try {
       await loadDeployment(id, true);
       // 部署进行中同步刷新集群实时状态，便于看到副本逐步就绪。
       await loadDeploymentStatus(id, true).catch(() => {});
-      renderCurrent();
     } catch (err) {
       toast(err.message, "err");
+    } finally {
+      state.depPolling = false;
     }
+    if (state.route.name === "deployment" && state.route.id === id) renderCurrent();
   }, 2000);
 }
 
@@ -3621,7 +3920,7 @@ function renderCredentials() {
     if (query && ![cred.type, cred.visibility, (cred.allowed_uses || []).join(" "), cred.fingerprint].join(" ").toLowerCase().includes(query)) return false;
     return true;
   });
-  const { rows, total, ls: current } = paginate(filtered, "credentials", 12);
+  const { rows, total, ls: current } = paginate(filtered, "credentials");
   const types = [...new Set(state.creds.map((cred) => cred.type))];
   const body = rows.map((cred) => {
     const own = state.user && cred.owner_user_id === state.user.id;
@@ -3672,7 +3971,7 @@ function renderCredentials() {
       </div>
       <div class="card-body tight">
         ${table([th("类型"), th("可见性", "col-optional"), th("用途", "col-optional"), th("指纹", "col-optional"), th("创建时间", "col-optional"), th("", "right")], body, "暂无已保存凭证；从上方选择代码源开始连接。", current.dense)}
-        ${pager("credentials", total, current.page, current.size)}
+        ${pager("credentials", total, current.page, current.size, filtered.length)}
       </div>
     </div>`;
 }
@@ -4206,10 +4505,10 @@ function openNotificationDrawer(channel = null, projectId = "") {
         <div class="form-section-title">渠道</div>
         <div class="form-grid">
           <label class="field">类型<select name="kind" data-notify-kind>${kindOptions}</select></label>
-          <label class="field">名称<span class="req-badge">必填</span><input name="name" value="${esc((channel && channel.name) || "")}" placeholder="${esc(notifyKindLabel(kind) + " 通知")}"></label>
+          <label class="field"><span class="label">名称<span class="req-badge">必填</span></span><input name="name" value="${esc((channel && channel.name) || "")}" placeholder="${esc(notifyKindLabel(kind) + " 通知")}"></label>
         </div>
         <div class="form-grid" style="margin-top:12px">
-          <label class="field"><span data-notify-target-label>${esc(targetLabel)}</span><span class="req-badge">必填</span><input name="target" value="${esc((channel && channel.target) || "")}" placeholder="${kind === "email" ? "a@example.com, b@example.com" : "https://open.feishu.cn/open-apis/bot/v2/hook/xxx"}"><span class="field-error"></span></label>
+          <label class="field"><span class="label"><span data-notify-target-label>${esc(targetLabel)}</span><span class="req-badge">必填</span></span><input name="target" value="${esc((channel && channel.target) || "")}" placeholder="${kind === "email" ? "a@example.com, b@example.com" : "https://open.feishu.cn/open-apis/bot/v2/hook/xxx"}"><span class="field-error"></span></label>
           ${secretRow}
         </div>
       </div>
@@ -4568,7 +4867,7 @@ function openRunnerTokenCreate(runnerId = "") {
   openModal("签发新 Runner Token", `
     <p>为指定 Runner ID 生成独立 Token。Runner 需配置相同的 <span class="mono">FAST_CICD_RUNNER_ID</span> 与 <span class="mono">FAST_CICD_RUNNER_TOKEN</span>。</p>
     ${notice("warn", "Token 明文只在生成后显示一次；如该 Runner ID 已有 Token，重新签发会立即让旧 Token 失效。")}
-    <label class="field">Runner ID<span class="req-badge">必填</span><input id="runner-token-id" type="text" maxlength="128" value="${esc(runnerId)}" placeholder="例如 runner-prod-1" ${runnerId ? "readonly" : ""}></label>
+    <label class="field"><span class="label">Runner ID<span class="req-badge">必填</span></span><input id="runner-token-id" type="text" maxlength="128" value="${esc(runnerId)}" placeholder="例如 runner-prod-1" ${runnerId ? "readonly" : ""}></label>
   `, `<button class="btn" type="button" data-action="close-modal">取消</button>
     <button class="btn primary" type="button" data-action="do-runner-token-create">签发 Token</button>`);
 }
@@ -4578,7 +4877,7 @@ function showRunnerTokenModal(runnerId, data, rotated) {
   openModal(rotated ? "Runner Token 已轮换" : "Runner Token 已签发", `
     <p>请立即复制并配置到 Runner <b>${esc(runnerId)}</b> 的 <span class="mono">FAST_CICD_RUNNER_TOKEN</span>。关闭后将无法再次查看。</p>
     ${notice("warn", rotated ? "旧 Token 已立即失效；正在运行该 Token 的 Runner 会在下一次轮询时认证失败，请尽快更新并重启。" : "未配置该 Token 的 Runner 仍使用部署级共享 Token；数据库只保存哈希与前缀。")}
-    <label class="field">Token 明文<span class="req-badge">仅显示一次</span><textarea id="runner-token-output" class="mono" rows="2" readonly>${esc(data.token)}</textarea></label>
+    <label class="field"><span class="label">Token 明文<span class="req-badge">仅显示一次</span></span><textarea id="runner-token-output" class="mono" rows="2" readonly>${esc(data.token)}</textarea></label>
   `, `<button class="btn" type="button" data-action="close-modal">我已保存，关闭</button>
     <button class="btn primary" type="button" data-action="copy-runner-token">复制 Token</button>`);
 }
@@ -4646,7 +4945,7 @@ function renderAudit() {
     if (query && ![event.action, event.resource_type, event.resource_id, event.request_id].join(" ").toLowerCase().includes(query)) return false;
     return true;
   });
-  const { rows, total, ls: current } = paginate(filtered, "audit", 15);
+  const { rows, total, ls: current } = paginate(filtered, "audit");
   const results = [...new Set(state.audit.map((event) => event.result))];
   const body = rows.map((event) => [
     td(esc(fmtTime(event.created_at))),
@@ -4670,7 +4969,7 @@ function renderAudit() {
       <div class="card-body tight">
         ${state.errors.audit ? notice("warn", "无权查看审计或加载失败：" + esc(state.errors.audit)) : ""}
         ${table([th("时间"), th("动作"), th("资源", "col-optional"), th("结果"), th("Request ID", "col-optional")], body, "暂无审计事件。", current.dense)}
-        ${pager("audit", total, current.page, current.size)}
+        ${pager("audit", total, current.page, current.size, filtered.length)}
       </div>
     </div>`;
 }
@@ -4877,7 +5176,7 @@ function renderAdminUsers() {
           </select>
         </div>
         ${table([th("用户"), th("状态"), th("平台角色"), th("创建时间", "col-optional"), th("更新时间", "col-optional"), th("", "right")], body, "没有匹配的用户。")}
-        ${pager("adminUsers", total, current.page, current.size)}
+        ${pager("adminUsers", total, current.page, current.size, filtered.length)}
       </div>
     </div>
   </div>`;
@@ -4888,7 +5187,7 @@ function openAdminResetPassword(id) {
   openModal("重置用户密码", `
     <p>为 <b>${esc(user ? user.email : id)}</b> 设置新密码：</p>
     ${notice("warn", "重置后该用户的所有旧会话立即失效，需要用新密码重新登录；平台不会再次显示此密码。")}
-    <label class="field">新密码<span class="req-badge">必填</span><input id="admin-reset-password" type="password" autocomplete="new-password" minlength="8" maxlength="256" placeholder="至少 8 个字符"></label>
+    <label class="field"><span class="label">新密码<span class="req-badge">必填</span></span><input id="admin-reset-password" type="password" autocomplete="new-password" minlength="8" maxlength="256" placeholder="至少 8 个字符"></label>
   `, `<button class="btn" type="button" data-action="close-modal">取消</button>
     <button class="btn primary" type="button" data-action="do-admin-reset-password" data-id="${esc(id)}">确认重置</button>`);
 }
@@ -5450,7 +5749,7 @@ function openProjectDrawer() {
           <label class="field">源码凭证<select name="credential_id" data-project-cred required>
             ${sourceCreds.map((cred) => `<option value="${cred.id}" data-kind="${credentialProviderOf(cred)}" ${first && cred.id === first.id ? "selected" : ""}>${esc(credentialProviderLabel(cred))} · ${esc(cred.fingerprint.slice(0, 10))}</option>`).join("")}
           </select></label>
-          <label class="field">仓库 / 路径<span class="req-badge">必填</span><span class="tip" title="GitHub 填 owner/repo；GitLab 填 group/project；SSH 填服务器目录。">?</span>
+          <label class="field"><span class="label">仓库 / 路径<span class="req-badge">必填</span></span><span class="tip" title="GitHub 填 owner/repo；GitLab 填 group/project；SSH 填服务器目录。">?</span>
             <input name="repo" placeholder="${first && first.type === "ssh" ? "/srv/repos/demo" : "acme/demo-node"}" required>
           </label>
           <label class="field" data-project-field="gitlab">GitLab 地址
@@ -5703,23 +6002,23 @@ function openCredentialDrawer(type = "") {
 
       <div data-cred="registry">
         <div class="form-grid">
-          <label class="field">Registry 主机<span class="req-badge">必填</span><input name="registry" placeholder="harbor.example.com" required></label>
+          <label class="field"><span class="label">Registry 主机<span class="req-badge">必填</span></span><input name="registry" placeholder="harbor.example.com" required></label>
           <label class="field">用户名<input name="registry_username" autocomplete="off"></label>
-          <label class="field wide">密码<span class="req-badge">必填</span><input name="registry_password" type="password" autocomplete="new-password" required></label>
+          <label class="field wide"><span class="label">密码<span class="req-badge">必填</span></span><input name="registry_password" type="password" autocomplete="new-password" required></label>
         </div>
       </div>
       <div data-cred="kubeconfig" hidden>
-        <label class="field">kubeconfig<span class="req-badge">必填</span><textarea name="kubeconfig" rows="8" required></textarea></label>
+        <label class="field"><span class="label">kubeconfig<span class="req-badge">必填</span></span><textarea name="kubeconfig" rows="8" required></textarea></label>
       </div>
       <div data-cred="sa_token" hidden>
         <div class="form-grid">
-          <label class="field">API Server<span class="req-badge">必填</span><input name="api_server" placeholder="https://198.51.100.10:6443" required></label>
-          <label class="field">Token<span class="req-badge">必填</span><textarea name="sa_token" rows="4" required></textarea></label>
+          <label class="field"><span class="label">API Server<span class="req-badge">必填</span></span><input name="api_server" placeholder="https://198.51.100.10:6443" required></label>
+          <label class="field"><span class="label">Token<span class="req-badge">必填</span></span><textarea name="sa_token" rows="4" required></textarea></label>
           <label class="field wide">CA PEM<textarea name="ca_pem" rows="4"></textarea></label>
         </div>
       </div>
       <div data-cred="build_secret" hidden>
-        <label class="field">Secret 值<span class="req-badge">必填</span><input name="secret_value" type="password" autocomplete="off" required></label>
+        <label class="field"><span class="label">Secret 值<span class="req-badge">必填</span></span><input name="secret_value" type="password" autocomplete="off" required></label>
       </div>
     </form>`, `
     <button class="btn" type="button" data-action="close-drawer">取消</button>
@@ -5791,8 +6090,8 @@ function openTargetDrawer(preset = "", projectID = "") {
       <div class="form-section">
         <div class="form-section-title">基本信息</div>
         <div class="form-grid">
-          <label class="field">名称<span class="req-badge">必填</span><input name="name" value="${esc(name)}" placeholder="dev" required></label>
-          <label class="field">Namespace<span class="req-badge">必填</span><span class="tip" title="项目部署的隔离空间，默认与项目名一致；配额限制 CPU / 内存上限。">?</span><input name="namespace" value="${esc(namespace)}" placeholder="demo-node" required></label>
+          <label class="field"><span class="label">名称<span class="req-badge">必填</span></span><input name="name" value="${esc(name)}" placeholder="dev" required></label>
+          <label class="field"><span class="label">Namespace<span class="req-badge">必填</span></span><span class="tip" title="项目部署的隔离空间，默认与项目名一致；配额限制 CPU / 内存上限。">?</span><input name="namespace" value="${esc(namespace)}" placeholder="demo-node" required></label>
           <label class="field">IngressClass<input name="ingress_class" placeholder="traefik（K3s 默认）/ nginx"><span class="hint">留空默认 traefik；标准 K8s 按实际 IngressClass 修改</span></label>
           <label class="field">Base Domain<input name="base_domain" placeholder="example.com"></label>
         </div>
@@ -5807,13 +6106,13 @@ function openTargetDrawer(preset = "", projectID = "") {
         </div>
         <div data-auth="sa_token">
           <div class="form-grid">
-            <label class="field wide">API Server<span class="req-badge">必填</span><input name="api_server" placeholder="https://198.51.100.10:6443" required></label>
-            <label class="field wide">SA Token<span class="req-badge">必填</span><textarea name="token" rows="3" required></textarea></label>
+            <label class="field wide"><span class="label">API Server<span class="req-badge">必填</span></span><input name="api_server" placeholder="https://198.51.100.10:6443" required></label>
+            <label class="field wide"><span class="label">SA Token<span class="req-badge">必填</span></span><textarea name="token" rows="3" required></textarea></label>
             <label class="field wide">集群 CA PEM<textarea name="ca" rows="3"></textarea></label>
           </div>
         </div>
         <div data-auth="kubeconfig" hidden>
-          <label class="field">kubeconfig<span class="req-badge">必填</span><textarea name="kubeconfig" rows="8" required></textarea></label>
+          <label class="field"><span class="label">kubeconfig<span class="req-badge">必填</span></span><textarea name="kubeconfig" rows="8" required></textarea></label>
         </div>
       </div>
     </form>`, `
@@ -6762,18 +7061,54 @@ function syncWizardForm() {
     };
     if (ingress.enabled && !ingress.host) fail(form.ingress_host, "启用 Ingress 时必须填写 host");
     spec.ingress = ingress;
-    const rawEnv = form.env.value.trim();
-    if (!rawEnv) {
-      spec.env = [];
-    } else {
-      try {
-        const parsed = JSON.parse(rawEnv);
-        if (!Array.isArray(parsed)) throw new Error("env 必须是 JSON 数组");
-        spec.env = parsed;
-      } catch (err) {
-        fail(form.env, err.message || "env 不是合法 JSON");
+    // 环境变量：结构化行是唯一数据源（高级 JSON 视图只读同步），空白行保留为待填行。
+    const envItems = [];
+    const envDrafts = [];
+    const envNameRe = /^[A-Za-z_][A-Za-z0-9_]*$/;
+    const seenEnvNames = new Set();
+    Array.from(form.querySelectorAll("[data-env-row]")).forEach((row, index) => {
+      const nameInput = row.querySelector("[data-env-name]");
+      const kindSel = row.querySelector("[data-env-kind]");
+      const valueInput = row.querySelector("[data-env-value]");
+      const refNameInput = row.querySelector("[data-env-ref-name]");
+      const refKeyInput = row.querySelector("[data-env-ref-key]");
+      const name = nameInput ? nameInput.value.trim() : "";
+      const kind = kindSel ? kindSel.value : "value";
+      const value = valueInput ? valueInput.value : "";
+      const refName = refNameInput ? refNameInput.value.trim() : "";
+      const refKey = refKeyInput ? refKeyInput.value.trim() : "";
+      const label = `环境变量 ${index + 1}`;
+      if (!name && !value.trim() && !refName && !refKey) {
+        // 空白行也保留值来源等选择，避免重渲染后回到“明文值”。
+        const draft = { name: "", value: kind === "value" ? value : "" };
+        if (kind === "secret") draft.secret_ref = { name: "", key: "" };
+        else if (kind === "cm") draft.config_map_ref = { name: "", key: "" };
+        envDrafts.push(draft);
+        return;
       }
-    }
+      if (!name) fail(nameInput, `${label}：名称不能为空`);
+      else if (!envNameRe.test(name)) fail(nameInput, `${label}：名称只能包含字母、数字、下划线，且不以数字开头`);
+      else if (seenEnvNames.has(name)) fail(nameInput, `${label}：变量名 ${name} 重复`);
+      if (name) seenEnvNames.add(name);
+      // 校验失败也保留该行内容，避免切换示例或重渲染时丢失用户输入。
+      const item = { name };
+      if (kind === "secret") {
+        if (!refName) fail(refNameInput, `${label}：Secret 名称不能为空`);
+        if (!refKey) fail(refKeyInput, `${label}：Secret 键名不能为空`);
+        item.secret_ref = { name: refName, key: refKey };
+      } else if (kind === "cm") {
+        if (!refName) fail(refNameInput, `${label}：ConfigMap 名称不能为空`);
+        if (!refKey) fail(refKeyInput, `${label}：ConfigMap 键名不能为空`);
+        item.config_map_ref = { name: refName, key: refKey };
+      } else {
+        item.value = value;
+      }
+      envItems.push(item);
+    });
+    spec.env = envItems;
+    wizard.envDrafts = envDrafts;
+    wizard.envRowsExtra = envDrafts.length;
+    if (form.env) form.env.value = JSON.stringify(spec.env, null, 2);
     // 存储卷 + ConfigMap / Secret：结构化行与 spec 双向同步，空白行不写入 spec。
     const dnsLabel = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
     const configKeyRe = /^[A-Za-z0-9]([A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$/;
@@ -6979,6 +7314,7 @@ function addVolumeRow() {
     return;
   }
   wizard.volumeRowsExtra = (Number(wizard.volumeRowsExtra) || 0) + 1;
+  wizard.sections = { ...(wizard.sections || {}), storage: true };
   renderCurrent();
 }
 
@@ -7015,6 +7351,7 @@ function addEnvFromRow() {
     return;
   }
   wizard.envFromRowsExtra = (Number(wizard.envFromRowsExtra) || 0) + 1;
+  wizard.sections = { ...(wizard.sections || {}), envfrom: true };
   renderCurrent();
 }
 
@@ -7053,6 +7390,7 @@ function addManagedRow(kind) {
   }
   if (kind === "cm") wizard.cmRowsExtra = (Number(wizard.cmRowsExtra) || 0) + 1;
   else wizard.secRowsExtra = (Number(wizard.secRowsExtra) || 0) + 1;
+  wizard.sections = { ...(wizard.sections || {}), config: true };
   renderCurrent();
 }
 
@@ -7133,6 +7471,243 @@ function removeManagedPair(kind, rowIndex, pairIndex) {
     extras[rowIndex] = Math.max(0, (Number(extras[rowIndex]) || 0) - 1);
   }
   renderCurrent();
+}
+
+// ---------- 向导：结构化 env 编辑与配置示例（预设） ----------
+function addEnvRow() {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.raw) return;
+  if (syncWizardForm().length) {
+    toast("请先修正表单错误", "err");
+    return;
+  }
+  if (!Array.isArray(wizard.envDrafts)) wizard.envDrafts = [];
+  const existing = (Array.isArray(wizard.raw.env) ? wizard.raw.env.length : 0) + wizard.envDrafts.length;
+  if (existing >= 50) {
+    toast("环境变量数量不能超过 50", "warn");
+    return;
+  }
+  wizard.envDrafts.push({ name: "", value: "" });
+  wizard.envRowsExtra = wizard.envDrafts.length;
+  renderCurrent();
+}
+
+function removeEnvRow(index) {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.raw) return;
+  syncWizardForm();
+  const list = Array.isArray(wizard.raw.env) ? wizard.raw.env : [];
+  if (Number.isInteger(index) && index >= 0 && index < list.length) {
+    wizard.raw.env = list.slice(0, index).concat(list.slice(index + 1));
+  } else {
+    const draftIdx = index - list.length;
+    if (Array.isArray(wizard.envDrafts) && draftIdx >= 0 && draftIdx < wizard.envDrafts.length) {
+      wizard.envDrafts.splice(draftIdx, 1);
+    }
+    wizard.envRowsExtra = Array.isArray(wizard.envDrafts) ? wizard.envDrafts.length : Math.max(0, (Number(wizard.envRowsExtra) || 0) - 1);
+  }
+  renderCurrent();
+}
+
+function toggleWizardSection(section) {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.raw || !section) return;
+  if (syncWizardForm().length) {
+    toast("请先修正表单错误", "err");
+    return;
+  }
+  const spec = wizard.raw;
+  let hasContent = false;
+  if (section === "storage") hasContent = volumeRowPairs(spec).length > 0;
+  else if (section === "config") hasContent = managedRowList(spec, "cm").length + managedRowList(spec, "sec").length > 0;
+  else if (section === "envfrom") hasContent = (spec.env_from || []).length > 0;
+  const current = wizardSectionOpen(wizard, section, hasContent);
+  wizard.sections = { ...(wizard.sections || {}), [section]: !current };
+  renderCurrent();
+}
+
+// 配置示例：把常见组合一键写入规格，用户只需在预填值上少量修改。
+function wizardPreset(preset, data = {}) {
+  const wizard = state.wizard;
+  if (!wizard || !wizard.raw) return;
+  // 先吸收当前输入；即使存在校验问题也继续载入示例（示例本身就是修复入口）。
+  syncWizardForm();
+  const spec = wizard.raw;
+  const appName = (spec.app && spec.app.name) || "app";
+  const project = projectOf(wizard.projectId);
+  const envs = project ? projectEnvironmentsOf(project.id) : [];
+  const envInfo = envs.find((item) => item.name === wizard.environment);
+  const target = state.targets.find((item) => item.id === ((envInfo && envInfo.target_id) || (project && project.target_id)));
+  const baseDomain = (target && target.base_domain) || "";
+  const containerPort = (spec.ports && spec.ports[0] && spec.ports[0].container_port) || 0;
+  const fallbackHost = `${appName}.${baseDomain || "example.com"}`;
+  let message = "";
+  switch (preset) {
+    case "ingress-https": {
+      const prev = spec.ingress || {};
+      spec.ingress = {
+        enabled: true,
+        tls: true,
+        host: prev.host || fallbackHost,
+        path: prev.path || "/",
+        path_type: prev.path_type || "Prefix",
+        tls_secret: prev.tls_secret || `${appName}-tls`,
+      };
+      message = `已载入 HTTPS 示例：${spec.ingress.host}`;
+      break;
+    }
+    case "ingress-http": {
+      const prev = spec.ingress || {};
+      spec.ingress = {
+        enabled: true,
+        tls: false,
+        host: prev.host || fallbackHost,
+        path: prev.path || "/",
+        path_type: prev.path_type || "Prefix",
+        tls_secret: "",
+      };
+      message = `已载入仅 HTTP 示例：${spec.ingress.host}`;
+      break;
+    }
+    case "ingress-off":
+      spec.ingress = { enabled: false, tls: false, host: "", path: "/", path_type: "Prefix", tls_secret: "" };
+      message = "已关闭对外访问，仅集群内 Service 可用";
+      break;
+    case "volume-data": {
+      const volumes = Array.isArray(spec.volumes) ? spec.volumes : [];
+      if (volumes.some((item) => item && item.name === "data")) {
+        message = "已存在名为 data 的存储卷";
+        break;
+      }
+      spec.volumes = volumes.concat([{ name: "data", persistent_volume_claim: { claim_name: `${appName}-data`, read_only: false } }]);
+      spec.volume_mounts = (Array.isArray(spec.volume_mounts) ? spec.volume_mounts : []).concat([{ name: "data", mount_path: "/data", sub_path: "", read_only: false }]);
+      message = `已添加 data 卷（PVC ${appName}-data），请确认名称与集群一致`;
+      break;
+    }
+    case "env-basic": {
+      spec.env = Array.isArray(spec.env) ? spec.env : [];
+      const names = new Set(spec.env.map((item) => item && item.name));
+      let added = 0;
+      Object.entries({ APP_ENV: "production", TZ: "Asia/Shanghai", LOG_LEVEL: "info" }).forEach(([name, value]) => {
+        if (!names.has(name)) { spec.env.push({ name, value }); added += 1; }
+      });
+      message = added ? `已补充 ${added} 个基础环境变量` : "基础环境变量已存在";
+      break;
+    }
+    case "env-web": {
+      spec.env = Array.isArray(spec.env) ? spec.env : [];
+      if (spec.env.some((item) => item && item.name === "PORT")) {
+        message = "PORT 已存在";
+        break;
+      }
+      const port = String(containerPort || 8080);
+      spec.env.push({ name: "PORT", value: port });
+      message = `已添加 PORT=${port}`;
+      break;
+    }
+    case "env-timezone": {
+      spec.env = Array.isArray(spec.env) ? spec.env : [];
+      const existing = spec.env.find((item) => item && item.name === "TZ");
+      if (existing) existing.value = "Asia/Shanghai";
+      else spec.env.push({ name: "TZ", value: "Asia/Shanghai" });
+      message = "已设置 TZ=Asia/Shanghai";
+      break;
+    }
+    case "port-80":
+    case "port-3000":
+    case "port-8080": {
+      const port = Number(preset.split("-")[1]);
+      const prev = (spec.ports && spec.ports[0]) || {};
+      spec.ports = [{ name: prev.name || "http", container_port: port, service_port: port, protocol: prev.protocol || "TCP" }];
+      message = `已设置容器/Service 端口为 ${port}`;
+      break;
+    }
+    case "res-small":
+    case "res-standard":
+    case "res-large": {
+      const map = {
+        "res-small": ["100m", "128Mi", "500m", "512Mi"],
+        "res-standard": ["250m", "256Mi", "1", "1Gi"],
+        "res-large": ["500m", "512Mi", "2", "2Gi"],
+      };
+      const [cpuReq, memReq, cpuLim, memLim] = map[preset];
+      spec.resources = { requests: { cpu: cpuReq, memory: memReq }, limits: { cpu: cpuLim, memory: memLim } };
+      message = "已载入资源配置示例，可按实际压测调整";
+      break;
+    }
+    case "probe-healthz":
+    case "probe-ready":
+    case "probe-root": {
+      const pathMap = { "probe-healthz": "/healthz", "probe-ready": "/ready", "probe-root": "/" };
+      const prev = (spec.probes && spec.probes.readiness) || {};
+      spec.probes = {
+        ...(spec.probes || {}),
+        readiness: {
+          ...prev,
+          path: pathMap[preset],
+          port: containerPort || prev.port || 80,
+          initial_delay_seconds: prev.initial_delay_seconds || 0,
+          period_seconds: prev.period_seconds || 10,
+          timeout_seconds: prev.timeout_seconds || 1,
+          failure_threshold: prev.failure_threshold || 3,
+        },
+      };
+      message = `Readiness 路径已设为 ${pathMap[preset]}`;
+      break;
+    }
+    case "liveness-livez": {
+      spec.probes = {
+        ...(spec.probes || {}),
+        liveness: { path: "/livez", port: containerPort || 80 },
+      };
+      message = "已启用 Liveness /livez";
+      break;
+    }
+    case "cm-example": {
+      const name = `${appName}-config`;
+      spec.config_maps = Array.isArray(spec.config_maps) ? spec.config_maps : [];
+      if (spec.config_maps.some((item) => item && item.name === name)) {
+        message = `已存在 ConfigMap ${name}`;
+        break;
+      }
+      spec.config_maps.push({ name, data: { APP_ENV: "production", LOG_LEVEL: "info" } });
+      wizard.sections = { ...(wizard.sections || {}), config: true };
+      message = `已添加 ConfigMap ${name} 示例，可直接改键值`;
+      break;
+    }
+    case "secret-example": {
+      const name = `${appName}-secret`;
+      spec.secrets = Array.isArray(spec.secrets) ? spec.secrets : [];
+      if (spec.secrets.some((item) => item && item.name === name)) {
+        message = `已存在 Secret ${name}`;
+        break;
+      }
+      spec.secrets.push({ name, string_data: { API_KEY: "replace-with-secret" } });
+      wizard.sections = { ...(wizard.sections || {}), config: true };
+      message = `已添加 Secret ${name} 示例，请替换示例值`;
+      break;
+    }
+    case "envfrom": {
+      const kind = data.kind === "secret" ? "secret" : "config_map";
+      const name = String(data.name || "").trim();
+      if (!name) break;
+      spec.env_from = Array.isArray(spec.env_from) ? spec.env_from : [];
+      const exists = spec.env_from.some((item) => item && (item.secret_ref === name || item.config_map_ref === name));
+      if (exists) {
+        message = `已在 envFrom 中引用 ${name}`;
+        break;
+      }
+      spec.env_from.push(kind === "secret" ? { secret_ref: name } : { config_map_ref: name });
+      wizard.sections = { ...(wizard.sections || {}), envfrom: true };
+      message = `已整组注入 ${name}`;
+      break;
+    }
+    default:
+      return;
+  }
+  wizard.dirty = true;
+  renderCurrent();
+  if (message) toast(message, "ok");
 }
 
 function wizardGoto(step) {
@@ -7393,7 +7968,11 @@ async function wizardChangeProject(projectId) {
     dirty: false,
     error: "",
     volumeRowsExtra: 0,
+    envDrafts: [],
+    envRowsExtra: 0,
+    envExpanded: false,
     envFromRowsExtra: 0,
+    sections: {},
     cmRowsExtra: 0,
     secRowsExtra: 0,
     cmPairExtras: {},
@@ -7944,6 +8523,11 @@ async function handleAction(action, element) {
     case "wizard-prev": wizardPrev(); break;
     case "wizard-generate": await wizardGenerate(element); break;
     case "wizard-accept-recs": acceptWizardRecommendations(); break;
+    case "wizard-preset": wizardPreset(element.dataset.preset || "", { kind: element.dataset.kind || "", name: element.dataset.name || "" }); break;
+    case "wizard-env-add": addEnvRow(); break;
+    case "wizard-env-toggle-all": toggleEnvRows(element); break;
+    case "wizard-env-remove": removeEnvRow(Number(element.dataset.index)); break;
+    case "wizard-toggle-section": toggleWizardSection(element.dataset.section || ""); break;
     case "wizard-add-volume": addVolumeRow(); break;
     case "wizard-remove-volume": removeVolumeRow(Number(element.dataset.index)); break;
     case "wizard-add-envfrom": addEnvFromRow(); break;
@@ -8038,6 +8622,14 @@ async function handleAction(action, element) {
 }
 
 function onClick(event) {
+  // 帮助气泡：点击页面其他区域关闭，避免多个气泡同时展开。
+  const popSummary = event.target.closest("details.pop > summary");
+  if (popSummary) {
+    const current = popSummary.parentElement;
+    $$("details.pop[open]").forEach((pop) => { if (pop !== current) pop.open = false; });
+  } else if (!event.target.closest("details.pop")) {
+    $$("details.pop[open]").forEach((pop) => { pop.open = false; });
+  }
   const actionNode = event.target.closest("[data-action]");
   if (actionNode) {
     if (actionNode.tagName === "A" && actionNode.getAttribute("href")) return;
@@ -8125,6 +8717,10 @@ function onInput(event) {
     }, 220);
     return;
   }
+  if (element.matches("[data-env-filter]")) {
+    applyEnvFilter(element.closest(".wz-card") || document);
+    return;
+  }
   if (state.wizard && element.closest('[data-form="wizard"]')) state.wizard.dirty = true;
 }
 
@@ -8172,6 +8768,51 @@ async function onChange(event) {
     }
     return;
   }
+  if (element.matches("[data-pager-size]")) {
+    const key = element.dataset.key;
+    if (key) {
+      const ls = listState(key);
+      ls.size = Number(element.value) || 10;
+      ls.page = 1;
+      renderCurrent();
+    }
+    return;
+  }
+  if (element.matches("[data-env-kind]")) {
+    const row = element.closest("[data-env-row]");
+    if (row) {
+      const isValue = element.value === "value";
+      const valField = row.querySelector("[data-env-value-field]");
+      const refField = row.querySelector("[data-env-ref-field]");
+      if (valField) valField.hidden = !isValue;
+      if (refField) refField.hidden = isValue;
+    }
+    return;
+  }
+  if (element.matches("[data-ef-kind]")) {
+    const row = element.closest("[data-ef-row]");
+    const input = row && row.querySelector("[data-ef-name]");
+    if (input) input.setAttribute("list", element.value === "secret" ? "wz-sec-names" : "wz-cm-names");
+    return;
+  }
+  if (element.matches("[data-ingress-enabled]")) {
+    const form = element.closest("form");
+    if (form) {
+      const fields = form.querySelector("[data-ingress-fields]");
+      const off = form.querySelector("[data-ingress-off]");
+      if (fields) fields.hidden = !element.checked;
+      if (off) off.hidden = element.checked;
+    }
+    if (state.wizard) state.wizard.dirty = true;
+    return;
+  }
+  if (element.matches("[data-ingress-tls]")) {
+    const form = element.closest("form");
+    const field = form && form.querySelector("[data-ingress-tls-field]");
+    if (field) field.hidden = !element.checked;
+    if (state.wizard) state.wizard.dirty = true;
+    return;
+  }
   if (element.matches("[data-wizard-project]")) {
     await wizardChangeProject(element.value);
     return;
@@ -8187,7 +8828,7 @@ async function onChange(event) {
     if (wizard.specId || wizard.raw || wizard.plan) {
       Object.assign(wizard, {
         raw: null, recommended: null, specId: null, validation: null, evidence: null, plan: null, planState: null,
-        dirty: false, step: 1,
+        sections: {}, envDrafts: [], envRowsExtra: 0, envExpanded: false, dirty: false, step: 1,
       });
       toast("已切换部署环境，请重新生成 AppSpec", "warn");
       renderCurrent();
@@ -8507,7 +9148,7 @@ function openForgotPasswordModal() {
   openModal("找回密码", `
     <p>输入账号邮箱，平台会发送一次性重置链接（30 分钟内有效，只能使用一次）。</p>
     ${notice("info", "仅启用中的账号会收到邮件；若邮件服务未启用，请联系平台管理员在「设置与审计 → 用户」重置密码。")}
-    <label class="field">邮箱<span class="req-badge">必填</span><input id="forgot-email" type="email" autocomplete="email" placeholder="you@example.com"></label>
+    <label class="field"><span class="label">邮箱<span class="req-badge">必填</span></span><input id="forgot-email" type="email" autocomplete="email" placeholder="you@example.com"></label>
   `, `<button class="btn" type="button" data-action="close-modal">取消</button>
     <button class="btn primary" type="button" data-action="do-forgot-password">发送重置邮件</button>`);
 }
