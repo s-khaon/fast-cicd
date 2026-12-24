@@ -60,7 +60,9 @@ func maskEmail(email string) string {
 	}
 }
 
-func (s *Server) inviteURL(r *http.Request, token string) string {
+// publicBaseURL 返回对外可访问的控制面根地址（无结尾 /）。
+// 优先系统设置 public_url，其次启动配置，最后按请求 Host/协议推导。
+func (s *Server) publicBaseURL(r *http.Request) string {
 	base := strings.TrimRight(s.publicURL, "/")
 	if s.settings != nil {
 		value, err := s.settings.PublicURL(r.Context())
@@ -79,7 +81,11 @@ func (s *Server) inviteURL(r *http.Request, token string) string {
 		}
 		base = scheme + "://" + r.Host
 	}
-	return base + "/#/invite/" + token
+	return base
+}
+
+func (s *Server) inviteURL(r *http.Request, token string) string {
+	return s.publicBaseURL(r) + "/#/invite/" + token
 }
 
 // inviteMailer 从系统设置构造当前 SMTP 发送器；未启用时返回 nil，创建邀请仍返回链接。

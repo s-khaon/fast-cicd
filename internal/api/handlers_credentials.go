@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"github.com/fast-cicd/fast-cicd/internal/kube"
 	"github.com/fast-cicd/fast-cicd/internal/model"
 	"github.com/fast-cicd/fast-cicd/internal/netguard"
+	"github.com/fast-cicd/fast-cicd/internal/store"
 )
 
 type createCredentialRequest struct {
@@ -275,6 +277,11 @@ func (s *Server) handleListCredentials(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	counts, err := s.credentialUsageCounts(r.Context(), sid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
 	user := userFrom(r.Context())
 	filtered := make([]model.Credential, 0, len(items))
 	for _, item := range items {
@@ -282,9 +289,114 @@ func (s *Server) handleListCredentials(w http.ResponseWriter, r *http.Request) {
 		if item.Visibility == "private" && item.OwnerUserID != user.ID {
 			continue
 		}
+		item.UsageCount = counts[item.ID]
 		filtered = append(filtered, item)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": filtered})
+}
+
+// credentialUsageCounts 一次性统计空间内凭证被 target / 项目引用的次数。
+func (s *Server) credentialUsageCounts(ctx context.Context, spaceID uuid.UUID) (map[uuid.UUID]int, error) {
+	counts := map[uuid.UUID]int{}
+	targets, err := s.store.ListTargets(ctx, spaceID)
+	if err != nil {
+		return nil, err
+	}
+	for _, target := range targets {
+		counts[target.CredentialID]++
+	}
+	projects, err := s.store.ListProjects(ctx, spaceID)
+	if err != nil {
+		return nil, err
+	}
+	for _, project := range projects {
+		if project.SourceCredentialID != nil {
+			counts[*project.SourceCredentialID]++
+		}
+		if project.RegistryCredentialID != nil {
+			counts[*project.RegistryCredentialID]++
+		}
+	}
+	return counts, nil
+}
+
+// credentialReferences 汇总某个凭证在空间内的 target 与项目引用关系。
+func (s *Server) credentialReferences(ctx context.Context, spaceID, credentialID uuid.UUID) (model.CredentialReferences, error) {
+	refs := model.CredentialReferences{
+		Targets:          []model.CredentialTargetRef{},
+		SourceProjects:   []model.CredentialProjectRef{},
+		RegistryProjects: []model.CredentialProjectRef{},
+	}
+	targets, err := s.store.ListTargets(ctx, spaceID)
+	if err != nil {
+		return refs, err
+	}
+	for _, target := range targets {
+		if target.CredentialID == credentialID {
+			refs.Targets = append(refs.Targets, model.CredentialTargetRef{
+				ID: target.ID, Name: target.Name, Namespace: target.Namespace, Status: target.Status,
+			})
+		}
+	}
+	projects, err := s.store.ListProjects(ctx, spaceID)
+	if err != nil {
+		return refs, err
+	}
+	for _, project := range projects {
+		if project.SourceCredentialID != nil && *project.SourceCredentialID == credentialID {
+			refs.SourceProjects = append(refs.SourceProjects, model.CredentialProjectRef{ID: project.ID, Name: project.Name})
+		}
+		if project.RegistryCredentialID != nil && *project.RegistryCredentialID == credentialID {
+			refs.RegistryProjects = append(refs.RegistryProjects, model.CredentialProjectRef{ID: project.ID, Name: project.Name})
+		}
+	}
+	return refs, nil
+}
+
+// findCredentialForUser 在空间全部凭证（含已撤销）中查找按可见性过滤后的凭证。
+func (s *Server) findCredentialForUser(ctx context.Context, spaceID, credentialID uuid.UUID, user *model.User) (model.Credential, error) {
+	items, err := s.store.ListCredentials(ctx, spaceID)
+	if err != nil {
+		return model.Credential{}, err
+	}
+	for _, item := range items {
+		if item.ID != credentialID {
+			continue
+		}
+		if item.Visibility == "private" && (user == nil || item.OwnerUserID != user.ID) {
+			return model.Credential{}, store.ErrNotFound
+		}
+		return item, nil
+	}
+	return model.Credential{}, store.ErrNotFound
+}
+
+// handleCredentialReferences 返回凭证被 target / 项目引用的关系，供轮换与撤销前评估影响面。
+func (s *Server) handleCredentialReferences(w http.ResponseWriter, r *http.Request) {
+	sid, ok := pathUUID(w, r, "sid", "资源不存在")
+	if !ok {
+		return
+	}
+	cid, ok := pathUUID(w, r, "cid", "资源不存在")
+	if !ok {
+		return
+	}
+	cred, err := s.findCredentialForUser(r.Context(), sid, cid, userFrom(r.Context()))
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	refs, err := s.credentialReferences(r.Context(), sid, cid)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"credential_id": cred.ID,
+		"revoked":       cred.RevokedAt != nil,
+		"references":    refs,
+		"total":         refs.Total(),
+	})
 }
 
 // authorizeCredentialManage 统一校验凭证管理权限：
@@ -413,10 +525,40 @@ func (s *Server) handleRevokeCredential(w http.ResponseWriter, r *http.Request) 
 	if !s.authorizeCredentialManage(w, r, cred, authz.CredentialDeleteOwn, authz.CredentialDeleteShared, "credential.revoke", "共享凭证只能由空间 owner 撤销") {
 		return
 	}
+	force := false
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("force"))) {
+	case "1", "true", "yes":
+		force = true
+	}
+	if !force {
+		refs, err := s.credentialReferences(r.Context(), sid, cid)
+		if err != nil {
+			s.writeStoreError(w, r, err)
+			return
+		}
+		if refs.Total() > 0 {
+			details := make([]string, 0, 8)
+			for _, target := range refs.Targets {
+				details = append(details, "target: "+target.Name+" ("+target.Namespace+")")
+			}
+			for _, project := range refs.SourceProjects {
+				details = append(details, "项目源码: "+project.Name)
+			}
+			for _, project := range refs.RegistryProjects {
+				details = append(details, "项目镜像仓库: "+project.Name)
+			}
+			if len(details) > 10 {
+				details = append(details[:10], "等共 "+strconv.Itoa(refs.Total())+" 处引用")
+			}
+			writeError(w, r, http.StatusConflict, "CREDENTIAL_IN_USE",
+				"凭证仍被 target 或项目引用，请先解除引用，或使用 force=true 强制撤销", details...)
+			return
+		}
+	}
 	if err := s.store.RevokeCredential(r.Context(), sid, cid); err != nil {
 		s.writeStoreError(w, r, err)
 		return
 	}
 	s.audit(r, &sid, "credential.revoke", "credential", cid.String(), "SUCCESS")
-	writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "revoked", "forced": force})
 }

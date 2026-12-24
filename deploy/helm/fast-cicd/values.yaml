@@ -237,6 +237,12 @@ runner:
   replicas: 1
   # 留空时自动使用 http://<fullname>.<namespace>.svc
   controlPlaneURL: ""
+  # 可选：固定 Runner ID（使用平台管理员签发的单 Runner 独立 Token 时必须与签发 ID 一致）。
+  # 留空时使用 Pod 名（metadata.name）。
+  id: ""
+  # 可选：使用已有 Secret 中的单 Runner 独立 Token；留空时使用 Chart 生成的共享 runner-token。
+  tokenSecretName: ""
+  tokenSecretKey: "token"
   # Harbor 使用自签证书时置 true（仅影响 digest 回读的 scheme）。
   insecureRegistry: false
   pollInterval: 3s

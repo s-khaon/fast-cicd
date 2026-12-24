@@ -80,6 +80,10 @@ func (s *Server) maybeAutoDeploy(ctx context.Context, build model.Build, artifac
 	if len(artifacts) == 0 {
 		return
 	}
+	// PR/MR 预览构建走独立预览部署链路，不能触发主发布或定时发布窗口。
+	if preview, err := s.store.GetProjectPreviewByBuild(ctx, build.ID); err == nil && preview.BuildID != nil && *preview.BuildID == build.ID {
+		return
+	}
 	project, err := s.store.GetProject(ctx, build.SpaceID, build.ProjectID)
 	if err != nil {
 		s.log.Warn("auto deploy: load project failed", "build_id", build.ID, "error", err)
@@ -136,7 +140,7 @@ func (s *Server) runAutoDeploy(ctx context.Context, attempt model.AutoDeployAtte
 		}
 	}()
 
-	target, hasTarget, err := s.projectTarget(runCtx, project)
+	environment, target, hasTarget, err := s.primaryEnvironmentTarget(runCtx, project)
 	if err != nil {
 		finish(model.AutoDeployFailed, "TARGET_LOAD_FAILED", "读取部署目标失败："+err.Error())
 		return
@@ -157,7 +161,7 @@ func (s *Server) runAutoDeploy(ctx context.Context, attempt model.AutoDeployAtte
 		return
 	}
 	live := s.readLiveStateForSpec(runCtx, project, target, true, nil)
-	gen, err := s.generateSpec(runCtx, project, build, artifact, files, target, true, "", "", uuid.Nil, live)
+	gen, err := s.generateSpec(runCtx, project, build, artifact, files, target, true, "", "", environment, uuid.Nil, live)
 	if err != nil {
 		finish(model.AutoDeployFailed, "SPEC_GENERATE_FAILED", "生成部署 spec 失败："+err.Error())
 		return
@@ -176,7 +180,21 @@ func (s *Server) runAutoDeploy(ctx context.Context, attempt model.AutoDeployAtte
 		finish(model.AutoDeployFailed, "PLAN_FAILED", "生成部署计划失败："+err.Error())
 		return
 	}
-	deployment, err := s.createDeploymentRecord(runCtx, project, gen.Spec, plan, target, nil, &build.ID, uuid.Nil)
+	// 受审批保护的环境：自动发布不直接部署，提交审批后等待审批人同意。
+	if env, hasEnv, envErr := s.approvalEnvironmentFor(runCtx, project, environment, target.ID); envErr != nil {
+		finish(model.AutoDeployFailed, "APPROVAL_CHECK_FAILED", "检查环境审批配置失败："+envErr.Error())
+		return
+	} else if hasEnv && env.ApprovalRequired {
+		approval, err := s.requestEnvironmentApproval(runCtx, project, env, gen.Spec, plan.ImageDigest, nil, "", nil, uuid.Nil)
+		if err != nil {
+			finish(model.AutoDeployFailed, "APPROVAL_REQUEST_FAILED", "创建环境审批请求失败："+err.Error())
+			return
+		}
+		finish(model.AutoDeployPendingApproval, "APPROVAL_REQUIRED",
+			fmt.Sprintf("环境 %s 需要 %d 人审批，已提交请求 %s；审批通过后自动部署", env.Name, approval.RequiredApprovals, approval.ID))
+		return
+	}
+	deployment, err := s.createDeploymentRecord(runCtx, project, gen.Spec, plan, target, nil, &build.ID, nil, uuid.Nil)
 	if err != nil {
 		finish(model.AutoDeployFailed, "DEPLOY_CREATE_FAILED", "创建部署失败："+err.Error())
 		return

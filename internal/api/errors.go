@@ -37,13 +37,15 @@ const (
 	CodeMailboxAlreadyUsed      = "EMAIL_ALREADY_REGISTERED"
 	CodeAlreadyMember           = "MEMBER_ALREADY_EXISTS"
 	CodeRateLimited             = "RATE_LIMITED"
+	CodeInvalidCurrentPassword  = "INVALID_CURRENT_PASSWORD"
 
 	// 系统设置测试邮件错误码。
-	CodeSMTPNotConfigured = "SMTP_NOT_CONFIGURED"
-	CodeSMTPConnectFailed = "SMTP_CONNECT_FAILED"
-	CodeSMTPAuthFailed    = "SMTP_AUTH_FAILED"
-	CodeSMTPTLSFailed     = "SMTP_TLS_FAILED"
-	CodeSMTPSendFailed    = "SMTP_SEND_FAILED"
+	CodeSMTPNotConfigured    = "SMTP_NOT_CONFIGURED"
+	CodeSMTPConnectFailed    = "SMTP_CONNECT_FAILED"
+	CodeSMTPAuthFailed       = "SMTP_AUTH_FAILED"
+	CodeSMTPTLSFailed        = "SMTP_TLS_FAILED"
+	CodeSMTPSendFailed       = "SMTP_SEND_FAILED"
+	CodePasswordResetInvalid = "PASSWORD_RESET_INVALID"
 )
 
 type errorBody struct {

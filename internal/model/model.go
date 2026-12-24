@@ -60,14 +60,25 @@ const (
 
 // User 对应 user 表。
 type User struct {
-	ID              uuid.UUID `json:"id"`
-	Email           string    `json:"email"`
-	PasswordHash    string    `json:"-"`
-	DisplayName     string    `json:"display_name"`
-	Status          string    `json:"status"`
-	IsPlatformAdmin bool      `json:"is_platform_admin"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	ID                uuid.UUID  `json:"id"`
+	Email             string     `json:"email"`
+	PasswordHash      string     `json:"-"`
+	DisplayName       string     `json:"display_name"`
+	Status            string     `json:"status"`
+	IsPlatformAdmin   bool       `json:"is_platform_admin"`
+	PasswordChangedAt *time.Time `json:"-"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+// PasswordResetToken 是一次性找回密码令牌；数据库只保存 token 哈希。
+type PasswordResetToken struct {
+	ID        uuid.UUID  `json:"id"`
+	UserID    uuid.UUID  `json:"user_id"`
+	TokenHash string     `json:"-"`
+	ExpiresAt time.Time  `json:"expires_at"`
+	UsedAt    *time.Time `json:"used_at,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
 }
 
 // Space 对应 space 表。
@@ -151,6 +162,34 @@ type Credential struct {
 	RevokedAt   *time.Time `json:"revoked_at,omitempty"`
 	CreatedAt   time.Time  `json:"created_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`
+	// UsageCount 仅在列表响应中计算：被 target / 项目引用的总数（不落库）。
+	UsageCount int `json:"usage_count,omitempty"`
+}
+
+// CredentialTargetRef 是引用凭证的 K8s target 摘要。
+type CredentialTargetRef struct {
+	ID        uuid.UUID `json:"id"`
+	Name      string    `json:"name"`
+	Namespace string    `json:"namespace"`
+	Status    string    `json:"status"`
+}
+
+// CredentialProjectRef 是引用凭证的项目摘要。
+type CredentialProjectRef struct {
+	ID   uuid.UUID `json:"id"`
+	Name string    `json:"name"`
+}
+
+// CredentialReferences 汇总空间内对某个凭证的引用关系，用于轮换/撤销前影响提示。
+type CredentialReferences struct {
+	Targets          []CredentialTargetRef  `json:"targets"`
+	SourceProjects   []CredentialProjectRef `json:"source_projects"`
+	RegistryProjects []CredentialProjectRef `json:"registry_projects"`
+}
+
+// Total 返回引用总数。
+func (r CredentialReferences) Total() int {
+	return len(r.Targets) + len(r.SourceProjects) + len(r.RegistryProjects)
 }
 
 // Target 对应 k3s_target 表。
@@ -170,6 +209,46 @@ type Target struct {
 	UpdatedAt     time.Time       `json:"updated_at"`
 }
 
+// PR/MR 预览环境状态。
+const (
+	PreviewPending   = "PENDING"
+	PreviewDeploying = "DEPLOYING"
+	PreviewActive    = "ACTIVE"
+	PreviewFailed    = "FAILED"
+	PreviewClosed    = "CLOSED"
+	PreviewExpired   = "EXPIRED"
+)
+
+// ProjectPreview 是一个 GitHub PR / GitLab MR 的临时预览环境记录。
+type ProjectPreview struct {
+	ID           uuid.UUID  `json:"id"`
+	SpaceID      uuid.UUID  `json:"space_id"`
+	ProjectID    uuid.UUID  `json:"project_id"`
+	Provider     string     `json:"provider"`
+	PRNumber     int        `json:"pr_number"`
+	Title        string     `json:"title"`
+	SourceBranch string     `json:"source_branch,omitempty"`
+	TargetBranch string     `json:"target_branch,omitempty"`
+	Ref          string     `json:"ref,omitempty"`
+	CommitSHA    string     `json:"commit_sha,omitempty"`
+	Status       string     `json:"status"`
+	BuildID      *uuid.UUID `json:"build_id,omitempty"`
+	DeploymentID *uuid.UUID `json:"deployment_id,omitempty"`
+	TargetID     *uuid.UUID `json:"target_id,omitempty"`
+	Environment  string     `json:"environment,omitempty"`
+	Namespace    string     `json:"namespace,omitempty"`
+	AppName      string     `json:"app_name"`
+	Host         string     `json:"host,omitempty"`
+	URL          string     `json:"url,omitempty"`
+	ErrorCode    string     `json:"error_code,omitempty"`
+	ErrorDetail  string     `json:"error_detail,omitempty"`
+	LastEventAt  time.Time  `json:"last_event_at"`
+	ExpiresAt    time.Time  `json:"expires_at"`
+	ClosedAt     *time.Time `json:"closed_at,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+}
+
 // StateTransition 对应 state_transition 表（方案 2.1：禁止原地改状态）。
 type StateTransition struct {
 	ID           uuid.UUID  `json:"id"`
@@ -180,6 +259,26 @@ type StateTransition struct {
 	ToState      string     `json:"to_state"`
 	ActorID      *uuid.UUID `json:"actor_id,omitempty"`
 	CreatedAt    time.Time  `json:"created_at"`
+}
+
+// Runner 是构建执行器的注册与心跳状态。支持部署级共享 Runner Token（兼容旧配置）
+// 以及平台管理员为单个 Runner 签发的独立 Token（数据库只保存哈希与前缀）。
+type Runner struct {
+	ID              string     `json:"id"`
+	Version         string     `json:"version"`
+	Hostname        string     `json:"hostname,omitempty"`
+	Draining        bool       `json:"draining"`
+	Status          string     `json:"status,omitempty"`
+	LastSeenAt      time.Time  `json:"last_seen_at"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	ActiveBuildID   *uuid.UUID `json:"active_build_id,omitempty"`
+	HasToken        bool       `json:"has_token"`
+	TokenPrefix     string     `json:"token_prefix,omitempty"`
+	TokenHash       string     `json:"-"`
+	TokenCreatedAt  *time.Time `json:"token_created_at,omitempty"`
+	TokenLastUsedAt *time.Time `json:"token_last_used_at,omitempty"`
+	TokenRevokedAt  *time.Time `json:"token_revoked_at,omitempty"`
 }
 
 // SystemSetting 对应 system_setting 表；secret 的 Value 是 AES-GCM 密文，永不序列化。
@@ -233,6 +332,16 @@ type Project struct {
 	AutoDeployEnabled bool `json:"auto_deploy_enabled"`
 	// AutoDeployRefs 限定触发自动发布的分支或 tag；为空表示任意 ref 都触发。
 	AutoDeployRefs []string `json:"auto_deploy_refs"`
+	// Webhook* 是项目级自动构建配置：接收 GitHub/GitLab push/tag 与 PR/MR 事件。
+	// SecretEnc 加密保存用于校验签名/令牌，接口永不回显；Refs 为空表示所有分支/tag。
+	WebhookEnabled         bool       `json:"webhook_enabled"`
+	WebhookRefs            []string   `json:"webhook_refs"`
+	WebhookSecretEnc       string     `json:"-"`
+	WebhookLastTriggeredAt *time.Time `json:"webhook_last_triggered_at,omitempty"`
+	WebhookLastBuildID     *uuid.UUID `json:"webhook_last_build_id,omitempty"`
+	// Preview* 是 PR/MR 临时预览环境配置：默认关闭，TTL 默认 1440 分钟（15-10080）。
+	PreviewEnabled    bool `json:"preview_enabled"`
+	PreviewTTLMinutes int  `json:"preview_ttl_minutes"`
 	// DeployWindow* 是项目级「定时发布窗口」：窗口内自动发布最近一次成功构建的镜像。
 	// Start/End 是 HH:MM；Start > End 表示跨午夜窗口；Days 是 0-6 逗号列表（0=周日），空表示每天；
 	// TZ 是 IANA 时区名，空表示服务器本地时区；LastRun 记录窗口触发权被抢占的时间。
@@ -245,6 +354,77 @@ type Project struct {
 	Status              string     `json:"status"`
 	CreatedAt           time.Time  `json:"created_at"`
 	UpdatedAt           time.Time  `json:"updated_at"`
+}
+
+// ProjectEnvironment 是项目的部署环境（dev / staging / prod 等），按 position 升序形成晋级链。
+type ProjectEnvironment struct {
+	ID        uuid.UUID `json:"id"`
+	SpaceID   uuid.UUID `json:"space_id"`
+	ProjectID uuid.UUID `json:"project_id"`
+	Name      string    `json:"name"`
+	TargetID  uuid.UUID `json:"target_id"`
+	Position  int       `json:"position"`
+	// AutoPromote 表示当前环境部署成功后自动晋级到下一个环境（最后一个环境不允许开启）。
+	AutoPromote bool `json:"auto_promote"`
+	// ApprovalRequired 表示进入该环境的部署/晋级需要 approval_count 个不同审批人同意；默认关闭。
+	ApprovalRequired bool `json:"approval_required"`
+	ApprovalCount    int  `json:"approval_count"`
+	// ApprovalTTLMinutes 是待审批请求的有效期（分钟），默认 1440（24 小时），过期自动转为 EXPIRED。
+	ApprovalTTLMinutes int `json:"approval_ttl_minutes"`
+	// Virtual 表示由旧项目 project.target_id 合成的默认环境，尚未持久化。
+	Virtual   bool      `json:"virtual,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// 环境审批状态与投票决定。
+const (
+	ApprovalPending  = "PENDING"
+	ApprovalApproved = "APPROVED"
+	ApprovalRejected = "REJECTED"
+	ApprovalCanceled = "CANCELED"
+	ApprovalExpired  = "EXPIRED"
+
+	ApprovalVoteApprove = "APPROVE"
+	ApprovalVoteReject  = "REJECT"
+)
+
+// PromotionApproval 是一次环境部署/晋级审批请求。
+type PromotionApproval struct {
+	ID                 uuid.UUID               `json:"id"`
+	SpaceID            uuid.UUID               `json:"space_id"`
+	ProjectID          uuid.UUID               `json:"project_id"`
+	SourceDeploymentID *uuid.UUID              `json:"source_deployment_id,omitempty"`
+	FromEnvironment    string                  `json:"from_environment,omitempty"`
+	TargetEnvironment  string                  `json:"target_environment"`
+	TargetID           uuid.UUID               `json:"target_id"`
+	SpecID             uuid.UUID               `json:"spec_id"`
+	ImageDigest        string                  `json:"image_digest"`
+	RequiredApprovals  int                     `json:"required_approvals"`
+	Status             string                  `json:"status"`
+	RequestedBy        *uuid.UUID              `json:"requested_by,omitempty"`
+	DecisionNote       string                  `json:"decision_note,omitempty"`
+	DeploymentID       *uuid.UUID              `json:"deployment_id,omitempty"`
+	ExecutionError     string                  `json:"execution_error,omitempty"`
+	DecidedAt          *time.Time              `json:"decided_at,omitempty"`
+	ExpiresAt          time.Time               `json:"expires_at"`
+	LastRemindedAt     *time.Time              `json:"last_reminded_at,omitempty"`
+	ReminderCount      int                     `json:"reminder_count"`
+	ExpiryRemindedAt   *time.Time              `json:"expiry_reminded_at,omitempty"`
+	Votes              []PromotionApprovalVote `json:"votes"`
+	CreatedAt          time.Time               `json:"created_at"`
+	UpdatedAt          time.Time               `json:"updated_at"`
+}
+
+// PromotionApprovalVote 是一名审批人的同意/拒绝记录。
+type PromotionApprovalVote struct {
+	ApprovalID    uuid.UUID `json:"approval_id"`
+	UserID        uuid.UUID `json:"user_id"`
+	ApproverEmail string    `json:"approver_email,omitempty"`
+	ApproverName  string    `json:"approver_display_name,omitempty"`
+	Decision      string    `json:"decision"`
+	Comment       string    `json:"comment,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 // ProjectDeployWindow 是定时发布窗口的持久化字段，独立成结构便于 UpdateProjectConfig 传参。
@@ -433,9 +613,11 @@ type DeploymentSpec struct {
 	Status          string          `json:"status"`
 	AIProvider      string          `json:"ai_provider"`
 	AIModel         string          `json:"ai_model"`
-	CreatedBy       *uuid.UUID      `json:"created_by,omitempty"`
-	CreatedAt       time.Time       `json:"created_at"`
-	UpdatedAt       time.Time       `json:"updated_at"`
+	// Environment 是生成该 spec 时选择的部署环境名；空表示旧流程/项目默认目标。
+	Environment string     `json:"environment,omitempty"`
+	CreatedBy   *uuid.UUID `json:"created_by,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
 // Deployment 状态（方案 2.1 状态机）。
@@ -456,6 +638,7 @@ type Deployment struct {
 	PlanID       uuid.UUID       `json:"plan_id"`
 	PlanHash     string          `json:"plan_hash"`
 	TargetID     uuid.UUID       `json:"target_id"`
+	Environment  string          `json:"environment,omitempty"`
 	Namespace    string          `json:"namespace"`
 	AppName      string          `json:"app_name"`
 	Revision     int             `json:"revision"`
@@ -470,10 +653,12 @@ type Deployment struct {
 	RollbackOf   *uuid.UUID      `json:"rollback_of,omitempty"`
 	// TriggerBuildID 非空表示该部署由对应构建成功后自动触发。
 	TriggerBuildID *uuid.UUID `json:"trigger_build_id,omitempty"`
-	StartedAt      *time.Time `json:"started_at,omitempty"`
-	FinishedAt     *time.Time `json:"finished_at,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	// PromotedFrom 非空表示该部署由环境晋级（手动或自动）从指定部署产生。
+	PromotedFrom *uuid.UUID `json:"promoted_from,omitempty"`
+	StartedAt    *time.Time `json:"started_at,omitempty"`
+	FinishedAt   *time.Time `json:"finished_at,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
 // DeploymentEvent 是部署时间线与 Pod 日志快照。
@@ -491,6 +676,8 @@ const (
 	AutoDeploySucceeded = "SUCCEEDED"
 	AutoDeployFailed    = "FAILED"
 	AutoDeploySkipped   = "SKIPPED"
+	// AutoDeployPendingApproval 表示自动发布生成了受审批保护环境的待审批请求。
+	AutoDeployPendingApproval = "PENDING_APPROVAL"
 )
 
 // AutoDeployAttempt 记录一次「构建成功后自动发布」的尝试与结果，用于站内提醒与追溯。
@@ -517,10 +704,15 @@ const (
 
 // 可订阅的通知事件：构建与发布结果各自独立订阅。
 const (
-	NotifyEventBuildSucceeded  = "build.succeeded"
-	NotifyEventBuildFailed     = "build.failed"
-	NotifyEventDeploySucceeded = "deploy.succeeded"
-	NotifyEventDeployFailed    = "deploy.failed"
+	NotifyEventBuildSucceeded   = "build.succeeded"
+	NotifyEventBuildFailed      = "build.failed"
+	NotifyEventDeploySucceeded  = "deploy.succeeded"
+	NotifyEventDeployFailed     = "deploy.failed"
+	NotifyEventApprovalRequest  = "approval.requested"
+	NotifyEventApprovalReminded = "approval.reminded"
+	NotifyEventApprovalApprove  = "approval.approved"
+	NotifyEventApprovalReject   = "approval.rejected"
+	NotifyEventApprovalExpired  = "approval.expired"
 )
 
 // NotifyEvents 是全部支持订阅的事件（顺序稳定，供前端渲染）。
@@ -529,6 +721,11 @@ var NotifyEvents = []string{
 	NotifyEventBuildFailed,
 	NotifyEventDeploySucceeded,
 	NotifyEventDeployFailed,
+	NotifyEventApprovalRequest,
+	NotifyEventApprovalReminded,
+	NotifyEventApprovalApprove,
+	NotifyEventApprovalReject,
+	NotifyEventApprovalExpired,
 }
 
 // 通知发送结果。
@@ -625,6 +822,7 @@ type DeployPlan struct {
 	AppSpecHash       string     `json:"app_spec_hash"`
 	ImageDigest       string     `json:"image_digest"`
 	TargetID          uuid.UUID  `json:"target_id"`
+	Environment       string     `json:"environment,omitempty"`
 	Namespace         string     `json:"namespace"`
 	IngressHost       string     `json:"ingress_host,omitempty"`
 	ManifestYAML      string     `json:"-"`

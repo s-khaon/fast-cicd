@@ -45,6 +45,15 @@ var (
 	ErrDeployLocked     = errors.New("部署锁被占用")
 	// ErrPlanAlreadyUsed 表示 DeployPlan 已被占用（映射为 CONFLICT）。
 	ErrPlanAlreadyUsed = fmt.Errorf("plan 已被使用: %w", ErrConflict)
+
+	// 环境审批错误。
+	ErrApprovalNotPending   = errors.New("审批请求已处理")
+	ErrApprovalAlreadyVoted = errors.New("已经提交过审批意见")
+	ErrApprovalSelfVote     = errors.New("发起人不能审批自己的请求")
+	ErrApprovalRemindCool   = errors.New("审批催办过于频繁，请稍后再试")
+
+	// 自助找回密码令牌无效/过期/已使用。
+	ErrPasswordResetInvalid = errors.New("重置令牌无效、已过期或已使用")
 )
 
 // PurgeStats 描述一次保留期清理的范围与实际删除行数。
@@ -88,7 +97,16 @@ type Store interface {
 	GetUserByEmail(ctx context.Context, email string) (model.User, error)
 	GetUser(ctx context.Context, id uuid.UUID) (model.User, error)
 	CountUsers(ctx context.Context) (int, error)
+	// ListUsers 返回全部用户元数据（PasswordHash 不序列化），供平台管理员治理页使用。
+	ListUsers(ctx context.Context) ([]model.User, error)
 	SetUserPlatformAdmin(ctx context.Context, userID uuid.UUID, admin bool) (model.User, error)
+	// UpdateUserStatus 修改账号 ACTIVE/DISABLED；禁用时同时更新 password_changed_at 让旧会话失效。
+	UpdateUserStatus(ctx context.Context, userID uuid.UUID, status string, changedAt time.Time) (model.User, error)
+	// UpdateUserPassword 更新密码哈希与修改时间；旧签发会话据此失效（新会话由调用方重新签发）。
+	UpdateUserPassword(ctx context.Context, userID uuid.UUID, passwordHash string, changedAt time.Time) (model.User, error)
+	// 自助找回密码：创建令牌会使该用户此前未使用的重置令牌全部失效；消费令牌时原子更新密码并标记已使用。
+	CreatePasswordResetToken(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time) error
+	ConsumePasswordResetToken(ctx context.Context, tokenHash, passwordHash string, now time.Time) (model.User, error)
 
 	CreateSpaceWithOwner(ctx context.Context, name, slug, spaceType string, ownerID uuid.UUID) (model.Space, error)
 	TransferSpaceOwner(ctx context.Context, spaceID, newOwnerID uuid.UUID) (model.Space, error)
@@ -137,8 +155,14 @@ type Store interface {
 	// 数据保留维护：普通 API 不调用；audit_event 的清理在同一事务内写审计留痕。
 	CountAuditEventsBefore(ctx context.Context, before time.Time) (int64, error)
 	CountBuildLogsBefore(ctx context.Context, before time.Time) (int64, error)
+	CountApprovalRequestsBefore(ctx context.Context, before time.Time) (int64, error)
+	CountAutoDeployAttemptsBefore(ctx context.Context, before time.Time) (int64, error)
 	PurgeAuditEventsBefore(ctx context.Context, before time.Time, summary func(PurgeStats) model.AuditEvent) (PurgeStats, error)
 	PurgeBuildLogsBefore(ctx context.Context, before time.Time) (PurgeStats, error)
+	// PurgeApprovalRequestsBefore 删除已结束且结束/更新时间早于 before 的审批请求（PENDING 永不清理）；投票级联删除。
+	PurgeApprovalRequestsBefore(ctx context.Context, before time.Time) (PurgeStats, error)
+	// PurgeAutoDeployAttemptsBefore 删除创建时间早于 before 的自动发布尝试记录。
+	PurgeAutoDeployAttemptsBefore(ctx context.Context, before time.Time) (PurgeStats, error)
 
 	// 平台系统设置（key 级 upsert；secret 值由 API 层加密后传入）。
 	ListSystemSettings(ctx context.Context) ([]model.SystemSetting, error)
@@ -158,6 +182,42 @@ type Store interface {
 	ClaimDeployWindowRun(ctx context.Context, projectID uuid.UUID, windowStart time.Time) (bool, error)
 	GetSourceConnection(ctx context.Context, projectID uuid.UUID) (model.SourceConnection, error)
 
+	// 项目环境：有序部署环境（dev/staging/prod...），每个环境绑定一个 target。
+	ListProjectEnvironments(ctx context.Context, spaceID, projectID uuid.UUID) ([]model.ProjectEnvironment, error)
+	// ReplaceProjectEnvironments 整体替换环境列表，并把 project.target_id 同步为首个环境的 target（空列表清空）。
+	ReplaceProjectEnvironments(ctx context.Context, spaceID, projectID uuid.UUID, envs []model.ProjectEnvironment) (model.Project, []model.ProjectEnvironment, error)
+
+	// 环境审批：受保护环境进入前创建 PENDING 请求，收集到 required_approvals 个不同审批人同意后执行。
+	CreatePromotionApproval(ctx context.Context, a model.PromotionApproval) (model.PromotionApproval, error)
+	GetPromotionApproval(ctx context.Context, spaceID, projectID, approvalID uuid.UUID) (model.PromotionApproval, error)
+	ListPromotionApprovals(ctx context.Context, spaceID, projectID uuid.UUID, status string, limit int) ([]model.PromotionApproval, error)
+	VotePromotionApproval(ctx context.Context, approvalID, userID uuid.UUID, email, displayName, decision, comment string, at time.Time) (model.PromotionApproval, error)
+	CancelPromotionApproval(ctx context.Context, spaceID, projectID, approvalID uuid.UUID, note string, at time.Time) (model.PromotionApproval, error)
+	SetPromotionApprovalExecution(ctx context.Context, approvalID uuid.UUID, deploymentID *uuid.UUID, execError string, at time.Time) (model.PromotionApproval, error)
+	// RemindPromotionApproval 人工催办待审批请求：校验状态/有效期/冷却时间，累加催办次数并返回最新记录。
+	RemindPromotionApproval(ctx context.Context, spaceID, projectID, approvalID uuid.UUID, at time.Time, cooldown time.Duration) (model.PromotionApproval, error)
+	// ExpirePromotionApprovals 原子把到期仍为 PENDING 的审批标记为 EXPIRED 并返回（多副本只会处理一次）。
+	ExpirePromotionApprovals(ctx context.Context, now time.Time) ([]model.PromotionApproval, error)
+	// ClaimPromotionApprovalReminders 原子领取即将过期且未提醒过的 PENDING 审批并标记 expiry_reminded_at。
+	ClaimPromotionApprovalReminders(ctx context.Context, now time.Time) ([]model.PromotionApproval, error)
+
+	// PR/MR 预览环境：配置在 project.preview_*，预览记录保存构建/部署/清理状态。
+	UpdateProjectPreview(ctx context.Context, spaceID, projectID uuid.UUID, enabled bool, ttlMinutes int) (model.Project, error)
+	UpsertProjectPreview(ctx context.Context, p model.ProjectPreview) (model.ProjectPreview, error)
+	GetProjectPreviewByNumber(ctx context.Context, projectID uuid.UUID, prNumber int) (model.ProjectPreview, error)
+	GetProjectPreviewByBuild(ctx context.Context, buildID uuid.UUID) (model.ProjectPreview, error)
+	UpdateProjectPreviewDeploy(ctx context.Context, id uuid.UUID, status string, deploymentID *uuid.UUID, url, errorCode, errorDetail string, at time.Time) (model.ProjectPreview, error)
+	CloseProjectPreview(ctx context.Context, id uuid.UUID, status, errorDetail string, at time.Time) (model.ProjectPreview, error)
+	ListProjectPreviews(ctx context.Context, spaceID, projectID uuid.UUID, limit int) ([]model.ProjectPreview, error)
+	// ClaimExpiredProjectPreviews 原子领取到期未关闭的预览并标记 EXPIRED（多副本只会处理一次）。
+	ClaimExpiredProjectPreviews(ctx context.Context, now time.Time, limit int) ([]model.ProjectPreview, error)
+
+	// 项目级 Webhook：按项目 ID 跨空间查找（公开回调入口使用），配置更新与触发记录。
+	GetProjectByID(ctx context.Context, projectID uuid.UUID) (model.Project, error)
+	// UpdateProjectWebhook 更新启用状态与 ref 白名单；secretEnc 为 nil 表示保留原密钥，空字符串表示清除。
+	UpdateProjectWebhook(ctx context.Context, spaceID, projectID uuid.UUID, enabled bool, refs []string, secretEnc *string) (model.Project, error)
+	MarkProjectWebhookTriggered(ctx context.Context, projectID, buildID uuid.UUID, at time.Time) error
+
 	// v3 引导层：跳过/完成状态与内置示例项目清理。
 	GetOnboardingState(ctx context.Context, spaceID, userID uuid.UUID) (model.OnboardingState, error)
 	UpsertOnboardingState(ctx context.Context, state model.OnboardingState) (model.OnboardingState, error)
@@ -174,6 +234,17 @@ type Store interface {
 	UpdateBuildSnapshot(ctx context.Context, buildID uuid.UUID, snapshotHash string, size int64) error
 	SetBuildCanceled(ctx context.Context, buildID uuid.UUID) (model.Build, error)
 	HeartbeatBuild(ctx context.Context, buildID uuid.UUID, runnerID string, lease time.Duration) (bool, error)
+
+	// Runner 注册/心跳与排空：claim、构建心跳与结果上报都会刷新 last_seen_at。
+	UpsertRunnerHeartbeat(ctx context.Context, runnerID, version, hostname string, at time.Time) (model.Runner, error)
+	ListRunners(ctx context.Context) ([]model.Runner, error)
+	SetRunnerDraining(ctx context.Context, runnerID string, draining bool) (model.Runner, error)
+	// IssueRunnerToken 为指定 Runner ID 签发/轮换独立 Token（只存哈希与前缀）；返回是否已有旧 Token。
+	IssueRunnerToken(ctx context.Context, runnerID, tokenHash, tokenPrefix string, at time.Time) (model.Runner, bool, error)
+	// RevokeRunnerToken 吊销指定 Runner 的独立 Token；不存在或当前无 Token 返回 ErrNotFound。
+	RevokeRunnerToken(ctx context.Context, runnerID string, at time.Time) (model.Runner, error)
+	// VerifyRunnerToken 按 Token 哈希查找未吊销的 Runner 并刷新最近使用时间。
+	VerifyRunnerToken(ctx context.Context, tokenHash string, at time.Time) (model.Runner, error)
 	AppendBuildLogs(ctx context.Context, buildID uuid.UUID, lines []string) error
 	ListBuildLogs(ctx context.Context, buildID uuid.UUID, afterID int64, limit int) ([]model.BuildLog, error)
 	InsertImageArtifact(ctx context.Context, a model.ImageArtifact) (model.ImageArtifact, error)
@@ -204,6 +275,11 @@ type Store interface {
 	NextRevision(ctx context.Context, targetID uuid.UUID, namespace, appName string) (int, error)
 	UpdateDeploymentStatus(ctx context.Context, deploymentID uuid.UUID, from, to, errorCode, errorDetail string, health json.RawMessage, started, finished bool) (model.Deployment, error)
 	LatestSuccessfulDeployment(ctx context.Context, targetID uuid.UUID, namespace, appName string, beforeRevision int) (model.Deployment, error)
+	// LatestSuccessfulDeploymentByEnvironment 返回项目指定环境最近一次成功部署；
+	// 旧部署 environment 为空时按 targetID 匹配。
+	LatestSuccessfulDeploymentByEnvironment(ctx context.Context, projectID uuid.UUID, environment string, targetID uuid.UUID) (model.Deployment, error)
+	// ClaimAutoPromotion 原子抢占某成功部署的自动晋级触发权，保证同一部署只自动晋级一次。
+	ClaimAutoPromotion(ctx context.Context, deploymentID uuid.UUID) (bool, error)
 	AppendDeploymentEvent(ctx context.Context, event model.DeploymentEvent) (model.DeploymentEvent, error)
 	ListDeploymentEvents(ctx context.Context, deploymentID uuid.UUID, afterID int64, limit int) ([]model.DeploymentEvent, error)
 

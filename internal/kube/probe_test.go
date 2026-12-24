@@ -36,8 +36,8 @@ func TestProbeAcceptsNamespaceScopedSAToken(t *testing.T) {
 	if len(res.Namespaces) != 1 || res.Namespaces[0] != "app-a" {
 		t.Errorf("unexpected namespaces: %v", res.Namespaces)
 	}
-	if !strings.Contains(string(res.Quota), "pods") {
-		t.Errorf("quota snapshot missing: %s", res.Quota)
+	if !strings.Contains(string(res.Quota), "pods") || !strings.Contains(string(res.Quota), "default-limits") || !strings.Contains(string(res.Quota), "128Mi") {
+		t.Errorf("quota/limitrange snapshot missing: %s", res.Quota)
 	}
 	if !strings.Contains(res.Identity, "serviceaccount:app-a") {
 		t.Errorf("unexpected identity: %q", res.Identity)

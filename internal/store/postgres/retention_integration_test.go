@@ -4,6 +4,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -171,5 +172,144 @@ func TestRetentionIntegration(t *testing.T) {
 	}
 	if remainingLogs != 1 {
 		t.Fatalf("remaining build logs = %d, want 1 recent row", remainingLogs)
+	}
+
+	// 审批与自动发布尝试保留期清理：PENDING 永不清理，旧已结束审批级联删除投票。
+	cred, err := st.CreateCredential(ctx, model.Credential{
+		ID: uuid.New(), SpaceID: space.ID, OwnerUserID: user.ID, Visibility: "space",
+		Type: model.CredentialSAToken, PayloadEnc: "v1:cipher", Fingerprint: "sha256:retention",
+	})
+	if err != nil {
+		t.Fatalf("CreateCredential: %v", err)
+	}
+	target, err := st.CreateTarget(ctx, model.Target{
+		SpaceID: space.ID, Name: "retention-target", APIServer: "https://k3s.example.com:6443",
+		CredentialID: cred.ID, Namespace: "app-retention", IngressClass: "traefik",
+	})
+	if err != nil {
+		t.Fatalf("CreateTarget: %v", err)
+	}
+	artifact, err := st.InsertImageArtifact(ctx, model.ImageArtifact{
+		BuildID: buildID, Registry: "harbor.example.com", Repository: "team/retention",
+		Tag: "main", Digest: "sha256:" + uuid.NewString(),
+	})
+	if err != nil {
+		t.Fatalf("InsertImageArtifact: %v", err)
+	}
+	spec, err := st.CreateDeploymentSpec(ctx, model.DeploymentSpec{
+		SpaceID: space.ID, ProjectID: projectID, ImageArtifactID: artifact.ID, Revision: 1,
+		Status: model.SpecConfirmed, Environment: "prod",
+	})
+	if err != nil {
+		t.Fatalf("CreateDeploymentSpec: %v", err)
+	}
+	approvalAt := now.Add(-40 * 24 * time.Hour)
+	approvalIDs := []uuid.UUID{}
+	for i := 0; i < 3; i++ {
+		a, err := st.CreatePromotionApproval(ctx, model.PromotionApproval{
+			ID: uuid.New(), SpaceID: space.ID, ProjectID: projectID, TargetEnvironment: "prod",
+			TargetID: target.ID, SpecID: spec.ID, ImageDigest: artifact.Digest, RequiredApprovals: 1,
+			RequestedBy: &user.ID,
+		})
+		if err != nil {
+			t.Fatalf("CreatePromotionApproval %d: %v", i, err)
+		}
+		cancelled, err := st.CancelPromotionApproval(ctx, space.ID, projectID, a.ID, "old", approvalAt.Add(time.Duration(i)*time.Hour))
+		if err != nil || cancelled.Status != model.ApprovalCanceled {
+			t.Fatalf("CancelPromotionApproval %d = %+v err=%v", i, cancelled, err)
+		}
+		approvalIDs = append(approvalIDs, a.ID)
+	}
+	recentApproval, err := st.CreatePromotionApproval(ctx, model.PromotionApproval{
+		ID: uuid.New(), SpaceID: space.ID, ProjectID: projectID, TargetEnvironment: "prod",
+		TargetID: target.ID, SpecID: spec.ID, ImageDigest: artifact.Digest, RequiredApprovals: 1,
+		RequestedBy: &user.ID,
+	})
+	if err != nil {
+		t.Fatalf("Create recent approval: %v", err)
+	}
+	if _, err := st.CancelPromotionApproval(ctx, space.ID, projectID, recentApproval.ID, "recent", now.Add(-time.Hour)); err != nil {
+		t.Fatalf("cancel recent approval: %v", err)
+	}
+	pendingApproval, err := st.CreatePromotionApproval(ctx, model.PromotionApproval{
+		ID: uuid.New(), SpaceID: space.ID, ProjectID: projectID, TargetEnvironment: "prod",
+		TargetID: target.ID, SpecID: spec.ID, ImageDigest: artifact.Digest, RequiredApprovals: 1,
+		RequestedBy: &user.ID, ExpiresAt: now.Add(24 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("Create pending approval: %v", err)
+	}
+	if matched, err := st.CountApprovalRequestsBefore(ctx, cutoff); err != nil || matched != 3 {
+		t.Fatalf("CountApprovalRequestsBefore = %d, %v, want 3", matched, err)
+	}
+	approvalStats, err := st.PurgeApprovalRequestsBefore(ctx, cutoff)
+	if err != nil || approvalStats.Deleted != 3 || approvalStats.Oldest.IsZero() || approvalStats.Newest.IsZero() {
+		t.Fatalf("PurgeApprovalRequestsBefore = %+v, %v", approvalStats, err)
+	}
+	for _, id := range approvalIDs {
+		if _, err := st.GetPromotionApproval(ctx, space.ID, projectID, id); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("old approval %s still exists: %v", id, err)
+		}
+	}
+	for _, keep := range []uuid.UUID{recentApproval.ID, pendingApproval.ID} {
+		if _, err := st.GetPromotionApproval(ctx, space.ID, projectID, keep); err != nil {
+			t.Fatalf("approval %s should remain: %v", keep, err)
+		}
+	}
+	if second, err := st.PurgeApprovalRequestsBefore(ctx, cutoff); err != nil || second.Deleted != 0 {
+		t.Fatalf("second approval purge = %+v, %v", second, err)
+	}
+	// 自动发布尝试：旧记录删除、最近记录保留。
+	oldAttemptIDs := []uuid.UUID{}
+	recentAttemptID := uuid.New()
+	for i := 0; i < 3; i++ {
+		attemptBuildID := uuid.New()
+		if _, err := st.pool.Exec(ctx, `
+			INSERT INTO build (id, space_id, project_id, commit_sha, snapshot_hash, idempotency_key)
+			VALUES ($1, $2, $3, 'sha', 'hash', $4)`,
+			attemptBuildID, space.ID, projectID, "retention-attempt-"+uuid.NewString()); err != nil {
+			t.Fatalf("insert attempt build: %v", err)
+		}
+		attemptID := uuid.New()
+		oldAttemptIDs = append(oldAttemptIDs, attemptID)
+		if _, err := st.pool.Exec(ctx, `
+			INSERT INTO auto_deploy_attempt (id, space_id, project_id, build_id, status, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, 'SKIPPED', $5, $5)`,
+			attemptID, space.ID, projectID, attemptBuildID, oldBase.Add(time.Duration(i)*time.Hour)); err != nil {
+			t.Fatalf("insert old attempt: %v", err)
+		}
+	}
+	recentAttemptBuildID := uuid.New()
+	if _, err := st.pool.Exec(ctx, `
+		INSERT INTO build (id, space_id, project_id, commit_sha, snapshot_hash, idempotency_key)
+		VALUES ($1, $2, $3, 'sha', 'hash', $4)`,
+		recentAttemptBuildID, space.ID, projectID, "retention-attempt-"+uuid.NewString()); err != nil {
+		t.Fatalf("insert recent attempt build: %v", err)
+	}
+	if _, err := st.pool.Exec(ctx, `
+		INSERT INTO auto_deploy_attempt (id, space_id, project_id, build_id, status, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, 'SKIPPED', $5, $5)`,
+		recentAttemptID, space.ID, projectID, recentAttemptBuildID, recent); err != nil {
+		t.Fatalf("insert recent attempt: %v", err)
+	}
+	if matched, err := st.CountAutoDeployAttemptsBefore(ctx, cutoff); err != nil || matched != 3 {
+		t.Fatalf("CountAutoDeployAttemptsBefore = %d, %v, want 3", matched, err)
+	}
+	attemptStats, err := st.PurgeAutoDeployAttemptsBefore(ctx, cutoff)
+	if err != nil || attemptStats.Deleted != 3 || attemptStats.Oldest.IsZero() {
+		t.Fatalf("PurgeAutoDeployAttemptsBefore = %+v, %v", attemptStats, err)
+	}
+	for _, id := range oldAttemptIDs {
+		var exists bool
+		if err := st.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM auto_deploy_attempt WHERE id=$1)`, id).Scan(&exists); err != nil || exists {
+			t.Fatalf("old attempt %s exists=%v err=%v", id, exists, err)
+		}
+	}
+	var exists bool
+	if err := st.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM auto_deploy_attempt WHERE id=$1)`, recentAttemptID).Scan(&exists); err != nil || !exists {
+		t.Fatalf("recent attempt exists=%v err=%v", exists, err)
+	}
+	if second, err := st.PurgeAutoDeployAttemptsBefore(ctx, cutoff); err != nil || second.Deleted != 0 {
+		t.Fatalf("second attempt purge = %+v, %v", second, err)
 	}
 }

@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,10 +15,13 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 
 	"github.com/fast-cicd/fast-cicd/internal/authz"
+	"github.com/fast-cicd/fast-cicd/internal/kube"
 	"github.com/fast-cicd/fast-cicd/internal/model"
+	"github.com/fast-cicd/fast-cicd/internal/source"
 	"github.com/fast-cicd/fast-cicd/internal/store"
 )
 
@@ -104,6 +108,45 @@ func (s *Server) authorizeBuild(w http.ResponseWriter, r *http.Request, perm, ac
 	return build, user, true
 }
 
+// buildTriggerError 是触发构建时的可分类错误（校验类）。
+type buildTriggerError struct {
+	status  int
+	code    string
+	message string
+	details []string
+}
+
+func (e *buildTriggerError) Error() string { return e.message }
+
+func buildInputError(status int, message string, details ...string) error {
+	return &buildTriggerError{status: status, code: CodeValidation, message: message, details: details}
+}
+
+// writeBuildTriggerError 统一把触发构建错误映射为稳定 HTTP 响应。
+func (s *Server) writeBuildTriggerError(w http.ResponseWriter, r *http.Request, err error) {
+	var te *buildTriggerError
+	if errors.As(err, &te) {
+		writeError(w, r, te.status, te.code, te.message, te.details...)
+		return
+	}
+	var ke *kube.Error
+	if errors.As(err, &ke) {
+		s.writeKubeError(w, r, err)
+		return
+	}
+	var se *source.Error
+	if errors.As(err, &se) {
+		s.writeSourceError(w, r, err)
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrConflict) {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	s.log.Error("trigger build failed", "request_id", middleware.GetReqID(r.Context()), "error", err)
+	writeError(w, r, http.StatusInternalServerError, CodeInternal, "内部错误")
+}
+
 func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 	sid, ok := pathUUID(w, r, "sid", "资源不存在")
 	if !ok {
@@ -122,14 +165,30 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	if project.Status != model.ProjectReady {
-		writeError(w, r, http.StatusUnprocessableEntity, CodeValidation, "项目尚未通过校验，请先执行 validate")
+	created, reused, err := s.triggerBuild(r.Context(), project, req, userFrom(r.Context()))
+	if err != nil {
+		s.writeBuildTriggerError(w, r, err)
 		return
 	}
-	sc, err := s.store.GetSourceConnection(r.Context(), pid)
-	if err != nil {
-		s.writeStoreError(w, r, err)
+	if reused {
+		writeJSON(w, http.StatusOK, map[string]any{"build": created, "deduplicated": true})
 		return
+	}
+	s.audit(r, &sid, "build.create", "build", created.ID.String(), "SUCCESS")
+	writeJSON(w, http.StatusCreated, map[string]any{"build": created, "deduplicated": false})
+}
+
+// triggerBuild 是手动构建与 Webhook 自动构建共用的核心流程。
+// actor 为 nil 表示系统触发（Webhook）：仍使用项目绑定的凭证明文，但跳过登录用户权限判断。
+func (s *Server) triggerBuild(ctx context.Context, project model.Project, req createBuildRequest, actor *model.User) (model.Build, bool, error) {
+	sid := project.SpaceID
+	pid := project.ID
+	if project.Status != model.ProjectReady {
+		return model.Build{}, false, buildInputError(http.StatusUnprocessableEntity, "项目尚未通过校验，请先执行 validate")
+	}
+	sc, err := s.store.GetSourceConnection(ctx, pid)
+	if err != nil {
+		return model.Build{}, false, err
 	}
 
 	registryID := strings.TrimSpace(req.RegistryCredentialID)
@@ -138,13 +197,12 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 	}
 	if registryID == "" && project.SourceKind == model.SourceDemo {
 		// 示例项目允许 0 配置：自动复用当前用户可用的最新 registry 凭证。
-		if items, err := s.store.ListCredentials(r.Context(), sid); err == nil {
-			user := userFrom(r.Context())
+		if items, err := s.store.ListCredentials(ctx, sid); err == nil {
 			for _, item := range items {
 				if item.Type != model.CredentialRegistry || item.RevokedAt != nil {
 					continue
 				}
-				if item.Visibility == "private" && user != nil && item.OwnerUserID != user.ID {
+				if item.Visibility == "private" && actor != nil && item.OwnerUserID != actor.ID {
 					continue
 				}
 				registryID = item.ID.String()
@@ -153,27 +211,22 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if registryID == "" {
-		writeError(w, r, http.StatusBadRequest, CodeValidation, "必须提供 registry_credential_id 或为项目配置镜像仓库凭证")
-		return
+		return model.Build{}, false, buildInputError(http.StatusBadRequest, "必须提供 registry_credential_id 或为项目配置镜像仓库凭证")
 	}
 	regCredID, err := uuid.Parse(registryID)
 	if err != nil {
-		writeError(w, r, http.StatusBadRequest, CodeValidation, "registry_credential_id 不是合法 UUID")
-		return
+		return model.Build{}, false, buildInputError(http.StatusBadRequest, "registry_credential_id 不是合法 UUID")
 	}
-	regCred, regPlain, err := s.credentialPayload(r.Context(), sid, regCredID, "registry_push", userFrom(r.Context()))
+	regCred, regPlain, err := s.credentialPayload(ctx, sid, regCredID, "registry_push", actor)
 	if err != nil {
-		s.writeKubeError(w, r, err)
-		return
+		return model.Build{}, false, err
 	}
 	if regCred.Type != model.CredentialRegistry {
-		writeError(w, r, http.StatusBadRequest, CodeValidation, "镜像仓库凭证类型必须是 registry")
-		return
+		return model.Build{}, false, buildInputError(http.StatusBadRequest, "镜像仓库凭证类型必须是 registry")
 	}
 	reg, err := parseRegistryCredential(regPlain)
 	if err != nil {
-		writeError(w, r, http.StatusBadRequest, CodeValidation, err.Error())
-		return
+		return model.Build{}, false, buildInputError(http.StatusBadRequest, err.Error())
 	}
 
 	imageRepo := strings.Trim(strings.TrimSpace(req.ImageRepository), "/")
@@ -181,54 +234,45 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 		imageRepo = project.ImageRepository
 	}
 	if imageRepo == "" {
-		space, err := s.store.GetSpace(r.Context(), sid)
+		space, err := s.store.GetSpace(ctx, sid)
 		if err != nil {
-			s.writeStoreError(w, r, err)
-			return
+			return model.Build{}, false, err
 		}
 		imageRepo = space.Slug + "/" + slugify(project.Name)
 	}
 	if !validImageRepository(imageRepo) {
-		writeError(w, r, http.StatusBadRequest, CodeValidation, "image_repository 只能包含小写字母、数字、点、下划线和斜杠")
-		return
+		return model.Build{}, false, buildInputError(http.StatusBadRequest, "image_repository 只能包含小写字母、数字、点、下划线和斜杠")
 	}
 
 	if len(req.BuildArgs) > 50 {
-		writeError(w, r, http.StatusBadRequest, CodeValidation, "build_args 数量不能超过 50")
-		return
+		return model.Build{}, false, buildInputError(http.StatusBadRequest, "build_args 数量不能超过 50")
 	}
 	for k, v := range req.BuildArgs {
 		if !buildArgKeyPattern.MatchString(k) || len(v) > 4096 {
-			writeError(w, r, http.StatusBadRequest, CodeValidation, "build_args 键或值非法: "+k)
-			return
+			return model.Build{}, false, buildInputError(http.StatusBadRequest, "build_args 键或值非法: "+k)
 		}
 	}
 	if len(req.Secrets) > 10 {
-		writeError(w, r, http.StatusBadRequest, CodeValidation, "secrets 数量不能超过 10")
-		return
+		return model.Build{}, false, buildInputError(http.StatusBadRequest, "secrets 数量不能超过 10")
 	}
 	seenSecret := map[string]bool{}
 	for _, ref := range req.Secrets {
 		if !secretIDPattern.MatchString(ref.ID) || seenSecret[ref.ID] {
-			writeError(w, r, http.StatusBadRequest, CodeValidation, "secret id 非法或重复")
-			return
+			return model.Build{}, false, buildInputError(http.StatusBadRequest, "secret id 非法或重复")
 		}
 		seenSecret[ref.ID] = true
-		cred, _, err := s.credentialPayload(r.Context(), sid, ref.CredentialID, "build_secret", userFrom(r.Context()))
+		cred, _, err := s.credentialPayload(ctx, sid, ref.CredentialID, "build_secret", actor)
 		if err != nil {
-			s.writeKubeError(w, r, err)
-			return
+			return model.Build{}, false, err
 		}
 		if cred.Type != model.CredentialBuildSecret {
-			writeError(w, r, http.StatusBadRequest, CodeValidation, "secret 引用的凭证类型必须是 build_secret")
-			return
+			return model.Build{}, false, buildInputError(http.StatusBadRequest, "secret 引用的凭证类型必须是 build_secret")
 		}
 	}
 
-	provider, err := s.projectSource(r.Context(), project, sc, userFrom(r.Context()))
+	provider, err := s.projectSource(ctx, project, sc, actor)
 	if err != nil {
-		s.writeKubeError(w, r, err)
-		return
+		return model.Build{}, false, err
 	}
 	defer provider.Close()
 
@@ -236,10 +280,9 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 	if ref == "" {
 		ref = sc.DefaultBranch
 	}
-	commit, err := provider.ResolveRef(r.Context(), ref)
+	commit, err := provider.ResolveRef(ctx, ref)
 	if err != nil {
-		s.writeSourceError(w, r, err)
-		return
+		return model.Build{}, false, err
 	}
 
 	requestedPaths := req.DockerfilePaths
@@ -247,16 +290,14 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 		requestedPaths = []string{project.DockerfilePath}
 	}
 	if len(requestedPaths) > maxBuildTargets {
-		writeError(w, r, http.StatusBadRequest, CodeValidation, fmt.Sprintf("一次最多构建 %d 个 Dockerfile", maxBuildTargets))
-		return
+		return model.Build{}, false, buildInputError(http.StatusBadRequest, fmt.Sprintf("一次最多构建 %d 个 Dockerfile", maxBuildTargets))
 	}
 	seenPath := map[string]bool{}
 	targets := make([]model.BuildTarget, 0, len(requestedPaths))
 	for _, raw := range requestedPaths {
 		p, ok := safeDockerfilePath(raw)
 		if !ok {
-			writeError(w, r, http.StatusBadRequest, CodeValidation, "dockerfile_paths 必须是仓库内相对路径")
-			return
+			return model.Build{}, false, buildInputError(http.StatusBadRequest, "dockerfile_paths 必须是仓库内相对路径")
 		}
 		if seenPath[p] {
 			continue
@@ -265,19 +306,16 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 		targets = append(targets, model.BuildTarget{DockerfilePath: p})
 	}
 	if len(targets) == 0 {
-		writeError(w, r, http.StatusBadRequest, CodeValidation, "至少选择一个 Dockerfile")
-		return
+		return model.Build{}, false, buildInputError(http.StatusBadRequest, "至少选择一个 Dockerfile")
 	}
 	usedRepos := map[string]bool{}
 	for i := range targets {
-		exists, err := provider.DetectDockerfile(r.Context(), ref, targets[i].DockerfilePath)
+		exists, err := provider.DetectDockerfile(ctx, ref, targets[i].DockerfilePath)
 		if err != nil {
-			s.writeSourceError(w, r, err)
-			return
+			return model.Build{}, false, err
 		}
 		if !exists {
-			writeError(w, r, http.StatusUnprocessableEntity, CodeValidation, "Dockerfile 不存在: "+targets[i].DockerfilePath)
-			return
+			return model.Build{}, false, buildInputError(http.StatusUnprocessableEntity, "Dockerfile 不存在: "+targets[i].DockerfilePath)
 		}
 		repo := imageRepo
 		if i > 0 {
@@ -297,12 +335,11 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 		if project.BuildTimeoutSeconds != nil {
 			timeoutSeconds = *project.BuildTimeoutSeconds
 		} else {
-			timeoutSeconds = int(s.buildTimeoutFor(r.Context()).Seconds())
+			timeoutSeconds = int(s.buildTimeoutFor(ctx).Seconds())
 		}
 	}
 	if timeoutSeconds < 60 || timeoutSeconds > 14400 {
-		writeError(w, r, http.StatusBadRequest, CodeValidation, "timeout_seconds 必须在 60 到 14400 之间")
-		return
+		return model.Build{}, false, buildInputError(http.StatusBadRequest, "timeout_seconds 必须在 60 到 14400 之间")
 	}
 
 	config := model.BuildConfig{
@@ -363,18 +400,18 @@ func (s *Server) handleCreateBuild(w http.ResponseWriter, r *http.Request) {
 		ConfigJSON:     configJSON,
 		BuildArgs:      argsJSON,
 	}
-	created, reused, err := s.store.CreateBuild(r.Context(), build)
+	created, reused, err := s.store.CreateBuild(ctx, build)
 	if err != nil {
-		s.writeStoreError(w, r, err)
-		return
+		return model.Build{}, false, err
 	}
-	if reused {
-		writeJSON(w, http.StatusOK, map[string]any{"build": created, "deduplicated": true})
-		return
+	if !reused {
+		var actorID uuid.UUID
+		if actor != nil {
+			actorID = actor.ID
+		}
+		s.transitionContext(ctx, sid, "build", created.ID, actorID, "", model.BuildQueued)
 	}
-	s.transition(r, sid, "build", created.ID, "", model.BuildQueued)
-	s.audit(r, &sid, "build.create", "build", created.ID.String(), "SUCCESS")
-	writeJSON(w, http.StatusCreated, map[string]any{"build": created, "deduplicated": false})
+	return created, reused, nil
 }
 
 func (s *Server) handleListProjectImages(w http.ResponseWriter, r *http.Request) {

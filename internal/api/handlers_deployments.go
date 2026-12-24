@@ -71,12 +71,41 @@ func (s *Server) handleDeployPlan(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	if project.TargetID == nil || *project.TargetID != target.ID {
+	if plan.Environment != "" {
+		envTarget, hasEnv, _, envErr := s.resolveProjectTarget(r.Context(), project, plan.Environment)
+		if envErr != nil && !errors.Is(envErr, errEnvironmentNotFound) {
+			s.writeStoreError(w, r, envErr)
+			return
+		}
+		if !hasEnv || envTarget.ID != target.ID {
+			writeError(w, r, http.StatusConflict, "TARGET_MISMATCH", "plan 的环境与项目当前环境绑定不一致")
+			return
+		}
+	} else if project.TargetID == nil || *project.TargetID != target.ID {
 		writeError(w, r, http.StatusConflict, "TARGET_MISMATCH", "plan 的 target 与项目当前绑定不一致")
 		return
 	}
 	if plan.ImageDigest == "" || plan.ManifestYAML == "" {
 		writeError(w, r, http.StatusConflict, "PLAN_INCOMPLETE", "plan 缺少镜像 digest 或渲染清单")
+		return
+	}
+	// 受审批保护的环境：不直接部署，创建（或复用）待审批请求后返回；审批通过后重新生成 plan 并部署。
+	if env, hasEnv, envErr := s.approvalEnvironmentFor(r.Context(), project, plan.Environment, target.ID); envErr != nil {
+		s.writeStoreError(w, r, envErr)
+		return
+	} else if hasEnv && env.ApprovalRequired {
+		uid := userFrom(r.Context()).ID
+		approval, err := s.requestEnvironmentApproval(r.Context(), project, env, spec, plan.ImageDigest, nil, "", &uid, uid)
+		if err != nil {
+			s.writeStoreError(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"status":             "pending_approval",
+			"approval":           approval,
+			"plan":               plan,
+			"required_approvals": approval.RequiredApprovals,
+		})
 		return
 	}
 	var rollbackOf *uuid.UUID
@@ -94,7 +123,7 @@ func (s *Server) handleDeployPlan(w http.ResponseWriter, r *http.Request) {
 		rollbackOf = &id
 	}
 	// plan 的占用与 revision 计算在 store 的 (target, namespace) 锁内原子完成。
-	deployment, err := s.createDeploymentRecord(r.Context(), project, spec, plan, target, rollbackOf, nil, userFrom(r.Context()).ID)
+	deployment, err := s.createDeploymentRecord(r.Context(), project, spec, plan, target, rollbackOf, nil, nil, userFrom(r.Context()).ID)
 	if err != nil {
 		s.writeDeployError(w, r, err)
 		return
@@ -116,7 +145,7 @@ func (s *Server) handleDeployPlan(w http.ResponseWriter, r *http.Request) {
 // errAppNameMismatch 表示 spec 中的应用名与项目应用名不一致（历史数据或绕过 PATCH 的写入）。
 var errAppNameMismatch = errors.New("spec 应用名与项目应用名不一致")
 
-func (s *Server) createDeploymentRecord(ctx context.Context, project model.Project, spec model.DeploymentSpec, plan model.DeployPlan, target model.Target, rollbackOf, triggerBuild *uuid.UUID, actor uuid.UUID) (model.Deployment, error) {
+func (s *Server) createDeploymentRecord(ctx context.Context, project model.Project, spec model.DeploymentSpec, plan model.DeployPlan, target model.Target, rollbackOf, triggerBuild, promotedFrom *uuid.UUID, actor uuid.UUID) (model.Deployment, error) {
 	appName := projectAppName(project)
 	if specApp := appNameFromSpec(spec.AppSpecJSON); specApp != "" && specApp != appName {
 		return model.Deployment{}, fmt.Errorf("%w: spec=%s project=%s", errAppNameMismatch, specApp, appName)
@@ -128,6 +157,7 @@ func (s *Server) createDeploymentRecord(ctx context.Context, project model.Proje
 		PlanID:       plan.ID,
 		PlanHash:     plan.PlanHash,
 		TargetID:     target.ID,
+		Environment:  plan.Environment,
 		Namespace:    plan.Namespace,
 		AppName:      appName,
 		ImageDigest:  plan.ImageDigest,
@@ -138,6 +168,7 @@ func (s *Server) createDeploymentRecord(ctx context.Context, project model.Proje
 		RollbackOf:   rollbackOf,
 		// TriggerBuildID 记录自动发布的来源构建，便于在部署详情追溯。
 		TriggerBuildID: triggerBuild,
+		PromotedFrom:   promotedFrom,
 	})
 	if err != nil {
 		return model.Deployment{}, err
@@ -222,7 +253,7 @@ func (s *Server) executeDeployment(ctx context.Context, deployment model.Deploym
 	preflightIn.ImageDigest = appSpec.Image.Digest
 	preflight, err := cluster.Preflight(runCtx, preflightIn)
 	if err != nil {
-		s.failDeployment(runCtx, current, deploy.AsError(err), nil, actor, allowAutoRollback)
+		s.failDeployment(runCtx, current, deploy.AsError(err), &deployHealth{Preflight: preflight}, actor, allowAutoRollback)
 		return
 	}
 	s.addDeployEvent(runCtx, current.ID, "PREFLIGHT", "预检通过：namespace、配额、host 与仓库可达")
@@ -299,6 +330,9 @@ func (s *Server) finishDeployment(ctx context.Context, deployment model.Deployme
 	if status == model.DeploySucceeded || status == model.DeployFailed {
 		s.notifyDeploymentResult(updated, errorDetail)
 	}
+	if status == model.DeploySucceeded {
+		s.maybeAutoPromote(ctx, updated)
+	}
 	return updated
 }
 
@@ -330,7 +364,7 @@ func (s *Server) autoRollback(ctx context.Context, failed model.Deployment, acto
 		s.addDeployEvent(ctx, failed.ID, "ROLLBACK", "生成回滚 DeployPlan 失败，转人工处理")
 		return
 	}
-	rollbackDeployment, err := s.createDeploymentRecord(ctx, project, previousSpec, plan, target, &failed.ID, nil, derefUUID(actor))
+	rollbackDeployment, err := s.createDeploymentRecord(ctx, project, previousSpec, plan, target, &failed.ID, nil, nil, derefUUID(actor))
 	if err != nil {
 		s.addDeployEvent(ctx, failed.ID, "ROLLBACK", "创建回滚部署记录失败，转人工处理")
 		return
@@ -399,7 +433,7 @@ func (s *Server) handleRollbackDeployment(w http.ResponseWriter, r *http.Request
 		})
 		return
 	}
-	rollbackDeployment, err := s.createDeploymentRecord(r.Context(), project, previousSpec, plan, target, &deployment.ID, nil, user.ID)
+	rollbackDeployment, err := s.createDeploymentRecord(r.Context(), project, previousSpec, plan, target, &deployment.ID, nil, nil, user.ID)
 	if err != nil {
 		s.writeDeployError(w, r, err)
 		return
@@ -446,7 +480,17 @@ func (s *Server) handleRetryDeployment(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	if project.TargetID == nil || *project.TargetID != target.ID {
+	if spec.Environment != "" {
+		envTarget, hasEnv, _, envErr := s.resolveProjectTarget(r.Context(), project, spec.Environment)
+		if envErr != nil && !errors.Is(envErr, errEnvironmentNotFound) {
+			s.writeStoreError(w, r, envErr)
+			return
+		}
+		if !hasEnv || envTarget.ID != target.ID {
+			writeError(w, r, http.StatusConflict, "TARGET_MISMATCH", "部署环境绑定已变更，请重新生成 spec")
+			return
+		}
+	} else if project.TargetID == nil || *project.TargetID != target.ID {
 		writeError(w, r, http.StatusConflict, "TARGET_MISMATCH", "项目的 target 已变更，请重新生成 spec")
 		return
 	}
@@ -462,7 +506,7 @@ func (s *Server) handleRetryDeployment(w http.ResponseWriter, r *http.Request) {
 	}
 	allowedDigests, quota, existingHosts, err := s.validationContext(r.Context(), project, spec)
 	if err != nil {
-		s.writeStoreError(w, r, err)
+		s.writeEnvironmentAwareStoreError(w, r, err)
 		return
 	}
 	var evidence appspec.Evidence
@@ -491,17 +535,49 @@ func (s *Server) handleRetryDeployment(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	env, hasEnv, envErr := s.approvalEnvironmentFor(r.Context(), project, spec.Environment, target.ID)
+	if envErr != nil {
+		s.writeStoreError(w, r, envErr)
+		return
+	}
+	approvalRequired := hasEnv && env.ApprovalRequired
+	requiredApprovals := 0
+	if approvalRequired {
+		requiredApprovals = env.ApprovalCount
+		if requiredApprovals < 1 {
+			requiredApprovals = 1
+		}
+	}
 	if !req.Apply {
 		s.audit(r, &deployment.SpaceID, "deployment.retry_plan", "deploy_plan", plan.PlanHash, "SUCCESS")
 		writeJSON(w, http.StatusCreated, map[string]any{
-			"plan":            plan,
-			"manifest":        plan.ManifestYAML,
-			"deployment":      deployment,
-			"require_confirm": true,
+			"plan":               plan,
+			"manifest":           plan.ManifestYAML,
+			"deployment":         deployment,
+			"require_confirm":    true,
+			"approval_required":  approvalRequired,
+			"required_approvals": requiredApprovals,
 		})
 		return
 	}
-	retried, err := s.createDeploymentRecord(r.Context(), project, spec, plan, target, nil, nil, user.ID)
+	// 受审批保护的环境：失败部署重试同样需要审批，审批通过后按同一 spec 重新生成 plan 并部署。
+	if approvalRequired {
+		uid := user.ID
+		approval, err := s.requestEnvironmentApproval(r.Context(), project, env, spec, plan.ImageDigest, nil, "", &uid, user.ID)
+		if err != nil {
+			s.writeStoreError(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"status":             "pending_approval",
+			"approval":           approval,
+			"plan":               plan,
+			"deployment":         deployment,
+			"required_approvals": approval.RequiredApprovals,
+		})
+		return
+	}
+	retried, err := s.createDeploymentRecord(r.Context(), project, spec, plan, target, nil, nil, nil, user.ID)
 	if err != nil {
 		s.writeDeployError(w, r, err)
 		return
@@ -528,14 +604,29 @@ func (s *Server) handleGetDeployment(w http.ResponseWriter, r *http.Request) {
 	spec, _ := s.store.GetDeploymentSpec(r.Context(), deployment.SpecID)
 	target, _ := s.store.GetTarget(r.Context(), deployment.SpaceID, deployment.TargetID)
 	events, _ := s.store.ListDeploymentEvents(r.Context(), deployment.ID, 0, 500)
+	envs, _ := s.projectEnvironments(r.Context(), project)
+	nextEnvironment := ""
+	if deployment.Status == model.DeploySucceeded {
+		for i, env := range envs {
+			if env.Name != deployment.Environment && !(deployment.Environment == "" && env.TargetID == deployment.TargetID) {
+				continue
+			}
+			if i+1 < len(envs) {
+				nextEnvironment = envs[i+1].Name
+			}
+			break
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"deployment": maskDeployment(deployment),
-		"project":    project,
-		"plan":       plan,
-		"spec":       maskDeploymentSpec(spec),
-		"target":     target,
-		"manifest":   deployment.ManifestYAML,
-		"events":     events,
+		"deployment":       maskDeployment(deployment),
+		"project":          project,
+		"plan":             plan,
+		"spec":             maskDeploymentSpec(spec),
+		"target":           target,
+		"manifest":         deployment.ManifestYAML,
+		"events":           events,
+		"environments":     envs,
+		"next_environment": nextEnvironment,
 	})
 }
 
@@ -832,6 +923,7 @@ func (s *Server) createRollbackPlan(ctx context.Context, project model.Project, 
 		AppSpecHash:  previousSpec.AppSpecHash,
 		ImageDigest:  previous.ImageDigest,
 		TargetID:     target.ID,
+		Environment:  firstNonEmptyString(previousSpec.Environment, previous.Environment),
 		Namespace:    previous.Namespace,
 		IngressHost:  spec.Ingress.Host,
 		ManifestYAML: string(manifest),

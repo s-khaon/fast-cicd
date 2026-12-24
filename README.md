@@ -24,14 +24,16 @@ fast-cicd 把这条链路收进一个自托管平台：**平台不安装/不升�
 | 模块 | 能力 |
 |---|---|
 | 接入 | GitHub（PAT / App）、自建 GitLab（PAT）、SSH 服务器路径；分支与 Dockerfile 在线校验；只读快照流式转发，源码不落控制面磁盘 |
+| 触发 | 手动构建；GitHub / 自建 GitLab Webhook push/tag 自动触发构建，精确分支/tag 白名单，GitHub HMAC-SHA256 签名与 GitLab Token 校验，事件幂等去重 |
 | 构建 | rootless BuildKit Runner（pull 模型），无 `docker.sock`、无 `privileged`/`hostPath`；构建参数与 `--secret`；代理与镜像源；Harbor digest 回读；SSE 日志与失败分类；幂等构建 |
 | AI AppSpec | 从 Dockerfile、已有 K8s 清单、`.env.example` 抽取证据（文件 + 行号）；固定 Schema；逐字段置信度；内置规则 Provider 离线可用，可接 OpenAI 兼容网关 |
 | 确认闸门 | 语义校验拦截端口、digest、privileged、hostPath、hostNetwork、Ingress host 冲突；确定性渲染；清单预览与 diff；不可变 DeployPlan（默认 30 分钟过期） |
 | 部署 | 预检（namespace/RBAC、ResourceQuota、host 冲突、仓库可达、imagePullSecret）→ server-side apply → rollout/readiness；Pod 状态与日志；revision 与部署详情 |
+| 环境晋级 | 项目可配置多个有序部署环境（各绑定 target/namespace）；向导选择环境；成功部署一键晋级到下一环境，可 opt-in 自动晋级；按环境可配置审批开关、人数（1-5 人）与有效期（5-10080 分钟，默认 24h，默认关闭，发起人不可审批自己的请求）；审批请求/通过/拒绝/过期/催办推送通知、人工催办与过期前自动提醒；复用镜像 digest 重新生成目标环境 spec/plan 并部署，不重新构建 |
 | 回滚 | 失败自动回滚（CrashLoop、readiness/rollout 超时）；手动回滚重新渲染上一成功 revision 并 apply，**不重新构建**、不依赖 `kubectl rollout undo` |
-| 平台 | 空间与三角色、AES-256-GCM 凭证加密、kubeconfig/SA token 权限自检、append-only 审计、Helm chart 与 kustomize 离线清单 |
+| 平台 | 空间与三角色、AES-256-GCM 凭证加密、kubeconfig/SA token 权限自检、append-only 审计、Helm chart 与 kustomize 离线清单；修改密码后旧会话失效；自助找回密码（SMTP 一次性令牌）；平台管理员用户治理（重置密码/禁用启用）；Runner 注册/心跳/排空管理、单 Runner 独立 Token 签发/轮换/吊销（兼容共享 Token）；多副本共享登录锁定与限流；target 配额与 LimitRange 展示、部署向导/预检配额告警；跨集群凭证引用关系展示与撤销保护 |
 
-**MVP 不做**：多集群、环境晋级链、数据迁移与回滚、其他 K8s 发行版的官方支持、SSO、计费、break-glass、双人审批、Tag 规则引擎、自动发布、集群安装与升级。顺序见 [ROADMAP.md](ROADMAP.md)。
+**MVP 不做**：数据迁移与回滚、其他 K8s 发行版的官方支持、SSO、计费、break-glass、双人审批、Tag 规则引擎、自动晋级审批、集群安装与升级。顺序见 [ROADMAP.md](ROADMAP.md)。
 
 ## 15 分钟演示
 
@@ -333,8 +335,16 @@ cluster-admin、具备节点权限或 namespace 写权限的凭证会被拒绝�
 | GET | `/healthz`、`/readyz`、`/api/v1/version` | 匿名 |
 | POST | `/api/v1/auth/login` | 匿名 |
 | POST | `/api/v1/auth/register` | 匿名（必须携带有效邀请 token） |
+| POST | `/api/v1/auth/forgot-password` | 匿名（限流；SMTP 未启用返回 503；始终 202 防邮箱枚举） |
+| POST | `/api/v1/auth/reset-password` | 匿名（一次性令牌，30 分钟有效，重置后旧会话失效） |
 | POST | `/api/v1/auth/logout` | 登录用户 |
+| POST | `/api/v1/me/password`（校验当前密码并重新签发当前会话） | 登录用户 |
 | GET | `/api/v1/me` | 登录用户 |
+| GET | `/api/v1/users`（平台管理员用户列表） | 平台管理员 |
+| POST | `/api/v1/users/{uid}/reset-password`（重置他人密码，旧会话失效） | 平台管理员 |
+| PATCH | `/api/v1/users/{uid}/status`（`ACTIVE`/`DISABLED`，禁用推进 `password_changed_at`） | 平台管理员 |
+| POST | `/api/v1/runners/{rid}/token`（签发/轮换单 Runner 独立 Token，明文只返回一次） | 平台管理员 |
+| DELETE | `/api/v1/runners/{rid}/token`（吊销独立 Token） | 平台管理员 |
 | GET/POST | `/api/v1/spaces` | 登录用户 |
 | GET | `/api/v1/spaces/{sid}/members` | viewer |
 | POST | `/api/v1/spaces/{sid}/members` | owner（已注册直加；未注册创建邀请） |
@@ -343,9 +353,10 @@ cluster-admin、具备节点权限或 namespace 写权限的凭证会被拒绝�
 | POST | `/api/v1/spaces/{sid}/invitations/{id}/resend` | owner |
 | GET | `/api/v1/invitations/{token}` | 匿名（仅最小信息 + 掩码邮箱） |
 | POST | `/api/v1/invitations/{token}/accept` | 登录用户（邮箱必须匹配） |
-| GET | `/api/v1/spaces/{sid}/credentials` | member |
+| GET | `/api/v1/spaces/{sid}/credentials`（含引用计数） | member |
 | POST | `/api/v1/spaces/{sid}/credentials` | owner |
-| DELETE | `/api/v1/spaces/{sid}/credentials/{cid}` | owner |
+| GET | `/api/v1/spaces/{sid}/credentials/{cid}/references`（target/项目引用关系） | member |
+| DELETE | `/api/v1/spaces/{sid}/credentials/{cid}`（被引用返回 `409 CREDENTIAL_IN_USE`，`?force=true` 强制撤销） | owner |
 | GET/POST | `/api/v1/spaces/{sid}/targets` | member / owner |
 | POST | `/api/v1/spaces/{sid}/targets/{tid}/probe` | member |
 | GET | `/api/v1/spaces/{sid}/targets/{tid}/namespaces` | member |
@@ -372,8 +383,24 @@ cluster-admin、具备节点权限或 namespace 写权限的凭证会被拒绝�
 | GET | `/api/v1/spaces/{sid}/projects/{pid}/deployments` | viewer |
 | GET | `/api/v1/spaces/{sid}/audit-events` | owner |
 | GET | `/api/v1/spaces/{sid}/audit/export`（CSV，`from`/`to`/`limit`） | `audit.read` |
+| GET | `/api/v1/spaces/{sid}/runners`（心跳/在线状态/当前构建） | `runner.read` |
+| PATCH | `/api/v1/spaces/{sid}/runners/{rid}`（`{"draining": true|false}`） | `runner.manage` |
+| GET/PUT | `/api/v1/spaces/{sid}/projects/{pid}/environments`（`auto_promote`、`approval_required`、`approval_count`、`approval_ttl_minutes` 可选配置） | `project.read` / `project.update` |
+| POST | `/api/v1/spaces/{sid}/projects/{pid}/environments/{name}/promote` | `deployment.create`（直接执行需 `deployment.confirm`） |
+| GET | `/api/v1/spaces/{sid}/projects/{pid}/approvals` | `deployment.read` |
+| POST | `/api/v1/spaces/{sid}/projects/{pid}/approvals/{aid}/approve` / `reject` | `deployment.approve` |
+| POST | `/api/v1/spaces/{sid}/projects/{pid}/approvals/{aid}/cancel` | `deployment.create` |
+| POST | `/api/v1/spaces/{sid}/projects/{pid}/approvals/{aid}/remind`（催办，5 分钟冷却） | `deployment.create` |
+| POST | `/api/v1/spaces/{sid}/projects/{pid}/approvals/{aid}/execute` | `deployment.confirm` |
+| GET/PUT/DELETE | `/api/v1/spaces/{sid}/projects/{pid}/webhook` | `project.read` / `project.update`（首次启用返回一次密钥） |
+| POST | `/api/v1/spaces/{sid}/projects/{pid}/webhook/rotate` | `project.update` |
+| GET | `/api/v1/spaces/{sid}/projects/{pid}/previews` | `project.read` |
+| POST | `/api/v1/spaces/{sid}/projects/{pid}/previews/{prid}/close`（关闭并清理预览资源） | `project.update` |
+| POST | `/api/v1/webhooks/github/{pid}`、`/api/v1/webhooks/gitlab/{pid}` | 公开（项目密钥签名 / `X-Gitlab-Token` 校验） |
 
-Runner 内部 API（`X-Runner-Token`，与控制面 `FAST_CICD_RUNNER_TOKEN` 比较）：
+Webhook 回调由项目级密钥保护，详见 [docs/webhooks.md](docs/webhooks.md)。
+
+Runner 内部 API（`X-Runner-Token`，支持平台管理员签发的单 Runner 独立 Token，也兼容与控制面 `FAST_CICD_RUNNER_TOKEN` 相同的共享 Token）：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -391,6 +418,7 @@ Runner 内部 API（`X-Runner-Token`，与控制面 `FAST_CICD_RUNNER_TOKEN` 比
 - 平台安装在用户已有的 K3s 中，**不安装、不升级、不修复集群**；控制面只在自己的 namespace 内持有只读 Role。
 - 接入用户集群只使用 namespace 级 kubeconfig / SA token；拒绝 cluster-admin、节点权限与 namespace 写权限。
 - 凭证 AES-256-GCM 加密，AAD 绑定 `space_id:credential_id`；API、日志与 AI 请求不含明文。
+- 项目 Webhook 密钥同样 AES-256-GCM 加密，仅生成/轮换时返回一次明文；GitHub 校验 HMAC-SHA256 签名、GitLab 校验 Token，停用后回调立即 404。
 - Runner rootless，不挂 `docker.sock`；快照解压拒绝路径穿越与越界链接。
 - 部署只 apply 渲染器生成的清单；回滚重新渲染历史 revision；模型输出不会被当作 YAML 执行。
 - 仓库与发布包不含真实密钥、内网地址或 kubeconfig；CI 使用 gitleaks 全历史扫描。
@@ -401,6 +429,7 @@ Runner 内部 API（`X-Runner-Token`，与控制面 `FAST_CICD_RUNNER_TOKEN` 比
 
 - 没有真实 K3s/Harbor 的自动化端到端验证：部署执行由 `FakeCluster` 与 fake clientset 覆盖，真实环境需按 [docs/deploy.md](docs/deploy.md) 验证。
 - 自动回滚仅覆盖 `CRASH_LOOP_BACKOFF`、`READINESS_TIMEOUT`、`ROLLOUT_TIMEOUT`。
+- 环境晋级默认需人工触发；可为非最后一个环境开启 `auto_promote` 在成功部署后自动晋级下一环境；可按环境开启 `approval_required`、1-5 名审批人与 5-10080 分钟有效期（默认关闭，发起人不能审批自己的请求；过期自动 `EXPIRED` 并通知；支持人工催办与过期前自动提醒，暂无多级审批链或按人指定审批人；回滚豁免）；环境绑定 target 变化后旧环境 plan 需重新生成，删除环境不清理已部署工作负载，详见 [docs/environments.md](docs/environments.md)。
 - rollout 判定基于 Deployment 条件与 Pod 状态，不校验业务健康检查接口；探针由 AppSpec 固定生成。
 - Ingress host 冲突只检查同集群可见的 Ingress；无 list 权限时预检以 `RBAC_DENIED` 中止。
 - 仓库可达性检查为 `GET /v2/`，不校验项目权限与实际镜像是否存在。
@@ -408,12 +437,12 @@ Runner 内部 API（`X-Runner-Token`，与控制面 `FAST_CICD_RUNNER_TOKEN` 比
 - 回滚使用历史 AppSpec + 历史 digest 重新渲染；期间配额/host 变化可能导致回滚预检失败。
 - 资源配额校验使用实时 `ResourceQuota` 与同名 Deployment 旧占用，不覆盖 LimitRange 自动注入。
 - 部署为异步执行，进程重启后停留在 `DEPLOYING` 的记录不会自动恢复。
-- 注册仅在有效空间邀请下开放（必须携带 invite token 且邮箱匹配）；没有改密 API。成员邀请流程见 [docs/members.md](docs/members.md)。
-- 会话为无状态签名 Cookie，退出仅清除客户端 Cookie；轮换 `FAST_CICD_SESSION_SECRET` 可使全部会话失效。
-- 构建为手动触发，未实现 Webhook 自动触发与分支过滤。
-- Runner 每个任务启动独立 `buildkitd`，不复用跨任务构建缓存；高并发建议横向扩容副本。
+- 注册仅在有效空间邀请下开放（必须携带 invite token 且邮箱匹配）；已登录用户可通过 `POST /api/v1/me/password` 修改密码；启用 SMTP 后可通过 `POST /api/v1/auth/forgot-password` 自助找回（30 分钟一次性邮件链接），否则由平台管理员在「设置与审计 → 用户」重置密码、禁用/启用账号。成员邀请流程见 [docs/members.md](docs/members.md)。
+- 会话为无状态签名 Cookie：退出仅清除客户端 Cookie；修改密码、管理员重置密码或禁用账号会使目标用户此前签发的旧会话失效，启用不会恢复旧会话；轮换 `FAST_CICD_SESSION_SECRET` 可使全部会话失效。
+- 构建支持手动触发与 GitHub / 自建 GitLab Webhook push/tag 自动构建；ref 白名单为精确匹配，不支持通配符/规则引擎，也不配合分支保护与人工审批。可选开启 PR/MR 预览环境（默认关闭）：每个 PR/MR 在项目主 target namespace 中以独立应用名 `<project-app>-pr-<n>` 部署，需要 target 配置 Base Domain；PR 关闭/合并或超过 TTL 后清理 Deployment/Service/Ingress 与平台托管 ConfigMap/Secret，共享 PVC、镜像仓库 imagePullSecret 与历史构建/部署记录保留；不支持自定义预览 namespace 或 PR 审批门禁。
+- Runner 每个任务启动独立 `buildkitd`，不复用跨任务构建缓存；高并发建议横向扩容副本。Runner 管理页支持排空/恢复领取；平台管理员可签发/轮换/吊销单 Runner 独立 Token（绑定 Runner ID，旧 Token 立即失效），Helm 内置 Runner 默认仍使用部署级共享 Token。
 - Runner 崩溃后构建会停留在 BUILDING，直到租约到期；未实现自动回收。
-- 未内置限流与账号锁定；生产建议在 Ingress/网关层限制登录频率。
+- 登录失败锁定、凭证测试与邀请/找回密码限流使用 PostgreSQL 共享状态（本地固定窗口作为第一层），多副本共享阈值；状态每 48 小时清理一次，生产仍建议在 Ingress/网关层叠加入口限流。
 - 内置 PostgreSQL 适合试用；生产建议外部托管 PG，并开启 chart 备份（`backup.enabled`/`backup.preUpgrade.enabled`）或使用托管备份/PITR。
 - 审计写入失败只记录错误日志，不阻断主流程。
 
@@ -460,6 +489,8 @@ A：不会。回滚使用上一成功 revision 的历史 digest 重新渲染并 
 - [开发说明](docs/development.md)
 - [AppSpec 与确认闸门](docs/ai-spec.md)
 - [部署与回滚](docs/deploy.md)
+- [多环境与晋级链](docs/environments.md)
+- [Webhook 自动构建](docs/webhooks.md)
 - [存储卷（引用已有 PVC）](docs/storage.md)
 - [系统配置（SMTP / publicURL / AI）](docs/system-settings.md)
 - [成员邀请](docs/members.md)

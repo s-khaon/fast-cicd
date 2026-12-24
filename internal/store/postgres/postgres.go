@@ -66,7 +66,7 @@ func mapErr(err error) error {
 
 func scanUser(row pgx.Row) (model.User, error) {
 	var u model.User
-	err := row.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.DisplayName, &u.Status, &u.IsPlatformAdmin, &u.CreatedAt, &u.UpdatedAt)
+	err := row.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.DisplayName, &u.Status, &u.IsPlatformAdmin, &u.PasswordChangedAt, &u.CreatedAt, &u.UpdatedAt)
 	return u, mapErr(err)
 }
 
@@ -74,21 +74,21 @@ func (p *Postgres) CreateUser(ctx context.Context, in store.CreateUserParams) (m
 	row := p.pool.QueryRow(ctx, `
 		INSERT INTO "user" (email, password_hash, display_name)
 		VALUES ($1, $2, $3)
-		RETURNING id, email, password_hash, display_name, status, is_platform_admin, created_at, updated_at`,
+		RETURNING id, email, password_hash, display_name, status, is_platform_admin, password_changed_at, created_at, updated_at`,
 		in.Email, in.PasswordHash, in.DisplayName)
 	return scanUser(row)
 }
 
 func (p *Postgres) GetUserByEmail(ctx context.Context, email string) (model.User, error) {
 	row := p.pool.QueryRow(ctx, `
-		SELECT id, email, password_hash, display_name, status, is_platform_admin, created_at, updated_at
+		SELECT id, email, password_hash, display_name, status, is_platform_admin, password_changed_at, created_at, updated_at
 		FROM "user" WHERE email = $1`, email)
 	return scanUser(row)
 }
 
 func (p *Postgres) GetUser(ctx context.Context, id uuid.UUID) (model.User, error) {
 	row := p.pool.QueryRow(ctx, `
-		SELECT id, email, password_hash, display_name, status, is_platform_admin, created_at, updated_at
+		SELECT id, email, password_hash, display_name, status, is_platform_admin, password_changed_at, created_at, updated_at
 		FROM "user" WHERE id = $1`, id)
 	return scanUser(row)
 }
@@ -97,15 +97,117 @@ func (p *Postgres) SetUserPlatformAdmin(ctx context.Context, userID uuid.UUID, a
 	row := p.pool.QueryRow(ctx, `
 		UPDATE "user" SET is_platform_admin = $2, updated_at = now()
 		WHERE id = $1
-		RETURNING id, email, password_hash, display_name, status, is_platform_admin, created_at, updated_at`,
+		RETURNING id, email, password_hash, display_name, status, is_platform_admin, password_changed_at, created_at, updated_at`,
 		userID, admin)
 	return scanUser(row)
+}
+
+func (p *Postgres) UpdateUserPassword(ctx context.Context, userID uuid.UUID, passwordHash string, changedAt time.Time) (model.User, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE "user" SET password_hash = $2, password_changed_at = $3, updated_at = now()
+		WHERE id = $1
+		RETURNING id, email, password_hash, display_name, status, is_platform_admin, password_changed_at, created_at, updated_at`,
+		userID, passwordHash, changedAt)
+	return scanUser(row)
+}
+
+func (p *Postgres) CreatePasswordResetToken(ctx context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// 同一用户只保留最新一封重置链接：旧链接立即失效。
+	if _, err := tx.Exec(ctx, `UPDATE password_reset_token SET used_at=now() WHERE user_id=$1 AND used_at IS NULL`, userID); err != nil {
+		return mapErr(err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO password_reset_token (user_id, token_hash, expires_at)
+		VALUES ($1,$2,$3)`, userID, tokenHash, expiresAt); err != nil {
+		return mapErr(err)
+	}
+	return tx.Commit(ctx)
+}
+
+func (p *Postgres) ConsumePasswordResetToken(ctx context.Context, tokenHash, passwordHash string, now time.Time) (model.User, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return model.User{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var userID uuid.UUID
+	var expiresAt time.Time
+	var usedAt *time.Time
+	if err := tx.QueryRow(ctx, `
+		SELECT user_id, expires_at, used_at FROM password_reset_token
+		WHERE token_hash=$1 FOR UPDATE`, tokenHash).Scan(&userID, &expiresAt, &usedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.User{}, store.ErrPasswordResetInvalid
+		}
+		return model.User{}, mapErr(err)
+	}
+	if usedAt != nil || !expiresAt.After(now) {
+		return model.User{}, store.ErrPasswordResetInvalid
+	}
+	row := tx.QueryRow(ctx, `
+		UPDATE "user"
+		SET password_hash=$2, password_changed_at=$3, updated_at=now()
+		WHERE id=$1 AND status='ACTIVE'
+		RETURNING id, email, password_hash, display_name, status, is_platform_admin, password_changed_at, created_at, updated_at`,
+		userID, passwordHash, now)
+	user, err := scanUser(row)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return model.User{}, store.ErrPasswordResetInvalid
+		}
+		return model.User{}, err
+	}
+	// 标记该用户全部未使用令牌为已使用，确保一次性且不能复用。
+	if _, err := tx.Exec(ctx, `UPDATE password_reset_token SET used_at=$2 WHERE user_id=$1 AND used_at IS NULL`, userID, now); err != nil {
+		return model.User{}, mapErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.User{}, err
+	}
+	return user, nil
 }
 
 func (p *Postgres) CountUsers(ctx context.Context) (int, error) {
 	var n int
 	err := p.pool.QueryRow(ctx, `SELECT count(*) FROM "user"`).Scan(&n)
 	return n, mapErr(err)
+}
+
+func (p *Postgres) ListUsers(ctx context.Context) ([]model.User, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, email, password_hash, display_name, status, is_platform_admin, password_changed_at, created_at, updated_at
+		FROM "user" ORDER BY created_at ASC, email ASC`)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.User{}
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) UpdateUserStatus(ctx context.Context, userID uuid.UUID, status string, changedAt time.Time) (model.User, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE "user"
+		SET status=$2,
+			password_changed_at=CASE WHEN $2='DISABLED' THEN $3 ELSE password_changed_at END,
+			updated_at=now()
+		WHERE id=$1
+		RETURNING id, email, password_hash, display_name, status, is_platform_admin, password_changed_at, created_at, updated_at`,
+		userID, status, changedAt)
+	return scanUser(row)
 }
 
 func (p *Postgres) CreateSpaceWithOwner(ctx context.Context, name, slug, spaceType string, ownerID uuid.UUID) (model.Space, error) {
@@ -821,6 +923,7 @@ func (p *Postgres) DeleteTarget(ctx context.Context, spaceID, targetID uuid.UUID
 	tag, err := p.pool.Exec(ctx, `
 		DELETE FROM k3s_target t
 		WHERE t.space_id = $1 AND t.id = $2
+		  AND NOT EXISTS (SELECT 1 FROM project_environment e WHERE e.target_id = t.id)
 		  AND NOT EXISTS (SELECT 1 FROM deploy_plan dp WHERE dp.target_id = t.id)
 		  AND NOT EXISTS (SELECT 1 FROM deployment d WHERE d.target_id = t.id)`, spaceID, targetID)
 	if err != nil {
@@ -987,6 +1090,223 @@ func (p *Postgres) PurgeBuildLogsBefore(ctx context.Context, before time.Time) (
 	return stats, nil
 }
 
+func (p *Postgres) CountApprovalRequestsBefore(ctx context.Context, before time.Time) (int64, error) {
+	var n int64
+	err := p.pool.QueryRow(ctx, `
+		SELECT count(*) FROM environment_approval
+		WHERE status <> 'PENDING' AND COALESCE(decided_at, updated_at) < $1`, before).Scan(&n)
+	return n, mapErr(err)
+}
+
+func (p *Postgres) CountAutoDeployAttemptsBefore(ctx context.Context, before time.Time) (int64, error) {
+	var n int64
+	err := p.pool.QueryRow(ctx, `SELECT count(*) FROM auto_deploy_attempt WHERE created_at < $1`, before).Scan(&n)
+	return n, mapErr(err)
+}
+
+// PurgeApprovalRequestsBefore 删除早于 before 的已结束审批请求；PENDING 无论多久都保留。
+func (p *Postgres) PurgeApprovalRequestsBefore(ctx context.Context, before time.Time) (store.PurgeStats, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return store.PurgeStats{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('fast_cicd_retention'))`); err != nil {
+		return store.PurgeStats{}, err
+	}
+	var stats store.PurgeStats
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*), COALESCE(min(COALESCE(decided_at, updated_at)), 'epoch'::timestamptz),
+		       COALESCE(max(COALESCE(decided_at, updated_at)), 'epoch'::timestamptz)
+		FROM environment_approval
+		WHERE status <> 'PENDING' AND COALESCE(decided_at, updated_at) < $1`, before).
+		Scan(&stats.Deleted, &stats.Oldest, &stats.Newest); err != nil {
+		return store.PurgeStats{}, mapErr(err)
+	}
+	if stats.Deleted == 0 {
+		stats.Oldest = time.Time{}
+		stats.Newest = time.Time{}
+		return stats, tx.Commit(ctx)
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM environment_approval
+		WHERE status <> 'PENDING' AND COALESCE(decided_at, updated_at) < $1`, before); err != nil {
+		return store.PurgeStats{}, mapErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return store.PurgeStats{}, err
+	}
+	return stats, nil
+}
+
+// PurgeAutoDeployAttemptsBefore 删除早于 before 的自动发布尝试记录。
+func (p *Postgres) PurgeAutoDeployAttemptsBefore(ctx context.Context, before time.Time) (store.PurgeStats, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return store.PurgeStats{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('fast_cicd_retention'))`); err != nil {
+		return store.PurgeStats{}, err
+	}
+	var stats store.PurgeStats
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*), COALESCE(min(created_at), 'epoch'::timestamptz), COALESCE(max(created_at), 'epoch'::timestamptz)
+		FROM auto_deploy_attempt WHERE created_at < $1`, before).
+		Scan(&stats.Deleted, &stats.Oldest, &stats.Newest); err != nil {
+		return store.PurgeStats{}, mapErr(err)
+	}
+	if stats.Deleted == 0 {
+		stats.Oldest = time.Time{}
+		stats.Newest = time.Time{}
+		return stats, tx.Commit(ctx)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM auto_deploy_attempt WHERE created_at < $1`, before); err != nil {
+		return store.PurgeStats{}, mapErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return store.PurgeStats{}, err
+	}
+	return stats, nil
+}
+
+// IncrementRateLimitBucket 固定窗口原子计数；返回当前窗口内的新计数。
+// 过期窗口在同一条 UPSERT 内重置，多副本依赖行锁串行化。
+func (p *Postgres) IncrementRateLimitBucket(ctx context.Context, key string, window time.Duration, now time.Time) (int, error) {
+	var count int
+	err := p.pool.QueryRow(ctx, `
+		INSERT INTO rate_limit_bucket (key, window_start, count, updated_at)
+		VALUES ($1, $2, 1, $2)
+		ON CONFLICT (key) DO UPDATE SET
+			count = CASE WHEN rate_limit_bucket.window_start <= $3 THEN 1 ELSE rate_limit_bucket.count + 1 END,
+			window_start = CASE WHEN rate_limit_bucket.window_start <= $3 THEN $2 ELSE rate_limit_bucket.window_start END,
+			updated_at = $2
+		RETURNING count`, key, now, now.Add(-window)).Scan(&count)
+	return count, mapErr(err)
+}
+
+// LoginLockRemaining 返回给定维度中最长的剩余登录锁定时间。
+func (p *Postgres) LoginLockRemaining(ctx context.Context, keys []string, now time.Time) (time.Duration, error) {
+	if len(keys) == 0 {
+		return 0, nil
+	}
+	var lockedUntil time.Time
+	err := p.pool.QueryRow(ctx, `
+		SELECT COALESCE(max(locked_until), 'epoch'::timestamptz)
+		FROM login_attempt
+		WHERE key = ANY($1) AND locked_until > $2`, keys, now).Scan(&lockedUntil)
+	if err != nil {
+		return 0, mapErr(err)
+	}
+	if !lockedUntil.After(now) {
+		return 0, nil
+	}
+	return lockedUntil.Sub(now), nil
+}
+
+// RecordLoginFailures 对 IP/邮箱维度原子累加失败次数；达到阈值时写入锁定期限。
+func (p *Postgres) RecordLoginFailures(ctx context.Context, keys []string, maxFailures int, window, lockout time.Duration, now time.Time) (bool, time.Duration, error) {
+	if maxFailures < 1 {
+		maxFailures = 1
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return false, 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	justLocked := false
+	var lockFor time.Duration
+	for _, key := range keys {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "login:"+key); err != nil {
+			return false, 0, mapErr(err)
+		}
+		var windowStart time.Time
+		var failures int
+		var lockedUntil *time.Time
+		err := tx.QueryRow(ctx, `
+			SELECT window_start, failures, locked_until FROM login_attempt WHERE key=$1`, key).
+			Scan(&windowStart, &failures, &lockedUntil)
+		if errors.Is(err, pgx.ErrNoRows) {
+			windowStart = now
+			failures = 1
+			lockedUntil = nil
+			if failures >= maxFailures {
+				until := now.Add(lockout)
+				lockedUntil = &until
+				failures = 0
+				justLocked = true
+				if lockout > lockFor {
+					lockFor = lockout
+				}
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO login_attempt (key, window_start, failures, locked_until, updated_at)
+				VALUES ($1,$2,$3,$4,$5)`, key, windowStart, failures, lockedUntil, now); err != nil {
+				return false, 0, mapErr(err)
+			}
+			continue
+		}
+		if err != nil {
+			return false, 0, mapErr(err)
+		}
+		if lockedUntil != nil && lockedUntil.After(now) {
+			if wait := lockedUntil.Sub(now); wait > lockFor {
+				lockFor = wait
+			}
+			continue
+		}
+		lockedUntil = nil
+		if windowStart.IsZero() || now.Sub(windowStart) >= window {
+			windowStart = now
+			failures = 0
+		}
+		failures++
+		if failures >= maxFailures {
+			until := now.Add(lockout)
+			lockedUntil = &until
+			failures = 0
+			windowStart = now
+			justLocked = true
+			if lockout > lockFor {
+				lockFor = lockout
+			}
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE login_attempt
+			SET window_start=$2, failures=$3, locked_until=$4, updated_at=$5
+			WHERE key=$1`, key, windowStart, failures, lockedUntil, now); err != nil {
+			return false, 0, mapErr(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, 0, err
+	}
+	return justLocked, lockFor, nil
+}
+
+// ResetLoginAttempts 清除登录成功/禁用账号的分失败计数与锁定。
+func (p *Postgres) ResetLoginAttempts(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	_, err := p.pool.Exec(ctx, `DELETE FROM login_attempt WHERE key = ANY($1)`, keys)
+	return mapErr(err)
+}
+
+// PruneRateLimitState 清理早于 before 的限流/登录失败状态，避免 key 长期累积。
+func (p *Postgres) PruneRateLimitState(ctx context.Context, before time.Time) error {
+	if _, err := p.pool.Exec(ctx, `DELETE FROM rate_limit_bucket WHERE updated_at < $1`, before); err != nil {
+		return mapErr(err)
+	}
+	if _, err := p.pool.Exec(ctx, `DELETE FROM login_attempt WHERE updated_at < $1`, before); err != nil {
+		return mapErr(err)
+	}
+	return nil
+}
+
 func (p *Postgres) ListSystemSettings(ctx context.Context) ([]model.SystemSetting, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT key, value, is_secret, updated_by, updated_at, version
@@ -1053,14 +1373,19 @@ func (p *Postgres) ListStateTransitions(ctx context.Context, resourceType string
 
 const projectColumns = `id, space_id, name, app_name, source_kind, repo_ref, dockerfile_path, target_id,
 	source_credential_id, registry_credential_id, image_repository, build_timeout_seconds,
-	auto_deploy_enabled, auto_deploy_refs, status, created_at, updated_at,
+	auto_deploy_enabled, auto_deploy_refs, webhook_enabled, webhook_refs, webhook_secret_enc,
+	webhook_last_triggered_at, webhook_last_build_id, preview_enabled, preview_ttl_minutes,
+	status, created_at, updated_at,
 	deploy_window_enabled, deploy_window_start, deploy_window_end, deploy_window_days, deploy_window_tz, deploy_window_last_run`
 
 func scanProject(row pgx.Row) (model.Project, error) {
 	var p model.Project
 	err := row.Scan(&p.ID, &p.SpaceID, &p.Name, &p.AppName, &p.SourceKind, &p.RepoRef, &p.DockerfilePath,
 		&p.TargetID, &p.SourceCredentialID, &p.RegistryCredentialID, &p.ImageRepository,
-		&p.BuildTimeoutSeconds, &p.AutoDeployEnabled, &p.AutoDeployRefs, &p.Status, &p.CreatedAt, &p.UpdatedAt,
+		&p.BuildTimeoutSeconds, &p.AutoDeployEnabled, &p.AutoDeployRefs,
+		&p.WebhookEnabled, &p.WebhookRefs, &p.WebhookSecretEnc, &p.WebhookLastTriggeredAt, &p.WebhookLastBuildID,
+		&p.PreviewEnabled, &p.PreviewTTLMinutes,
+		&p.Status, &p.CreatedAt, &p.UpdatedAt,
 		&p.DeployWindowEnabled, &p.DeployWindowStart, &p.DeployWindowEnd, &p.DeployWindowDays, &p.DeployWindowTZ, &p.DeployWindowLastRun)
 	return p, mapErr(err)
 }
@@ -1153,6 +1478,19 @@ func (p *Postgres) UpdateProjectConfig(ctx context.Context, spaceID, projectID u
 	if err != nil {
 		return model.Project{}, err
 	}
+	if targetID == nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM project_environment WHERE space_id=$1 AND project_id=$2`, spaceID, projectID); err != nil {
+			return model.Project{}, mapErr(err)
+		}
+	} else {
+		if _, err := tx.Exec(ctx, `
+			UPDATE project_environment SET target_id=$3, updated_at=now()
+			WHERE space_id=$1 AND project_id=$2
+			  AND position = (SELECT MIN(position) FROM project_environment WHERE project_id=$2)`,
+			spaceID, projectID, *targetID); err != nil {
+			return model.Project{}, mapErr(err)
+		}
+	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE source_connection SET default_branch=$2, last_validated_at=$3, updated_at=now() WHERE project_id=$1`,
 		projectID, defaultBranch, validatedAt); err != nil {
@@ -1202,6 +1540,665 @@ func (p *Postgres) GetSourceConnection(ctx context.Context, projectID uuid.UUID)
 		FROM source_connection WHERE project_id=$1 ORDER BY created_at LIMIT 1`, projectID).
 		Scan(&sc.ID, &sc.ProjectID, &sc.Kind, &sc.Endpoint, &sc.Path, &sc.DefaultBranch, &sc.LastValidatedAt, &sc.CreatedAt, &sc.UpdatedAt)
 	return sc, mapErr(err)
+}
+
+// ListProjectEnvironments 返回项目环境列表（按晋级顺序）。
+func (p *Postgres) ListProjectEnvironments(ctx context.Context, spaceID, projectID uuid.UUID) ([]model.ProjectEnvironment, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, space_id, project_id, name, target_id, position, auto_promote,
+			approval_required, approval_count, approval_ttl_minutes, created_at, updated_at
+		FROM project_environment
+		WHERE space_id=$1 AND project_id=$2
+		ORDER BY position ASC`, spaceID, projectID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.ProjectEnvironment{}
+	for rows.Next() {
+		var env model.ProjectEnvironment
+		if err := rows.Scan(&env.ID, &env.SpaceID, &env.ProjectID, &env.Name, &env.TargetID,
+			&env.Position, &env.AutoPromote, &env.ApprovalRequired, &env.ApprovalCount, &env.ApprovalTTLMinutes,
+			&env.CreatedAt, &env.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if env.ApprovalCount < 1 {
+			env.ApprovalCount = 1
+		}
+		if env.ApprovalTTLMinutes < 1 {
+			env.ApprovalTTLMinutes = 1440
+		}
+		out = append(out, env)
+	}
+	return out, rows.Err()
+}
+
+// ReplaceProjectEnvironments 整体替换项目环境列表，并把首个环境的 target 同步为项目默认 target。
+func (p *Postgres) ReplaceProjectEnvironments(ctx context.Context, spaceID, projectID uuid.UUID, envs []model.ProjectEnvironment) (model.Project, []model.ProjectEnvironment, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return model.Project{}, nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var exists int
+	if err := tx.QueryRow(ctx, `SELECT 1 FROM project WHERE space_id=$1 AND id=$2 FOR UPDATE`, spaceID, projectID).Scan(&exists); err != nil {
+		return model.Project{}, nil, mapErr(err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM project_environment WHERE space_id=$1 AND project_id=$2`, spaceID, projectID); err != nil {
+		return model.Project{}, nil, mapErr(err)
+	}
+	out := make([]model.ProjectEnvironment, 0, len(envs))
+	for i, env := range envs {
+		id := env.ID
+		if id == uuid.Nil {
+			id = uuid.New()
+		}
+		if env.ApprovalCount < 1 {
+			env.ApprovalCount = 1
+		}
+		if env.ApprovalTTLMinutes < 5 {
+			env.ApprovalTTLMinutes = 1440
+		}
+		var saved model.ProjectEnvironment
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO project_environment (id, space_id, project_id, name, target_id, position, auto_promote,
+				approval_required, approval_count, approval_ttl_minutes)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+			RETURNING id, space_id, project_id, name, target_id, position, auto_promote,
+				approval_required, approval_count, approval_ttl_minutes, created_at, updated_at`,
+			id, spaceID, projectID, env.Name, env.TargetID, i, env.AutoPromote,
+			env.ApprovalRequired, env.ApprovalCount, env.ApprovalTTLMinutes).
+			Scan(&saved.ID, &saved.SpaceID, &saved.ProjectID, &saved.Name, &saved.TargetID,
+				&saved.Position, &saved.AutoPromote, &saved.ApprovalRequired, &saved.ApprovalCount,
+				&saved.ApprovalTTLMinutes, &saved.CreatedAt, &saved.UpdatedAt); err != nil {
+			return model.Project{}, nil, mapErr(err)
+		}
+		out = append(out, saved)
+	}
+	var targetID *uuid.UUID
+	if len(out) > 0 {
+		v := out[0].TargetID
+		targetID = &v
+	}
+	row := tx.QueryRow(ctx, `
+		UPDATE project SET target_id=$3, updated_at=now()
+		WHERE space_id=$1 AND id=$2
+		RETURNING `+projectColumns, spaceID, projectID, targetID)
+	project, err := scanProject(row)
+	if err != nil {
+		return model.Project{}, nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.Project{}, nil, err
+	}
+	return project, out, nil
+}
+
+// ---------- 环境审批 ----------
+
+const approvalColumns = `id, space_id, project_id, source_deployment_id, from_environment,
+	target_environment, target_id, spec_id, image_digest, required_approvals, status, requested_by,
+	decision_note, deployment_id, execution_error, decided_at, expires_at,
+	last_reminded_at, reminder_count, expiry_reminded_at, created_at, updated_at`
+
+func scanApproval(row pgx.Row) (model.PromotionApproval, error) {
+	var a model.PromotionApproval
+	err := row.Scan(&a.ID, &a.SpaceID, &a.ProjectID, &a.SourceDeploymentID, &a.FromEnvironment,
+		&a.TargetEnvironment, &a.TargetID, &a.SpecID, &a.ImageDigest, &a.RequiredApprovals, &a.Status,
+		&a.RequestedBy, &a.DecisionNote, &a.DeploymentID, &a.ExecutionError, &a.DecidedAt, &a.ExpiresAt,
+		&a.LastRemindedAt, &a.ReminderCount, &a.ExpiryRemindedAt, &a.CreatedAt, &a.UpdatedAt)
+	if err != nil {
+		return model.PromotionApproval{}, mapErr(err)
+	}
+	a.Votes = []model.PromotionApprovalVote{}
+	return a, nil
+}
+
+func (p *Postgres) loadApprovalVotes(ctx context.Context, approvalID uuid.UUID) ([]model.PromotionApprovalVote, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT approval_id, user_id, approver_email, approver_display_name, decision, comment, created_at
+		FROM environment_approval_vote WHERE approval_id=$1 ORDER BY created_at ASC, user_id ASC`, approvalID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.PromotionApprovalVote{}
+	for rows.Next() {
+		var v model.PromotionApprovalVote
+		if err := rows.Scan(&v.ApprovalID, &v.UserID, &v.ApproverEmail, &v.ApproverName, &v.Decision, &v.Comment, &v.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) attachApprovalVotes(ctx context.Context, a *model.PromotionApproval) error {
+	votes, err := p.loadApprovalVotes(ctx, a.ID)
+	if err != nil {
+		return err
+	}
+	a.Votes = votes
+	return nil
+}
+
+// CreatePromotionApproval 创建待审批请求；同一 spec + 目标环境已有 PENDING 请求时复用已有记录。
+func (p *Postgres) CreatePromotionApproval(ctx context.Context, a model.PromotionApproval) (model.PromotionApproval, error) {
+	if a.RequiredApprovals < 1 {
+		a.RequiredApprovals = 1
+	}
+	if a.Status == "" {
+		a.Status = model.ApprovalPending
+	}
+	if a.ExpiresAt.IsZero() {
+		a.ExpiresAt = time.Now().Add(24 * time.Hour)
+	}
+	row := p.pool.QueryRow(ctx, `
+		INSERT INTO environment_approval (id, space_id, project_id, source_deployment_id, from_environment,
+			target_environment, target_id, spec_id, image_digest, required_approvals, status, requested_by, expires_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		ON CONFLICT (spec_id, target_environment) WHERE status = 'PENDING' DO NOTHING
+		RETURNING `+approvalColumns,
+		a.ID, a.SpaceID, a.ProjectID, a.SourceDeploymentID, a.FromEnvironment, a.TargetEnvironment,
+		a.TargetID, a.SpecID, a.ImageDigest, a.RequiredApprovals, a.Status, a.RequestedBy, a.ExpiresAt)
+	created, err := scanApproval(row)
+	if errors.Is(err, store.ErrNotFound) {
+		row = p.pool.QueryRow(ctx, `SELECT `+approvalColumns+`
+			FROM environment_approval
+			WHERE spec_id=$1 AND target_environment=$2 AND status='PENDING'`, a.SpecID, a.TargetEnvironment)
+		created, err = scanApproval(row)
+	}
+	if err != nil {
+		return model.PromotionApproval{}, err
+	}
+	if err := p.attachApprovalVotes(ctx, &created); err != nil {
+		return model.PromotionApproval{}, err
+	}
+	return created, nil
+}
+
+func (p *Postgres) GetPromotionApproval(ctx context.Context, spaceID, projectID, approvalID uuid.UUID) (model.PromotionApproval, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+approvalColumns+`
+		FROM environment_approval WHERE space_id=$1 AND project_id=$2 AND id=$3`,
+		spaceID, projectID, approvalID)
+	a, err := scanApproval(row)
+	if err != nil {
+		return model.PromotionApproval{}, err
+	}
+	if err := p.attachApprovalVotes(ctx, &a); err != nil {
+		return model.PromotionApproval{}, err
+	}
+	return a, nil
+}
+
+func (p *Postgres) ListPromotionApprovals(ctx context.Context, spaceID, projectID uuid.UUID, status string, limit int) ([]model.PromotionApproval, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT `+approvalColumns+`
+		FROM environment_approval
+		WHERE space_id=$1 AND project_id=$2 AND ($3='' OR status=$3)
+		ORDER BY created_at DESC LIMIT $4`, spaceID, projectID, strings.ToUpper(strings.TrimSpace(status)), limit)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.PromotionApproval{}
+	for rows.Next() {
+		a, err := scanApproval(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if err := p.attachApprovalVotes(ctx, &out[i]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// VotePromotionApproval 记录一名审批人的决定：REJECT 立即结束；APPROVE 达到 required_approvals 后转为 APPROVED。
+func (p *Postgres) VotePromotionApproval(ctx context.Context, approvalID, userID uuid.UUID, email, displayName, decision, comment string, at time.Time) (model.PromotionApproval, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return model.PromotionApproval{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	a, err := scanApproval(tx.QueryRow(ctx, `SELECT `+approvalColumns+` FROM environment_approval WHERE id=$1 FOR UPDATE`, approvalID))
+	if err != nil {
+		return model.PromotionApproval{}, err
+	}
+	if a.Status != model.ApprovalPending {
+		return model.PromotionApproval{}, store.ErrApprovalNotPending
+	}
+	if !a.ExpiresAt.IsZero() && !a.ExpiresAt.After(at) {
+		return model.PromotionApproval{}, store.ErrApprovalNotPending
+	}
+	if a.RequestedBy != nil && *a.RequestedBy == userID {
+		return model.PromotionApproval{}, store.ErrApprovalSelfVote
+	}
+	var voted bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM environment_approval_vote WHERE approval_id=$1 AND user_id=$2)`,
+		approvalID, userID).Scan(&voted); err != nil {
+		return model.PromotionApproval{}, mapErr(err)
+	}
+	if voted {
+		return model.PromotionApproval{}, store.ErrApprovalAlreadyVoted
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO environment_approval_vote (approval_id, user_id, approver_email, approver_display_name, decision, comment, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		approvalID, userID, email, displayName, decision, comment, at); err != nil {
+		return model.PromotionApproval{}, mapErr(err)
+	}
+	status := a.Status
+	var decidedAt *time.Time
+	if decision == model.ApprovalVoteReject {
+		status = model.ApprovalRejected
+		t := at
+		decidedAt = &t
+	} else {
+		var approvals int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM environment_approval_vote WHERE approval_id=$1 AND decision='APPROVE'`, approvalID).Scan(&approvals); err != nil {
+			return model.PromotionApproval{}, mapErr(err)
+		}
+		if approvals >= a.RequiredApprovals {
+			status = model.ApprovalApproved
+			t := at
+			decidedAt = &t
+		}
+	}
+	note := a.DecisionNote
+	if strings.TrimSpace(comment) != "" {
+		note = strings.TrimSpace(comment)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE environment_approval
+		SET status=$2, decision_note=$3, decided_at=COALESCE($4, decided_at), updated_at=$5
+		WHERE id=$1`, approvalID, status, note, decidedAt, at); err != nil {
+		return model.PromotionApproval{}, mapErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.PromotionApproval{}, err
+	}
+	a.Status = status
+	a.DecisionNote = note
+	a.DecidedAt = decidedAt
+	a.UpdatedAt = at
+	if err := p.attachApprovalVotes(ctx, &a); err != nil {
+		return model.PromotionApproval{}, err
+	}
+	return a, nil
+}
+
+func (p *Postgres) CancelPromotionApproval(ctx context.Context, spaceID, projectID, approvalID uuid.UUID, note string, at time.Time) (model.PromotionApproval, error) {
+	a, err := p.GetPromotionApproval(ctx, spaceID, projectID, approvalID)
+	if err != nil {
+		return model.PromotionApproval{}, err
+	}
+	if a.Status != model.ApprovalPending {
+		return model.PromotionApproval{}, store.ErrApprovalNotPending
+	}
+	if !a.ExpiresAt.IsZero() && !a.ExpiresAt.After(at) {
+		return model.PromotionApproval{}, store.ErrApprovalNotPending
+	}
+	note = strings.TrimSpace(note)
+	if note == "" {
+		note = "发起人取消"
+	}
+	row := p.pool.QueryRow(ctx, `
+		UPDATE environment_approval
+		SET status='CANCELED', decision_note=$4, decided_at=$5, updated_at=$5
+		WHERE space_id=$1 AND project_id=$2 AND id=$3 AND status='PENDING'
+		RETURNING `+approvalColumns, spaceID, projectID, approvalID, note, at)
+	updated, err := scanApproval(row)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return model.PromotionApproval{}, store.ErrApprovalNotPending
+		}
+		return model.PromotionApproval{}, err
+	}
+	if err := p.attachApprovalVotes(ctx, &updated); err != nil {
+		return model.PromotionApproval{}, err
+	}
+	return updated, nil
+}
+
+func (p *Postgres) SetPromotionApprovalExecution(ctx context.Context, approvalID uuid.UUID, deploymentID *uuid.UUID, execError string, at time.Time) (model.PromotionApproval, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE environment_approval
+		SET deployment_id=$2, execution_error=$3, updated_at=$4
+		WHERE id=$1
+		RETURNING `+approvalColumns, approvalID, deploymentID, execError, at)
+	updated, err := scanApproval(row)
+	if err != nil {
+		return model.PromotionApproval{}, err
+	}
+	if err := p.attachApprovalVotes(ctx, &updated); err != nil {
+		return model.PromotionApproval{}, err
+	}
+	return updated, nil
+}
+
+// ExpirePromotionApprovals 原子把超时仍为 PENDING 的审批标记为 EXPIRED 并返回。
+func (p *Postgres) ExpirePromotionApprovals(ctx context.Context, now time.Time) ([]model.PromotionApproval, error) {
+	rows, err := p.pool.Query(ctx, `
+		UPDATE environment_approval
+		SET status='EXPIRED',
+			decision_note=CASE WHEN decision_note='' THEN '审批超时自动过期' ELSE decision_note END,
+			decided_at=$1, updated_at=$1
+		WHERE status='PENDING' AND expires_at <= $1
+		RETURNING `+approvalColumns, now)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.PromotionApproval{}
+	for rows.Next() {
+		a, err := scanApproval(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if err := p.attachApprovalVotes(ctx, &out[i]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// RemindPromotionApproval 人工催办：锁定审批行，校验 PENDING/未过期/冷却时间后累加次数。
+func (p *Postgres) RemindPromotionApproval(ctx context.Context, spaceID, projectID, approvalID uuid.UUID, at time.Time, cooldown time.Duration) (model.PromotionApproval, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return model.PromotionApproval{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	a, err := scanApproval(tx.QueryRow(ctx, `SELECT `+approvalColumns+`
+		FROM environment_approval WHERE space_id=$1 AND project_id=$2 AND id=$3 FOR UPDATE`,
+		spaceID, projectID, approvalID))
+	if err != nil {
+		return model.PromotionApproval{}, err
+	}
+	if a.Status != model.ApprovalPending {
+		return model.PromotionApproval{}, store.ErrApprovalNotPending
+	}
+	if !a.ExpiresAt.IsZero() && !a.ExpiresAt.After(at) {
+		return model.PromotionApproval{}, store.ErrApprovalNotPending
+	}
+	if a.LastRemindedAt != nil && at.Sub(*a.LastRemindedAt) < cooldown {
+		return model.PromotionApproval{}, store.ErrApprovalRemindCool
+	}
+	updated, err := scanApproval(tx.QueryRow(ctx, `
+		UPDATE environment_approval
+		SET last_reminded_at=$2, reminder_count=reminder_count+1, updated_at=$2
+		WHERE id=$1
+		RETURNING `+approvalColumns, approvalID, at))
+	if err != nil {
+		return model.PromotionApproval{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.PromotionApproval{}, err
+	}
+	if err := p.attachApprovalVotes(ctx, &updated); err != nil {
+		return model.PromotionApproval{}, err
+	}
+	return updated, nil
+}
+
+// ClaimPromotionApprovalReminders 原子领取即将过期的待审批请求：剩余时间不超过 TTL/4 与 1 小时较小值，
+// 且已过 TTL 一半，每条请求只提醒一次；FOR UPDATE SKIP LOCKED 保证多副本不重复领取。
+func (p *Postgres) ClaimPromotionApprovalReminders(ctx context.Context, now time.Time) ([]model.PromotionApproval, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, `SELECT `+approvalColumns+`
+		FROM environment_approval
+		WHERE status='PENDING'
+		  AND expiry_reminded_at IS NULL
+		  AND expires_at > $1
+		  AND created_at + (expires_at - created_at) / 2 <= $1
+		  AND expires_at - $1 <= LEAST((expires_at - created_at) / 4, interval '1 hour')
+		FOR UPDATE SKIP LOCKED`, now)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	out := []model.PromotionApproval{}
+	ids := []uuid.UUID{}
+	for rows.Next() {
+		a, err := scanApproval(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		out = append(out, a)
+		ids = append(ids, a.ID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if len(ids) == 0 {
+		return out, nil
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE environment_approval
+		SET expiry_reminded_at=$2, updated_at=GREATEST(updated_at, $2)
+		WHERE id = ANY($1)`, ids, now); err != nil {
+		return nil, mapErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		t := now
+		out[i].ExpiryRemindedAt = &t
+		out[i].UpdatedAt = now
+		if err := p.attachApprovalVotes(ctx, &out[i]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// GetProjectByID 跨空间按 ID 查找项目，供公开 Webhook 回调定位项目。
+func (p *Postgres) GetProjectByID(ctx context.Context, projectID uuid.UUID) (model.Project, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+projectColumns+` FROM project WHERE id=$1`, projectID)
+	return scanProject(row)
+}
+
+// UpdateProjectWebhook 更新 Webhook 开关、ref 白名单与可选密钥。
+// secretEnc 为 nil 表示保留现有密文；非 nil 时覆盖（空字符串表示清除）。
+func (p *Postgres) UpdateProjectWebhook(ctx context.Context, spaceID, projectID uuid.UUID, enabled bool, refs []string, secretEnc *string) (model.Project, error) {
+	if refs == nil {
+		refs = []string{}
+	}
+	row := p.pool.QueryRow(ctx, `
+		UPDATE project
+		SET webhook_enabled=$3, webhook_refs=$4,
+			webhook_secret_enc=COALESCE($5, webhook_secret_enc), updated_at=now()
+		WHERE space_id=$1 AND id=$2
+		RETURNING `+projectColumns,
+		spaceID, projectID, enabled, refs, secretEnc)
+	return scanProject(row)
+}
+
+// MarkProjectWebhookTriggered 记录最近一次由 Webhook 成功触发的构建。
+func (p *Postgres) MarkProjectWebhookTriggered(ctx context.Context, projectID, buildID uuid.UUID, at time.Time) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE project SET webhook_last_triggered_at=$2, webhook_last_build_id=$3, updated_at=now()
+		WHERE id=$1`, projectID, at, buildID)
+	if err != nil {
+		return mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+// UpdateProjectPreview 更新项目的 PR/MR 预览环境开关与 TTL（分钟）。
+func (p *Postgres) UpdateProjectPreview(ctx context.Context, spaceID, projectID uuid.UUID, enabled bool, ttlMinutes int) (model.Project, error) {
+	if ttlMinutes < 15 {
+		ttlMinutes = 1440
+	}
+	row := p.pool.QueryRow(ctx, `
+		UPDATE project SET preview_enabled=$3, preview_ttl_minutes=$4, updated_at=now()
+		WHERE space_id=$1 AND id=$2
+		RETURNING `+projectColumns, spaceID, projectID, enabled, ttlMinutes)
+	return scanProject(row)
+}
+
+const projectPreviewColumns = `id, space_id, project_id, provider, pr_number, title, source_branch, target_branch,
+	ref, commit_sha, status, build_id, deployment_id, target_id, environment, namespace, app_name, host, url,
+	error_code, error_detail, last_event_at, expires_at, closed_at, created_at, updated_at`
+
+func scanProjectPreview(row pgx.Row) (model.ProjectPreview, error) {
+	var p model.ProjectPreview
+	err := row.Scan(&p.ID, &p.SpaceID, &p.ProjectID, &p.Provider, &p.PRNumber, &p.Title,
+		&p.SourceBranch, &p.TargetBranch, &p.Ref, &p.CommitSHA, &p.Status, &p.BuildID, &p.DeploymentID,
+		&p.TargetID, &p.Environment, &p.Namespace, &p.AppName, &p.Host, &p.URL,
+		&p.ErrorCode, &p.ErrorDetail, &p.LastEventAt, &p.ExpiresAt, &p.ClosedAt, &p.CreatedAt, &p.UpdatedAt)
+	return p, mapErr(err)
+}
+
+// UpsertProjectPreview 按 (project_id, pr_number) 创建或刷新预览记录；重开时保留旧部署 ID 以便后续清理。
+func (p *Postgres) UpsertProjectPreview(ctx context.Context, in model.ProjectPreview) (model.ProjectPreview, error) {
+	if in.ID == uuid.Nil {
+		in.ID = uuid.New()
+	}
+	if in.Status == "" {
+		in.Status = model.PreviewPending
+	}
+	if in.CreatedAt.IsZero() {
+		in.CreatedAt = in.LastEventAt
+	}
+	if in.UpdatedAt.IsZero() {
+		in.UpdatedAt = in.LastEventAt
+	}
+	row := p.pool.QueryRow(ctx, `
+		INSERT INTO project_preview (id, space_id, project_id, provider, pr_number, title, source_branch,
+			target_branch, ref, commit_sha, status, build_id, deployment_id, target_id, environment, namespace,
+			app_name, host, url, error_code, error_detail, last_event_at, expires_at, closed_at, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,NULL,$24,$25)
+		ON CONFLICT (project_id, pr_number) DO UPDATE SET
+			provider=EXCLUDED.provider, title=EXCLUDED.title, source_branch=EXCLUDED.source_branch,
+			target_branch=EXCLUDED.target_branch, ref=EXCLUDED.ref, commit_sha=EXCLUDED.commit_sha,
+			status=EXCLUDED.status, build_id=EXCLUDED.build_id,
+			deployment_id=COALESCE(EXCLUDED.deployment_id, project_preview.deployment_id),
+			target_id=EXCLUDED.target_id, environment=EXCLUDED.environment, namespace=EXCLUDED.namespace,
+			app_name=EXCLUDED.app_name, host=EXCLUDED.host, url=EXCLUDED.url,
+			error_code='', error_detail='', last_event_at=EXCLUDED.last_event_at,
+			expires_at=EXCLUDED.expires_at, closed_at=NULL, updated_at=EXCLUDED.updated_at
+		RETURNING `+projectPreviewColumns,
+		in.ID, in.SpaceID, in.ProjectID, in.Provider, in.PRNumber, in.Title, in.SourceBranch,
+		in.TargetBranch, in.Ref, in.CommitSHA, in.Status, in.BuildID, in.DeploymentID, in.TargetID,
+		in.Environment, in.Namespace, in.AppName, in.Host, in.URL, in.ErrorCode, in.ErrorDetail,
+		in.LastEventAt, in.ExpiresAt, in.CreatedAt, in.UpdatedAt)
+	return scanProjectPreview(row)
+}
+
+func (p *Postgres) GetProjectPreviewByNumber(ctx context.Context, projectID uuid.UUID, prNumber int) (model.ProjectPreview, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+projectPreviewColumns+`
+		FROM project_preview WHERE project_id=$1 AND pr_number=$2`, projectID, prNumber)
+	return scanProjectPreview(row)
+}
+
+func (p *Postgres) GetProjectPreviewByBuild(ctx context.Context, buildID uuid.UUID) (model.ProjectPreview, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+projectPreviewColumns+`
+		FROM project_preview WHERE build_id=$1 ORDER BY updated_at DESC LIMIT 1`, buildID)
+	return scanProjectPreview(row)
+}
+
+func (p *Postgres) UpdateProjectPreviewDeploy(ctx context.Context, id uuid.UUID, status string, deploymentID *uuid.UUID, url, errorCode, errorDetail string, at time.Time) (model.ProjectPreview, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE project_preview
+		SET status=$2, deployment_id=COALESCE($3, deployment_id), url=$4,
+			error_code=$5, error_detail=$6, updated_at=$7
+		WHERE id=$1
+		RETURNING `+projectPreviewColumns,
+		id, status, deploymentID, url, errorCode, errorDetail, at)
+	return scanProjectPreview(row)
+}
+
+func (p *Postgres) CloseProjectPreview(ctx context.Context, id uuid.UUID, status, errorDetail string, at time.Time) (model.ProjectPreview, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE project_preview
+		SET status=$2, error_detail=CASE WHEN $3='' THEN error_detail ELSE $3 END,
+			closed_at=$4, updated_at=$4
+		WHERE id=$1
+		RETURNING `+projectPreviewColumns, id, status, errorDetail, at)
+	return scanProjectPreview(row)
+}
+
+func (p *Postgres) ListProjectPreviews(ctx context.Context, spaceID, projectID uuid.UUID, limit int) ([]model.ProjectPreview, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	rows, err := p.pool.Query(ctx, `SELECT `+projectPreviewColumns+`
+		FROM project_preview WHERE space_id=$1 AND project_id=$2
+		ORDER BY updated_at DESC LIMIT $3`, spaceID, projectID, limit)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.ProjectPreview{}
+	for rows.Next() {
+		item, err := scanProjectPreview(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// ClaimExpiredProjectPreviews 原子把到期未关闭的预览标记为 EXPIRED，返回需要清理资源的记录。
+func (p *Postgres) ClaimExpiredProjectPreviews(ctx context.Context, now time.Time, limit int) ([]model.ProjectPreview, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, err := p.pool.Query(ctx, `
+		UPDATE project_preview
+		SET status='EXPIRED', closed_at=$1, updated_at=$1
+		WHERE id IN (
+			SELECT id FROM project_preview
+			WHERE status NOT IN ('CLOSED','EXPIRED') AND expires_at <= $1
+			ORDER BY expires_at ASC LIMIT $2
+			FOR UPDATE SKIP LOCKED
+		)
+		RETURNING `+projectPreviewColumns, now, limit)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.ProjectPreview{}
+	for rows.Next() {
+		item, err := scanProjectPreview(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
 }
 
 func (p *Postgres) GetOnboardingState(ctx context.Context, spaceID, userID uuid.UUID) (model.OnboardingState, error) {
@@ -1451,6 +2448,124 @@ func (p *Postgres) HeartbeatBuild(ctx context.Context, buildID uuid.UUID, runner
 	return cancel, nil
 }
 
+const runnerColumns = `id, version, hostname, draining, last_seen_at, created_at, updated_at,
+	token_hash, token_prefix, token_created_at, token_last_used_at, token_revoked_at`
+
+func scanRunner(row pgx.Row) (model.Runner, error) {
+	var r model.Runner
+	err := row.Scan(&r.ID, &r.Version, &r.Hostname, &r.Draining, &r.LastSeenAt, &r.CreatedAt, &r.UpdatedAt,
+		&r.TokenHash, &r.TokenPrefix, &r.TokenCreatedAt, &r.TokenLastUsedAt, &r.TokenRevokedAt)
+	if err != nil {
+		return model.Runner{}, mapErr(err)
+	}
+	r.HasToken = r.TokenHash != ""
+	return r, nil
+}
+
+// UpsertRunnerHeartbeat 首次上报时注册 Runner，后续刷新心跳并保留已有版本/主机名。
+func (p *Postgres) UpsertRunnerHeartbeat(ctx context.Context, runnerID, version, hostname string, at time.Time) (model.Runner, error) {
+	row := p.pool.QueryRow(ctx, `
+		INSERT INTO runner (id, version, hostname, last_seen_at, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $5)
+		ON CONFLICT (id) DO UPDATE SET
+			version = COALESCE(NULLIF(EXCLUDED.version, ''), runner.version),
+			hostname = COALESCE(NULLIF(EXCLUDED.hostname, ''), runner.hostname),
+			last_seen_at = EXCLUDED.last_seen_at,
+			updated_at = EXCLUDED.updated_at
+		RETURNING `+runnerColumns, runnerID, version, hostname, at, at)
+	return scanRunner(row)
+}
+
+func (p *Postgres) ListRunners(ctx context.Context) ([]model.Runner, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT r.id, r.version, r.hostname, r.draining, r.last_seen_at, r.created_at, r.updated_at,
+			r.token_hash, r.token_prefix, r.token_created_at, r.token_last_used_at, r.token_revoked_at,
+			(SELECT b.id FROM build b
+			 WHERE b.runner_id = r.id AND b.status IN ('BUILDING','PUSHING')
+			 ORDER BY b.created_at DESC LIMIT 1)
+		FROM runner r
+		ORDER BY r.last_seen_at DESC`)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.Runner{}
+	for rows.Next() {
+		var r model.Runner
+		if err := rows.Scan(&r.ID, &r.Version, &r.Hostname, &r.Draining, &r.LastSeenAt, &r.CreatedAt, &r.UpdatedAt,
+			&r.TokenHash, &r.TokenPrefix, &r.TokenCreatedAt, &r.TokenLastUsedAt, &r.TokenRevokedAt,
+			&r.ActiveBuildID); err != nil {
+			return nil, mapErr(err)
+		}
+		r.HasToken = r.TokenHash != ""
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) SetRunnerDraining(ctx context.Context, runnerID string, draining bool) (model.Runner, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE runner SET draining=$2, updated_at=now()
+		WHERE id=$1
+		RETURNING `+runnerColumns, runnerID, draining)
+	return scanRunner(row)
+}
+
+// IssueRunnerToken 为指定 Runner ID 签发或轮换独立 Token；不存在的 Runner 会先建离线占位记录。
+func (p *Postgres) IssueRunnerToken(ctx context.Context, runnerID, tokenHash, tokenPrefix string, at time.Time) (model.Runner, bool, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return model.Runner{}, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var hadToken bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runner WHERE id=$1 AND token_hash <> '')`, runnerID).Scan(&hadToken); err != nil {
+		return model.Runner{}, false, mapErr(err)
+	}
+	row := tx.QueryRow(ctx, `
+		INSERT INTO runner (id, token_hash, token_prefix, token_created_at, last_seen_at, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, to_timestamp(0), $4, $4)
+		ON CONFLICT (id) DO UPDATE SET
+			token_hash = EXCLUDED.token_hash,
+			token_prefix = EXCLUDED.token_prefix,
+			token_created_at = EXCLUDED.token_created_at,
+			token_last_used_at = NULL,
+			token_revoked_at = NULL,
+			updated_at = EXCLUDED.updated_at
+		RETURNING `+runnerColumns, runnerID, tokenHash, tokenPrefix, at)
+	updated, err := scanRunner(row)
+	if err != nil {
+		return model.Runner{}, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.Runner{}, false, err
+	}
+	return updated, hadToken, nil
+}
+
+// RevokeRunnerToken 吊销独立 Token；下次使用旧 Token 将返回 401。
+func (p *Postgres) RevokeRunnerToken(ctx context.Context, runnerID string, at time.Time) (model.Runner, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE runner
+		SET token_hash='', token_revoked_at=$2, updated_at=$2
+		WHERE id=$1 AND token_hash <> ''
+		RETURNING `+runnerColumns, runnerID, at)
+	return scanRunner(row)
+}
+
+// VerifyRunnerToken 查找未吊销的独立 Token；token_last_used_at 每分钟最多刷新一次，避免每次轮询写库。
+func (p *Postgres) VerifyRunnerToken(ctx context.Context, tokenHash string, at time.Time) (model.Runner, error) {
+	row := p.pool.QueryRow(ctx, `
+		UPDATE runner
+		SET token_last_used_at = CASE
+				WHEN token_last_used_at IS NULL OR token_last_used_at < $2::timestamptz - interval '1 minute' THEN $2
+				ELSE token_last_used_at
+			END
+		WHERE token_hash=$1 AND token_hash <> '' AND token_revoked_at IS NULL
+		RETURNING `+runnerColumns, tokenHash, at)
+	return scanRunner(row)
+}
+
 func (p *Postgres) AppendBuildLogs(ctx context.Context, buildID uuid.UUID, lines []string) error {
 	if len(lines) == 0 {
 		return nil
@@ -1587,14 +2702,14 @@ var _ store.Store = (*Postgres)(nil)
 
 const deploymentSpecColumns = `id, space_id, project_id, image_artifact_id, revision, app_spec_json,
 	app_spec_hash, evidence_json, evidence_hash, validation_json, status, ai_provider, ai_model,
-	created_by, created_at, updated_at`
+	environment_name, created_by, created_at, updated_at`
 
 func scanDeploymentSpec(row pgx.Row) (model.DeploymentSpec, error) {
 	var s model.DeploymentSpec
 	var appSpec, evidence, validation []byte
 	err := row.Scan(&s.ID, &s.SpaceID, &s.ProjectID, &s.ImageArtifactID, &s.Revision, &appSpec,
 		&s.AppSpecHash, &evidence, &s.EvidenceHash, &validation, &s.Status, &s.AIProvider, &s.AIModel,
-		&s.CreatedBy, &s.CreatedAt, &s.UpdatedAt)
+		&s.Environment, &s.CreatedBy, &s.CreatedAt, &s.UpdatedAt)
 	if err != nil {
 		return model.DeploymentSpec{}, mapErr(err)
 	}
@@ -1616,12 +2731,13 @@ func (p *Postgres) CreateDeploymentSpec(ctx context.Context, spec model.Deployme
 	}
 	row := p.pool.QueryRow(ctx, `
 		INSERT INTO deployment_spec (space_id, project_id, image_artifact_id, revision, app_spec_json,
-			app_spec_hash, evidence_json, evidence_hash, validation_json, status, ai_provider, ai_model, created_by)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+			app_spec_hash, evidence_json, evidence_hash, validation_json, status, ai_provider, ai_model,
+			environment_name, created_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 		RETURNING `+deploymentSpecColumns,
 		spec.SpaceID, spec.ProjectID, spec.ImageArtifactID, spec.Revision, spec.AppSpecJSON,
 		spec.AppSpecHash, spec.EvidenceJSON, spec.EvidenceHash, spec.ValidationJSON, spec.Status,
-		spec.AIProvider, spec.AIModel, spec.CreatedBy)
+		spec.AIProvider, spec.AIModel, spec.Environment, spec.CreatedBy)
 	return scanDeploymentSpec(row)
 }
 
@@ -1669,19 +2785,19 @@ func (p *Postgres) SupersedeOpenSpecs(ctx context.Context, projectID, keepID uui
 }
 
 const deployPlanColumns = `id, space_id, spec_id, plan_hash, app_spec_hash, image_digest, target_id,
-	namespace, ingress_host, manifest_yaml, manifest_hash, diff_yaml, expires_at, used_at,
+	environment_name, namespace, ingress_host, manifest_yaml, manifest_hash, diff_yaml, expires_at, used_at,
 	invalidated_at, invalidated_reason, confirmed_by, created_at`
 
 const deployPlanColumnsQualified = `dp.id, dp.space_id, dp.spec_id, dp.plan_hash, dp.app_spec_hash,
-	dp.image_digest, dp.target_id, dp.namespace, dp.ingress_host, dp.manifest_yaml, dp.manifest_hash,
-	dp.diff_yaml, dp.expires_at, dp.used_at, dp.invalidated_at, dp.invalidated_reason,
+	dp.image_digest, dp.target_id, dp.environment_name, dp.namespace, dp.ingress_host, dp.manifest_yaml,
+	dp.manifest_hash, dp.diff_yaml, dp.expires_at, dp.used_at, dp.invalidated_at, dp.invalidated_reason,
 	dp.confirmed_by, dp.created_at`
 
 func scanDeployPlan(row pgx.Row) (model.DeployPlan, error) {
 	var p model.DeployPlan
 	err := row.Scan(&p.ID, &p.SpaceID, &p.SpecID, &p.PlanHash, &p.AppSpecHash, &p.ImageDigest, &p.TargetID,
-		&p.Namespace, &p.IngressHost, &p.ManifestYAML, &p.ManifestHash, &p.DiffYAML, &p.ExpiresAt, &p.UsedAt,
-		&p.InvalidatedAt, &p.InvalidatedReason, &p.ConfirmedBy, &p.CreatedAt)
+		&p.Environment, &p.Namespace, &p.IngressHost, &p.ManifestYAML, &p.ManifestHash, &p.DiffYAML, &p.ExpiresAt,
+		&p.UsedAt, &p.InvalidatedAt, &p.InvalidatedReason, &p.ConfirmedBy, &p.CreatedAt)
 	if err != nil {
 		return model.DeployPlan{}, mapErr(err)
 	}
@@ -1691,11 +2807,11 @@ func scanDeployPlan(row pgx.Row) (model.DeployPlan, error) {
 func (p *Postgres) CreateDeployPlan(ctx context.Context, plan model.DeployPlan) (model.DeployPlan, error) {
 	row := p.pool.QueryRow(ctx, `
 		INSERT INTO deploy_plan (space_id, spec_id, plan_hash, app_spec_hash, image_digest, target_id,
-			namespace, ingress_host, manifest_yaml, manifest_hash, diff_yaml, expires_at, confirmed_by)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+			environment_name, namespace, ingress_host, manifest_yaml, manifest_hash, diff_yaml, expires_at, confirmed_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 		RETURNING `+deployPlanColumns,
 		plan.SpaceID, plan.SpecID, plan.PlanHash, plan.AppSpecHash, plan.ImageDigest, plan.TargetID,
-		plan.Namespace, plan.IngressHost, plan.ManifestYAML, plan.ManifestHash, plan.DiffYAML,
+		plan.Environment, plan.Namespace, plan.IngressHost, plan.ManifestYAML, plan.ManifestHash, plan.DiffYAML,
 		plan.ExpiresAt, plan.ConfirmedBy)
 	return scanDeployPlan(row)
 }
@@ -1756,8 +2872,10 @@ func (p *Postgres) GetImageArtifact(ctx context.Context, artifactID uuid.UUID) (
 }
 
 func (p *Postgres) LatestSucceededBuild(ctx context.Context, projectID uuid.UUID) (model.Build, error) {
+	// PR/MR 预览构建不能成为主发布/定时发布窗口的最近成功构建。
 	row := p.pool.QueryRow(ctx, `SELECT `+buildColumns+`
 		FROM build WHERE project_id=$1 AND status='SUCCEEDED'
+		  AND NOT EXISTS (SELECT 1 FROM project_preview pp WHERE pp.build_id = build.id)
 		ORDER BY created_at DESC LIMIT 1`, projectID)
 	return scanBuild(row)
 }
@@ -1775,17 +2893,17 @@ func (p *Postgres) UseDeployPlan(ctx context.Context, planID uuid.UUID) (bool, e
 }
 
 const deploymentColumns = `id, space_id, project_id, spec_id, plan_id, plan_hash, target_id,
-	namespace, app_name, revision, image_digest, status, error_code, error_detail,
-	app_spec_json, manifest_yaml, health_result, log_ref, rollback_of, trigger_build_id, started_at,
-	finished_at, created_at, updated_at`
+	environment_name, namespace, app_name, revision, image_digest, status, error_code, error_detail,
+	app_spec_json, manifest_yaml, health_result, log_ref, rollback_of, trigger_build_id,
+	promoted_from_deployment_id, started_at, finished_at, created_at, updated_at`
 
 func scanDeployment(row pgx.Row) (model.Deployment, error) {
 	var d model.Deployment
 	var appSpec, health []byte
 	err := row.Scan(&d.ID, &d.SpaceID, &d.ProjectID, &d.SpecID, &d.PlanID, &d.PlanHash, &d.TargetID,
-		&d.Namespace, &d.AppName, &d.Revision, &d.ImageDigest, &d.Status, &d.ErrorCode, &d.ErrorDetail,
-		&appSpec, &d.ManifestYAML, &health, &d.LogRef, &d.RollbackOf, &d.TriggerBuildID, &d.StartedAt, &d.FinishedAt,
-		&d.CreatedAt, &d.UpdatedAt)
+		&d.Environment, &d.Namespace, &d.AppName, &d.Revision, &d.ImageDigest, &d.Status, &d.ErrorCode, &d.ErrorDetail,
+		&appSpec, &d.ManifestYAML, &health, &d.LogRef, &d.RollbackOf, &d.TriggerBuildID,
+		&d.PromotedFrom, &d.StartedAt, &d.FinishedAt, &d.CreatedAt, &d.UpdatedAt)
 	if err != nil {
 		return model.Deployment{}, mapErr(err)
 	}
@@ -1803,13 +2921,15 @@ func (p *Postgres) CreateDeployment(ctx context.Context, d model.Deployment) (mo
 	}
 	row := p.pool.QueryRow(ctx, `
 		INSERT INTO deployment (space_id, project_id, spec_id, plan_id, plan_hash, target_id,
-			namespace, app_name, revision, image_digest, status, error_code, error_detail,
-			app_spec_json, manifest_yaml, health_result, log_ref, rollback_of, trigger_build_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+			environment_name, namespace, app_name, revision, image_digest, status, error_code, error_detail,
+			app_spec_json, manifest_yaml, health_result, log_ref, rollback_of, trigger_build_id,
+			promoted_from_deployment_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
 		RETURNING `+deploymentColumns,
-		d.SpaceID, d.ProjectID, d.SpecID, d.PlanID, d.PlanHash, d.TargetID, d.Namespace, d.AppName,
-		d.Revision, d.ImageDigest, d.Status, d.ErrorCode, d.ErrorDetail, d.AppSpecJSON, d.ManifestYAML,
-		d.HealthResult, d.LogRef, d.RollbackOf, d.TriggerBuildID)
+		d.SpaceID, d.ProjectID, d.SpecID, d.PlanID, d.PlanHash, d.TargetID, d.Environment,
+		d.Namespace, d.AppName, d.Revision, d.ImageDigest, d.Status, d.ErrorCode, d.ErrorDetail,
+		d.AppSpecJSON, d.ManifestYAML, d.HealthResult, d.LogRef, d.RollbackOf, d.TriggerBuildID,
+		d.PromotedFrom)
 	return scanDeployment(row)
 }
 
@@ -1894,13 +3014,15 @@ func (p *Postgres) CreateDeploymentFromPlan(ctx context.Context, d model.Deploym
 
 	row := tx.QueryRow(ctx, `
 		INSERT INTO deployment (space_id, project_id, spec_id, plan_id, plan_hash, target_id,
-			namespace, app_name, revision, image_digest, status, error_code, error_detail,
-			app_spec_json, manifest_yaml, health_result, log_ref, rollback_of, trigger_build_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+			environment_name, namespace, app_name, revision, image_digest, status, error_code, error_detail,
+			app_spec_json, manifest_yaml, health_result, log_ref, rollback_of, trigger_build_id,
+			promoted_from_deployment_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
 		RETURNING `+deploymentColumns,
-		d.SpaceID, d.ProjectID, d.SpecID, d.PlanID, d.PlanHash, d.TargetID, d.Namespace, d.AppName,
-		d.Revision, d.ImageDigest, d.Status, d.ErrorCode, d.ErrorDetail, d.AppSpecJSON, d.ManifestYAML,
-		d.HealthResult, d.LogRef, d.RollbackOf, d.TriggerBuildID)
+		d.SpaceID, d.ProjectID, d.SpecID, d.PlanID, d.PlanHash, d.TargetID, d.Environment,
+		d.Namespace, d.AppName, d.Revision, d.ImageDigest, d.Status, d.ErrorCode, d.ErrorDetail,
+		d.AppSpecJSON, d.ManifestYAML, d.HealthResult, d.LogRef, d.RollbackOf, d.TriggerBuildID,
+		d.PromotedFrom)
 	created, err := scanDeployment(row)
 	if err != nil {
 		return model.Deployment{}, err
@@ -2003,6 +3125,26 @@ func (p *Postgres) LatestSuccessfulDeployment(ctx context.Context, targetID uuid
 			AND status = 'SUCCEEDED' AND revision < $4
 		ORDER BY revision DESC LIMIT 1`, targetID, namespace, appName, beforeRevision)
 	return scanDeployment(row)
+}
+
+func (p *Postgres) LatestSuccessfulDeploymentByEnvironment(ctx context.Context, projectID uuid.UUID, environment string, targetID uuid.UUID) (model.Deployment, error) {
+	row := p.pool.QueryRow(ctx, `SELECT `+deploymentColumns+`
+		FROM deployment
+		WHERE project_id = $1 AND status = 'SUCCEEDED'
+			AND (environment_name = $2 OR (environment_name = '' AND target_id = $3))
+		ORDER BY created_at DESC LIMIT 1`, projectID, environment, targetID)
+	return scanDeployment(row)
+}
+
+// ClaimAutoPromotion 原子抢占成功部署的自动晋级触发权。
+func (p *Postgres) ClaimAutoPromotion(ctx context.Context, deploymentID uuid.UUID) (bool, error) {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE deployment SET auto_promote_claimed_at = now(), updated_at = now()
+		WHERE id = $1 AND status = 'SUCCEEDED' AND auto_promote_claimed_at IS NULL`, deploymentID)
+	if err != nil {
+		return false, mapErr(err)
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 func (p *Postgres) AppendDeploymentEvent(ctx context.Context, event model.DeploymentEvent) (model.DeploymentEvent, error) {

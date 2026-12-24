@@ -105,12 +105,13 @@ groups:
 | 能力 | 多副本行为 |
 | --- | --- |
 | 会话 | 签名 Cookie 无状态，任意副本可处理；不需要粘性会话。修改 `FAST_CICD_SESSION_SECRET` 会使全部会话失效。 |
-| 登录/凭证测试/邀请限流 | **进程内**固定窗口计数，N 个副本约为 N 倍阈值，重启清零；生产建议在 Ingress/网关再叠加限流。 |
+| 登录/凭证测试/邀请限流 | PostgreSQL `rate_limit_bucket` / `login_attempt` 共享计数与锁定，跨副本阈值一致；进程内固定窗口为第一层快速拦截。数据库错误时退回本地计数；控制面每小时清理 48h 前状态。迁移 `0029_shared_rate_limit.sql`。 |
 | SSE 构建日志/部署日志 | 每次连接从数据库回放，不依赖本副本内存；断开后可用 `Last-Event-ID` 重连，不需要粘性。Ingress 读超时应大于 SSE 心跳间隔。 |
 | 自升级 reconciler | 使用 `coordination.k8s.io/v1 Lease`（`<release>-self-upgrade`）选主，只有 leader 轮询升级 Job；非 leader 每 5 秒尝试续约/接管。需要 RBAC 对 Lease 的 get/create/update。 |
 | Bootstrap | 管理员按邮箱幂等；个人空间使用固定 slug + `0012` 的 `space_one_personal_per_owner` 唯一索引，多副本同时启动只会创建一个。 |
 | 部署执行 | 每个部署由接收请求的副本执行并持有 2 分钟数据库租约（30 秒续约）；进程崩溃后租约过期，任一存活副本的 reconciliation 会标记 `DEPLOY_INTERRUPTED`。**不会自动续跑**，需用户重新部署。 |
 | 构建执行 | Runner 拉取任务，租约默认 10 分钟、每 10 秒心跳；Runner 崩溃后任务可被重新领取。 |
+| 审批过期扫描 | 每分钟扫描 `PENDING AND expires_at <= now()`，单条条件 UPDATE 原子转为 `EXPIRED`；同时用 `FOR UPDATE SKIP LOCKED` + `expiry_reminded_at` 领取即将过期的请求发一次 `approval.reminded` 提醒；多副本不会重复处理。 |
 
 滚动升级注意：
 
@@ -130,6 +131,12 @@ Runner 自带轻量探针端口（默认 `:8081`，`FAST_CICD_RUNNER_HEALTH_ADDR
 - `ClaimBuild` 领取 `QUEUED`，或重新领取 `lease_expires_at < now()` 的 `BUILDING/PUSHING`。
 - `claim_count` 记录领取次数；连续过期达到 3 次后收敛为 `FAILED`，`error_code=BUILD_LEASE_EXPIRED`，避免毒化任务无限重领。
 - 心跳返回 `cancel_requested=true` 时 Runner 取消当前构建；构建结果携带 `runner_id`，租约丢失后的旧 Runner 结果返回 409 `BUILD_LEASE_LOST`，不会覆盖新执行。
+
+Runner 注册与排空：
+
+- Runner 每次 `claim` 轮询与构建 `heartbeat`/结果上报都会刷新 `runner.last_seen_at`，首次上报自动注册并记录版本与主机名；`GET /api/v1/spaces/{sid}/runners` 返回在线状态（30 秒内有心跳为 `ONLINE`，否则 `OFFLINE`）与当前构建。
+- `PATCH /api/v1/spaces/{sid}/runners/{rid}` 设置 `draining=true/false`（需要 `runner.manage`）；排空后该 Runner 的 `claim` 直接返回 204、不再领取新任务，正在执行的构建继续心跳并完成，审计写 `runner.drain` / `runner.undrain`。控制台「设置与审计 → 执行器」提供同能力展示与操作。
+- 排空状态保存在数据库，多副本共享。Runner 认证同时支持部署级共享 Token 与平台管理员签发的单 Runner 独立 Token：控制台「设置与审计 → 执行器」可按 Runner ID 签发/轮换/吊销，明文只显示一次、数据库只存哈希与前缀；轮换或吊销后旧 Token 立即失效（下次轮询/心跳返回 401），签发/轮换/吊销写审计。独立 Token 绑定 Runner ID，`runner_id` 伪造返回 `RUNNER_IDENTITY_MISMATCH`。Helm 内置 Runner 默认继续使用共享 Token；如需单 Runner Token，可设置 `runner.id` 与 `runner.tokenSecretName` / `runner.tokenSecretKey` 引用外部 Secret。
 
 部署租约：
 

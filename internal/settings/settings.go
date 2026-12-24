@@ -59,8 +59,10 @@ const (
 	KeyDeployTimeout = "runtime.deploy_timeout"
 
 	// 数据保留：非 secret；0 表示不清理。由 fast-cicd maintenance 读取并执行。
-	KeyRetentionAuditDays    = "retention.audit_days"
-	KeyRetentionBuildLogDays = "retention.build_log_days"
+	KeyRetentionAuditDays      = "retention.audit_days"
+	KeyRetentionBuildLogDays   = "retention.build_log_days"
+	KeyRetentionApprovalDays   = "retention.approval_days"
+	KeyRetentionAutoDeployDays = "retention.auto_deploy_days"
 )
 
 // 取值来源。
@@ -338,6 +340,16 @@ var Definitions = []Definition{
 		Key: KeyRetentionBuildLogDays, Group: "retention", Label: "构建日志保留天数", Type: "number",
 		Default: "30", EnvVar: "FAST_CICD_RETENTION_BUILD_LOG_DAYS", validate: intValue(0, 3650),
 		Description: "fast-cicd maintenance 清理早于该天数的 build_log；0 表示不清理。",
+	},
+	{
+		Key: KeyRetentionApprovalDays, Group: "retention", Label: "已结束审批保留天数", Type: "number",
+		Default: "0", EnvVar: "FAST_CICD_RETENTION_APPROVAL_DAYS", validate: intValue(0, 3650),
+		Description: "fast-cicd maintenance 清理已结束（APPROVED/REJECTED/CANCELED/EXPIRED）且结束时间早于该天数的环境审批；0 表示不清理，PENDING 永不清理。",
+	},
+	{
+		Key: KeyRetentionAutoDeployDays, Group: "retention", Label: "自动发布尝试保留天数", Type: "number",
+		Default: "0", EnvVar: "FAST_CICD_RETENTION_AUTO_DEPLOY_DAYS", validate: intValue(0, 3650),
+		Description: "fast-cicd maintenance 清理早于该天数的 auto_deploy_attempt 记录；0 表示不清理，不影响构建与部署历史。",
 	},
 }
 

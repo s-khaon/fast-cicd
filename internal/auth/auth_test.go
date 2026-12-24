@@ -54,8 +54,15 @@ func TestSessionIssueAndVerify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
-	if got.UserID != "user-1" || got.ExpiresAt != 4600 {
+	if got.UserID != "user-1" || got.ExpiresAt != 4600 || got.IssuedAt != 1000 {
 		t.Fatalf("unexpected token: %+v", got)
+	}
+	// 兼容旧三段式令牌：没有 iat 字段时用 exp - ttl 推导。
+	legacyPayload := "user-1|4600|nonce"
+	legacyToken := b64(legacyPayload) + "." + b64(string(m.sign(legacyPayload)))
+	legacy, err := m.Verify(legacyToken, 1200)
+	if err != nil || legacy.IssuedAt != 1000 || legacy.ExpiresAt != 4600 {
+		t.Fatalf("legacy token = %+v err=%v", legacy, err)
 	}
 }
 

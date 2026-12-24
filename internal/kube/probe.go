@@ -10,6 +10,7 @@ import (
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -232,6 +233,31 @@ type quotaItem struct {
 	Used map[string]string `json:"used"`
 }
 
+type limitRangeItem struct {
+	Name   string                `json:"name"`
+	Limits []limitRangeLimitItem `json:"limits"`
+}
+
+type limitRangeLimitItem struct {
+	Type                 string            `json:"type"`
+	Default              map[string]string `json:"default,omitempty"`
+	DefaultRequest       map[string]string `json:"default_request,omitempty"`
+	Max                  map[string]string `json:"max,omitempty"`
+	Min                  map[string]string `json:"min,omitempty"`
+	MaxLimitRequestRatio map[string]string `json:"max_limit_request_ratio,omitempty"`
+}
+
+func resourceMap(list corev1.ResourceList) map[string]string {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(list))
+	for k, v := range list {
+		out[string(k)] = v.String()
+	}
+	return out
+}
+
 func quotaSnapshot(ctx context.Context, cs kubernetes.Interface, namespace string) (json.RawMessage, string) {
 	list, err := cs.CoreV1().ResourceQuotas(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -251,7 +277,27 @@ func quotaSnapshot(ctx context.Context, cs kubernetes.Interface, namespace strin
 		}
 		items = append(items, item)
 	}
-	raw, err := json.Marshal(map[string]any{"items": items})
+	payload := map[string]any{"items": items}
+	// LimitRange 读取是可选增强：缺少权限不影响自检通过，只不在页面展示默认限制。
+	if ranges, lrErr := cs.CoreV1().LimitRanges(namespace).List(ctx, metav1.ListOptions{}); lrErr == nil {
+		lrItems := make([]limitRangeItem, 0, len(ranges.Items))
+		for _, lr := range ranges.Items {
+			item := limitRangeItem{Name: lr.Name, Limits: make([]limitRangeLimitItem, 0, len(lr.Spec.Limits))}
+			for _, limit := range lr.Spec.Limits {
+				item.Limits = append(item.Limits, limitRangeLimitItem{
+					Type:                 string(limit.Type),
+					Default:              resourceMap(limit.Default),
+					DefaultRequest:       resourceMap(limit.DefaultRequest),
+					Max:                  resourceMap(limit.Max),
+					Min:                  resourceMap(limit.Min),
+					MaxLimitRequestRatio: resourceMap(limit.MaxLimitRequestRatio),
+				})
+			}
+			lrItems = append(lrItems, item)
+		}
+		payload["limit_ranges"] = lrItems
+	}
+	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, "序列化 ResourceQuota 失败"
 	}

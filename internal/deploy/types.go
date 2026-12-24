@@ -179,6 +179,8 @@ type Cluster interface {
 	GetPVC(ctx context.Context, namespace, claimName string) (PVCStatus, error)
 	EnsureImagePullSecret(ctx context.Context, namespace, name string, auth RegistryAuth) error
 	Apply(ctx context.Context, namespace string, manifest []byte) error
+	// DeleteManifest 删除清单中声明的资源（忽略不存在），用于 PR/MR 预览环境清理。
+	DeleteManifest(ctx context.Context, namespace string, manifest []byte) error
 	WaitRollout(ctx context.Context, namespace, appName string, timeout, poll time.Duration) (RolloutResult, error)
 	Pods(ctx context.Context, namespace, appName string) ([]PodStatus, error)
 	Logs(ctx context.Context, namespace, appName string, maxBytes int64) (string, error)

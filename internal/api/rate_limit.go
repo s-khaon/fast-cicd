@@ -16,8 +16,8 @@ import (
 	"github.com/fast-cicd/fast-cicd/internal/settings"
 )
 
-// ipRateLimiter 是进程内固定窗口限流，用于邀请创建/接受等低 QPS 写操作。
-// 多副本部署时每副本独立计数；生产仍建议在 Ingress/网关层叠加限流。
+// ipRateLimiter 是进程内固定窗口限流，作为共享限流的第一层快速拦截。
+// 支持共享存储时（PostgreSQL）同时执行跨副本计数，避免多副本阈值翻倍。
 type ipRateLimiter struct {
 	mu      sync.Mutex
 	windows map[string]rateWindow
@@ -151,11 +151,67 @@ func (s *Server) clientIP(ctx context.Context, r *http.Request) string {
 	return remote
 }
 
+// sharedRateLimitStore 由 PostgreSQL 实现，供多副本共享限流与登录失败锁定。
+// 测试 fake/m1Store 可按需实现；未实现时退回进程内计数，保持兼容。
+type sharedRateLimitStore interface {
+	IncrementRateLimitBucket(ctx context.Context, key string, window time.Duration, now time.Time) (int, error)
+	LoginLockRemaining(ctx context.Context, keys []string, now time.Time) (time.Duration, error)
+	RecordLoginFailures(ctx context.Context, keys []string, maxFailures int, window, lockout time.Duration, now time.Time) (bool, time.Duration, error)
+	ResetLoginAttempts(ctx context.Context, keys []string) error
+	PruneRateLimitState(ctx context.Context, before time.Time) error
+}
+
+// allowRateLimit 先经过本地固定窗口，再写入共享计数（若存储支持）；任一超限即拒绝。
+func (s *Server) allowRateLimit(ctx context.Context, key string, limit int, window time.Duration, now time.Time) bool {
+	if !s.limiter.allow(key, limit, window, now) {
+		return false
+	}
+	shared, ok := s.store.(sharedRateLimitStore)
+	if !ok {
+		return true
+	}
+	count, err := shared.IncrementRateLimitBucket(ctx, key, window, now)
+	if err != nil {
+		if s.log != nil {
+			s.log.Warn("distributed rate limit failed; fallback to local", "scope", key, "error", err)
+		}
+		return true
+	}
+	return count <= limit
+}
+
+// StartRateLimitCleanupScheduler 每小时清理一次过期的共享限流与登录失败状态。
+func (s *Server) StartRateLimitCleanupScheduler(ctx context.Context) {
+	shared, ok := s.store.(sharedRateLimitStore)
+	if !ok {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.pruneRateLimitState(ctx, shared)
+			}
+		}
+	}()
+}
+
+func (s *Server) pruneRateLimitState(ctx context.Context, shared sharedRateLimitStore) {
+	// 限流窗口最长 15 分钟、锁定最长 24h；保留 48h 足够排障且避免 key 长期累积。
+	if err := shared.PruneRateLimitState(ctx, s.now().Add(-48*time.Hour)); err != nil && s.log != nil {
+		s.log.Warn("prune rate limit state failed", "error", err)
+	}
+}
+
 func (s *Server) rateLimit(scope string, limit int, window time.Duration) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			key := scope + "|ip:" + s.clientIP(r.Context(), r)
-			if !s.limiter.allow(key, limit, window, s.now()) {
+			if !s.allowRateLimit(r.Context(), key, limit, window, s.now()) {
 				writeRateLimited(w, r, window)
 				return
 			}
@@ -172,7 +228,14 @@ func (s *Server) rateLimitActor(scope string, limit int, window time.Duration) f
 			if user := userFrom(r.Context()); user != nil {
 				keys = append(keys, scope+"|user:"+user.ID.String())
 			}
-			if !s.limiter.allowAll(keys, limit, window, s.now()) {
+			allowed := true
+			for _, key := range keys {
+				if !s.allowRateLimit(r.Context(), key, limit, window, s.now()) {
+					allowed = false
+					break
+				}
+			}
+			if !allowed {
 				writeRateLimited(w, r, window)
 				return
 			}
@@ -309,5 +372,57 @@ func (l *loginLimiter) reset(keys []string) {
 	defer l.mu.Unlock()
 	for _, key := range keys {
 		delete(l.entries, key)
+	}
+}
+
+// loginLockRemaining 合并本地与共享存储的最长锁定时间，返回需要等待的时长。
+func (s *Server) loginLockRemaining(ctx context.Context, keys []string, now time.Time) time.Duration {
+	wait := s.loginLimiter.lockRemaining(keys, now)
+	shared, ok := s.store.(sharedRateLimitStore)
+	if !ok {
+		return wait
+	}
+	remoteWait, err := shared.LoginLockRemaining(ctx, keys, now)
+	if err != nil {
+		if s.log != nil {
+			s.log.Warn("shared login lock check failed; fallback to local", "error", err)
+		}
+		return wait
+	}
+	if remoteWait > wait {
+		wait = remoteWait
+	}
+	return wait
+}
+
+// recordLoginFailure 合并本地与共享失败计数；任一存储触发锁定即视为锁定。
+func (s *Server) recordLoginFailure(ctx context.Context, keys []string, policy loginPolicy, now time.Time) (bool, time.Duration) {
+	locked, lockFor := s.loginLimiter.recordFailure(keys, policy, now)
+	shared, ok := s.store.(sharedRateLimitStore)
+	if !ok {
+		return locked, lockFor
+	}
+	sharedLocked, sharedFor, err := shared.RecordLoginFailures(ctx, keys, policy.maxFailures, policy.window, policy.lockout, now)
+	if err != nil {
+		if s.log != nil {
+			s.log.Warn("shared login failure record failed; fallback to local", "error", err)
+		}
+		return locked, lockFor
+	}
+	if sharedFor > lockFor {
+		lockFor = sharedFor
+	}
+	return locked || sharedLocked, lockFor
+}
+
+// resetLoginAttempts 登录成功后同时清除本地与共享失败计数。
+func (s *Server) resetLoginAttempts(ctx context.Context, keys []string) {
+	s.loginLimiter.reset(keys)
+	shared, ok := s.store.(sharedRateLimitStore)
+	if !ok {
+		return
+	}
+	if err := shared.ResetLoginAttempts(ctx, keys); err != nil && s.log != nil {
+		s.log.Warn("shared login reset failed", "error", err)
 	}
 }

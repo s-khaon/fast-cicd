@@ -18,7 +18,7 @@ import (
 )
 
 var (
-	version = "0.1.25"
+	version = "0.1.40"
 	commit  = "dev"
 )
 
@@ -35,6 +35,7 @@ func main() {
 		ControlPlaneURL:   strings.TrimSpace(os.Getenv("FAST_CICD_CONTROL_PLANE_URL")),
 		Token:             os.Getenv("FAST_CICD_RUNNER_TOKEN"),
 		RunnerID:          runnerID(),
+		Version:           version,
 		WorkDir:           strings.TrimSpace(os.Getenv("FAST_CICD_RUNNER_WORKDIR")),
 		BuildkitdBin:      envOr("FAST_CICD_BUILDKITD_BIN", "buildkitd"),
 		BuildctlBin:       envOr("FAST_CICD_BUILDCTL_BIN", "buildctl"),

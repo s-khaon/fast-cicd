@@ -37,7 +37,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	policy := s.loginPolicy(ctx)
 	// IP 与邮箱双维度独立计数：任一维度锁定即拒绝。
 	keys := []string{"email:" + email, "ip:" + s.clientIP(ctx, r)}
-	if wait := s.loginLimiter.lockRemaining(keys, s.now()); wait > 0 {
+	if wait := s.loginLockRemaining(ctx, keys, s.now()); wait > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(wait)))
 		writeError(w, r, http.StatusTooManyRequests, CodeRateLimited, "登录尝试过于频繁，请稍后再试")
 		return
@@ -65,13 +65,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if user.Status != "ACTIVE" {
 		// 先校验密码再判断状态，避免用 403 ACCOUNT_DISABLED 枚举邮箱是否存在。
-		s.loginLimiter.reset(keys)
+		s.resetLoginAttempts(ctx, keys)
 		s.auditAs(r, &user.ID, nil, "auth.login", "user", user.ID.String(), "DENIED")
 		writeError(w, r, http.StatusForbidden, CodeAccountDisabled, "账号已禁用")
 		return
 	}
 
-	s.loginLimiter.reset(keys)
+	s.resetLoginAttempts(ctx, keys)
 	s.setSessionCookie(w, user.ID.String())
 	s.auditAs(r, &user.ID, nil, "auth.login", "user", user.ID.String(), "SUCCESS")
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -82,7 +82,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 // loginFailure 统一处理未知邮箱与密码错误：同样的 401 文案、同样的审计与计数。
 func (s *Server) loginFailure(w http.ResponseWriter, r *http.Request, keys []string, policy loginPolicy, userID *uuid.UUID) {
-	locked, lockFor := s.loginLimiter.recordFailure(keys, policy, s.now())
+	locked, lockFor := s.recordLoginFailure(r.Context(), keys, policy, s.now())
 	if userID != nil {
 		s.auditAs(r, userID, nil, "auth.login", "user", userID.String(), "FAILURE")
 	} else {
@@ -131,6 +131,65 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	})
 	s.audit(r, nil, "auth.logout", "user", "", "SUCCESS")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
+}
+
+type changePasswordRequest struct {
+	CurrentPassword string `json:"current_password"`
+	NewPassword     string `json:"new_password"`
+}
+
+// handleChangePassword 校验当前密码并更新密码；修改成功后旧会话全部失效，当前会话重新签发。
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	user := userFrom(r.Context())
+	var req changePasswordRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.CurrentPassword == "" || req.NewPassword == "" {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "当前密码与新密码不能为空")
+		return
+	}
+	if len(req.NewPassword) < 8 {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "新密码至少需要 8 个字符")
+		return
+	}
+	if len(req.NewPassword) > 256 {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "新密码不能超过 256 个字符")
+		return
+	}
+	if req.NewPassword == req.CurrentPassword {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "新密码不能与当前密码相同")
+		return
+	}
+	ok, err := auth.VerifyPassword(user.PasswordHash, req.CurrentPassword)
+	if err != nil {
+		s.log.Error("password hash invalid", "user_id", user.ID, "error", err)
+		writeError(w, r, http.StatusInternalServerError, CodeInternal, "内部错误")
+		return
+	}
+	if !ok {
+		s.audit(r, nil, "auth.password_change", "user", user.ID.String(), "FAILURE")
+		writeError(w, r, http.StatusBadRequest, CodeInvalidCurrentPassword, "当前密码不正确")
+		return
+	}
+	hash, err := auth.HashPassword(req.NewPassword)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, err.Error())
+		return
+	}
+	changedAt := s.now()
+	updated, err := s.store.UpdateUserPassword(r.Context(), user.ID, hash, changedAt)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	s.setSessionCookie(w, user.ID.String())
+	s.audit(r, nil, "auth.password_change", "user", user.ID.String(), "SUCCESS")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":     "changed",
+		"user":       updated,
+		"expires_at": s.now().Add(s.cfg.SessionTTL).UTC(),
+	})
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {

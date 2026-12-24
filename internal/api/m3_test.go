@@ -147,6 +147,37 @@ func (m *m2Store) LatestSuccessfulDeployment(_ context.Context, targetID uuid.UU
 	return best, nil
 }
 
+func (m *m2Store) LatestSuccessfulDeploymentByEnvironment(_ context.Context, projectID uuid.UUID, environment string, targetID uuid.UUID) (model.Deployment, error) {
+	var best model.Deployment
+	found := false
+	for _, d := range m.deployments {
+		if d.ProjectID != projectID || d.Status != model.DeploySucceeded {
+			continue
+		}
+		match := d.Environment == environment || (d.Environment == "" && d.TargetID == targetID)
+		if !match {
+			continue
+		}
+		if !found || d.CreatedAt.After(best.CreatedAt) {
+			best = d
+			found = true
+		}
+	}
+	if !found {
+		return model.Deployment{}, store.ErrNotFound
+	}
+	return best, nil
+}
+
+func (m *m2Store) ClaimAutoPromotion(_ context.Context, deploymentID uuid.UUID) (bool, error) {
+	d, ok := m.deployments[deploymentID]
+	if !ok || d.Status != model.DeploySucceeded || m.autoPromoteClaimed[deploymentID] {
+		return false, nil
+	}
+	m.autoPromoteClaimed[deploymentID] = true
+	return true, nil
+}
+
 func (m *m2Store) AppendDeploymentEvent(_ context.Context, event model.DeploymentEvent) (model.DeploymentEvent, error) {
 	m.eventSeq++
 	event.ID = m.eventSeq

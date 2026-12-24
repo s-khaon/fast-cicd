@@ -37,8 +37,8 @@
 | target | `target.read` / `target.create` / `target.update` / `target.delete` / `target.test` | `target.test` 为权限自检与 namespace 读取 |
 | project | `project.read` / `project.create` / `project.update` / `project.delete` / `project.build` | `project.build` 用于生成部署信息 |
 | build | `build.read` / `build.trigger` / `build.cancel` | |
-| deployment | `deployment.read` / `deployment.create` / `deployment.confirm` / `deployment.rollback` | |
-| runner | `runner.read` / `runner.manage` | 当前后端尚未提供 runner 注册/心跳 API，管理按钮为未开放 |
+| deployment | `deployment.read` / `deployment.create` / `deployment.confirm` / `deployment.rollback` / `deployment.approve` | `deployment.approve` 用于审批受保护环境的部署/晋级请求（不能审批自己发起的请求） |
+| runner | `runner.read` / `runner.manage` | 查看 Runner 心跳/当前构建；排空/恢复领取（`GET/PATCH /spaces/{sid}/runners`） |
 | audit | `audit.read` | 审计事件只读 |
 
 owner 系统角色始终 bypass 权限集合（但仍不能绕过私有凭证“仅创建者”的资源级规则）。
@@ -52,6 +52,7 @@ owner 系统角色始终 bypass 权限集合（但仍不能绕过私有凭证“
 | 查看空间、项目、构建、部署、target、凭证元数据、成员、角色 | ✓ | ✓ | ✓ | ✓ |
 | 查看审计 | ✓ | ✓ | — | ✓（只读） |
 | 创建/修改项目、触发/取消构建、生成/确认部署、回滚 | ✓ | ✓ | ✓ | — |
+| 审批受保护环境的部署/晋级（不能审批自己的请求） | ✓ | ✓ | — | — |
 | 创建/测试/更新/删除自己的 private 凭证 | ✓ | ✓ | ✓ | — |
 | 创建/测试/更新/删除 shared 凭证 | ✓ | ✓ | — | — |
 | 使用 shared 凭证（项目/构建/部署） | ✓ | ✓ | ✓ | — |
@@ -61,6 +62,7 @@ owner 系统角色始终 bypass 权限集合（但仍不能绕过私有凭证“
 | 空间设置修改 | ✓ | — | — | — |
 | 空间转让、删除空间 | ✓ | — | — | — |
 | 平台系统配置/升级 | 平台管理员（独立） | 平台管理员 | 平台管理员 | 平台管理员 |
+| 平台管理员用户治理（列表/重置密码/禁用启用） | 平台管理员 | 平台管理员 | 平台管理员 | 平台管理员 |
 
 约束：
 
@@ -71,8 +73,8 @@ owner 系统角色始终 bypass 权限集合（但仍不能绕过私有凭证“
 
 ## 4. 资源级规则（不因角色放宽）
 
-- private 凭证：只有 `owner_user_id == 当前用户` 可读、可用、可测试、可更新、可撤销；空间 owner 也不能查看他人 private 凭证。
-- shared 凭证：具备 `credential.read` 的角色可看到元数据；只有具备 `*_shared` 权限的角色可测试/更新/撤销；具备 `credential.use` 的角色可在项目与构建中引用。
+- private 凭证：只有 `owner_user_id == 当前用户` 可读、可用、可测试、可更新、可撤销；空间 owner 也不能查看他人 private 凭证；引用关系接口对他人 private 返回 404。
+- shared 凭证：具备 `credential.read` 的角色可看到元数据与引用关系；只有具备 `*_shared` 权限的角色可测试/更新/撤销；具备 `credential.use` 的角色可在项目与构建中引用。撤销被 target/项目引用的凭证需要显式 `force=true`，否则返回 `409 CREDENTIAL_IN_USE`。
 - 明文：所有 API 只返回指纹与元数据；`PayloadEnc` 标记为 `json:"-"`，日志不记录 payload。
 - 非空间成员访问 `/spaces/{sid}/...` 返回 404；空间成员权限不足返回 403。
 - 私有凭证直连他人 ID 返回 404，不返回 403，避免泄露存在性。
@@ -107,6 +109,10 @@ owner 系统角色始终 bypass 权限集合（但仍不能绕过私有凭证“
 | POST | `/builds/{bid}/cancel` | `build.cancel` |
 | GET/PATCH/POST | `/specs/{id}`、`/specs/{id}/confirm` | `deployment.read` / `deployment.create` / `deployment.confirm` |
 | GET/POST | `/plans/{hash}`、`/plans/{hash}/deploy` | `deployment.read` / `deployment.create` |
+| GET | `/spaces/{sid}/projects/{pid}/approvals` | `deployment.read` |
+| POST | `/spaces/{sid}/projects/{pid}/approvals/{aid}/approve`、`/reject` | `deployment.approve` |
+| POST | `/spaces/{sid}/projects/{pid}/approvals/{aid}/cancel` | `deployment.create` |
+| POST | `/spaces/{sid}/projects/{pid}/approvals/{aid}/execute` | `deployment.confirm` |
 | GET/POST | `/deployments/{id}`、`/rollback` | `deployment.read` / `deployment.rollback` |
 | GET | `/self/*`、`/system/settings*` | `is_platform_admin`（与空间角色无关） |
 

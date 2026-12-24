@@ -36,6 +36,8 @@ type generateSpecRequest struct {
 	ArtifactID  string `json:"artifact_id"`
 	AIProvider  string `json:"ai_provider"`
 	IngressHost string `json:"ingress_host"`
+	// Environment 选择项目已配置的部署环境；为空时保持旧行为，使用项目绑定 target。
+	Environment string `json:"environment"`
 	// SyncCluster 控制是否读取目标集群中当前已部署的资源；nil 表示默认开启。
 	SyncCluster *bool `json:"sync_cluster"`
 }
@@ -83,8 +85,12 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 		s.writeSpecError(w, r, err)
 		return
 	}
-	target, hasTarget, err := s.projectTarget(r.Context(), project)
+	target, hasTarget, environment, err := s.resolveProjectTarget(r.Context(), project, req.Environment)
 	if err != nil {
+		if errors.Is(err, errEnvironmentNotFound) {
+			writeError(w, r, http.StatusNotFound, CodeNotFound, "环境不存在或绑定的 target 已删除")
+			return
+		}
 		s.writeStoreError(w, r, err)
 		return
 	}
@@ -100,7 +106,7 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 	}
 	live := s.readLiveStateForSpec(r.Context(), project, target, hasTarget, req.SyncCluster)
 	gen, err := s.generateSpec(r.Context(), project, build, artifact, files, target, hasTarget,
-		req.IngressHost, req.AIProvider, userFrom(r.Context()).ID, live)
+		req.IngressHost, req.AIProvider, environment, userFrom(r.Context()).ID, live)
 	if err != nil {
 		s.writeSpecError(w, r, err)
 		return
@@ -118,6 +124,7 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 		"evidence":     gen.Evidence,
 		"fill_rate":    gen.Validation.FillRate,
 		"cluster_sync": gen.Evidence.ClusterSync,
+		"environment":  environment,
 		"ai": map[string]any{
 			"mode":           aiMode,
 			"provider":       gen.Evidence.Provider,
@@ -180,7 +187,7 @@ func clusterReadErrorMessage(err error) string {
 // 手动生成与「构建成功后自动发布」共用同一实现，保证两条路径产出的 spec 一致。
 // actor 为 uuid.Nil 表示系统触发（无登录用户）。
 func (s *Server) generateSpec(ctx context.Context, project model.Project, build model.Build, artifact model.ImageArtifact,
-	files map[string][]byte, target model.Target, hasTarget bool, ingressHost, aiChoice string, actor uuid.UUID, live *appspec.LiveState) (specGeneration, error) {
+	files map[string][]byte, target model.Target, hasTarget bool, ingressHost, aiChoice, environment string, actor uuid.UUID, live *appspec.LiveState) (specGeneration, error) {
 	baseDomain := ""
 	namespace := ""
 	quota := map[string]string{}
@@ -301,14 +308,18 @@ func (s *Server) generateSpec(ctx context.Context, project model.Project, build 
 		Status:          validation.Status,
 		AIProvider:      evidence.Provider,
 		AIModel:         evidence.Model,
+		Environment:     environment,
 		CreatedBy:       createdBy,
 	})
 	if err != nil {
 		return specGeneration{}, err
 	}
-	if superseded, err := s.store.SupersedeOpenSpecs(ctx, project.ID, created.ID); err == nil {
-		for _, oldID := range superseded {
-			_, _ = s.store.InvalidateOpenPlansForSpec(ctx, oldID, "superseded_by_new_spec")
+	// 预览环境 spec 独立于主发布流程，不能 supersede 主流程的待确认 spec。
+	if !strings.HasPrefix(environment, "preview-pr-") {
+		if superseded, err := s.store.SupersedeOpenSpecs(ctx, project.ID, created.ID); err == nil {
+			for _, oldID := range superseded {
+				_, _ = s.store.InvalidateOpenPlansForSpec(ctx, oldID, "superseded_by_new_spec")
+			}
 		}
 	}
 	return specGeneration{
@@ -613,7 +624,7 @@ func (s *Server) handlePatchSpec(w http.ResponseWriter, r *http.Request) {
 	newRaw, _ := json.Marshal(newSpec)
 	allowedDigests, quota, existingHosts, err := s.validationContext(r.Context(), project, spec)
 	if err != nil {
-		s.writeStoreError(w, r, err)
+		s.writeEnvironmentAwareStoreError(w, r, err)
 		return
 	}
 	validation := appspec.Validate(appspec.ValidationInput{
@@ -699,8 +710,12 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 			"spec 尚未通过校验或已确认，不能生成 DeployPlan", details...)
 		return
 	}
-	target, hasTarget, err := s.projectTarget(r.Context(), project)
+	target, hasTarget, _, err := s.resolveProjectTarget(r.Context(), project, spec.Environment)
 	if err != nil {
+		if errors.Is(err, errEnvironmentNotFound) {
+			writeError(w, r, http.StatusNotFound, CodeNotFound, "环境不存在或绑定的 target 已删除")
+			return
+		}
 		s.writeStoreError(w, r, err)
 		return
 	}
@@ -733,7 +748,7 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 	}
 	allowedDigests, quota, existingHosts, err := s.validationContext(r.Context(), project, spec)
 	if err != nil {
-		s.writeStoreError(w, r, err)
+		s.writeEnvironmentAwareStoreError(w, r, err)
 		return
 	}
 	var evidence appspec.Evidence
@@ -833,6 +848,7 @@ func (s *Server) planForSpec(ctx context.Context, actor uuid.UUID, spec model.De
 		AppSpecHash:  spec.AppSpecHash,
 		ImageDigest:  current.Image.Digest,
 		TargetID:     target.ID,
+		Environment:  spec.Environment,
 		Namespace:    namespace,
 		IngressHost:  current.Ingress.Host,
 		ManifestYAML: string(manifest),
@@ -977,8 +993,11 @@ func (s *Server) validationContext(ctx context.Context, project model.Project, s
 	if err != nil {
 		digests = []string{artifact.Digest}
 	}
-	target, hasTarget, err := s.projectTarget(ctx, project)
+	target, hasTarget, _, err := s.resolveProjectTarget(ctx, project, spec.Environment)
 	if err != nil {
+		if errors.Is(err, errEnvironmentNotFound) {
+			return nil, nil, nil, err
+		}
 		return nil, nil, nil, err
 	}
 	quota := map[string]string{}
@@ -1018,26 +1037,49 @@ func issueDetails(issues []appspec.Issue) []string {
 	return out
 }
 
-// normalizeQuota 把 target.quota_snapshot 归一化为资源名 -> 值。
+// normalizeQuota 把 target.quota_snapshot 归一化为资源名 -> hard 值。
+// 兼容新格式 {"items":[{"name":...,"hard":{...},"used":{...}}]}（多 ResourceQuota 汇总 hard）
+// 以及旧格式 {"hard":{...}} / 扁平 map。
 func normalizeQuota(raw json.RawMessage) map[string]string {
 	out := map[string]string{}
 	if len(raw) == 0 {
 		return out
 	}
-	var parsed map[string]any
+	merge := func(values map[string]any) {
+		for key, value := range values {
+			switch v := value.(type) {
+			case string:
+				out[key] = v
+			case float64:
+				out[key] = strconv.FormatFloat(v, 'f', -1, 64)
+			}
+		}
+	}
+	var parsed map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return out
 	}
-	if hard, ok := parsed["hard"].(map[string]any); ok {
-		parsed = hard
-	}
-	for key, value := range parsed {
-		switch v := value.(type) {
-		case string:
-			out[key] = v
-		case float64:
-			out[key] = strconv.FormatFloat(v, 'f', -1, 64)
+	if itemsRaw, ok := parsed["items"]; ok {
+		var items []struct {
+			Hard map[string]any `json:"hard"`
 		}
+		if err := json.Unmarshal(itemsRaw, &items); err == nil {
+			for _, item := range items {
+				merge(item.Hard)
+			}
+			return out
+		}
+	}
+	if hardRaw, ok := parsed["hard"]; ok {
+		var hard map[string]any
+		if err := json.Unmarshal(hardRaw, &hard); err == nil {
+			merge(hard)
+			return out
+		}
+	}
+	var flat map[string]any
+	if err := json.Unmarshal(raw, &flat); err == nil {
+		merge(flat)
 	}
 	return out
 }

@@ -100,16 +100,32 @@ func buildTags(ref, commit string) []string {
 func (s *Server) handleRunnerClaim(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		RunnerID string `json:"runner_id"`
+		Version  string `json:"version"`
+		Hostname string `json:"hostname"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	runnerID := strings.TrimSpace(req.RunnerID)
-	if runnerID == "" {
-		runnerID = strings.TrimSpace(r.Header.Get("X-Runner-Id"))
+	runnerID, ok := resolveRunnerID(w, r, req.RunnerID)
+	if !ok {
+		return
 	}
 	if runnerID == "" {
 		runnerID = "runner"
+	}
+	if len(runnerID) > 128 {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "runner_id 不能超过 128 个字符")
+		return
+	}
+	runner, err := s.store.UpsertRunnerHeartbeat(r.Context(), runnerID, cleanRunnerMeta(req.Version, 64), cleanRunnerMeta(req.Hostname, 255), s.now())
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	// 排空（draining）只阻止领取新任务；正在执行的构建继续由原 Runner 心跳完成。
+	if runner.Draining {
+		w.WriteHeader(http.StatusNoContent)
+		return
 	}
 	build, claimed, err := s.store.ClaimBuild(r.Context(), runnerID, s.runnerLease)
 	if err != nil {
@@ -405,12 +421,21 @@ func (s *Server) handleRunnerHeartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		RunnerID string `json:"runner_id"`
+		Version  string `json:"version"`
+		Hostname string `json:"hostname"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if req.RunnerID == "" {
-		req.RunnerID = r.Header.Get("X-Runner-Id")
+	runnerID, ok := resolveRunnerID(w, r, req.RunnerID)
+	if !ok {
+		return
+	}
+	req.RunnerID = runnerID
+	if strings.TrimSpace(req.RunnerID) != "" {
+		if _, err := s.store.UpsertRunnerHeartbeat(r.Context(), strings.TrimSpace(req.RunnerID), cleanRunnerMeta(req.Version, 64), cleanRunnerMeta(req.Hostname, 255), s.now()); err != nil && s.log != nil {
+			s.log.Warn("runner heartbeat update failed", "runner_id", req.RunnerID, "error", err)
+		}
 	}
 	cancel, err := s.store.HeartbeatBuild(r.Context(), bid, req.RunnerID, s.runnerLease)
 	if err != nil {
@@ -478,10 +503,20 @@ func (s *Server) handleRunnerResult(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	runnerID, ok := resolveRunnerID(w, r, req.RunnerID)
+	if !ok {
+		return
+	}
+	req.RunnerID = runnerID
 	build, err := s.store.GetBuild(r.Context(), bid)
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
+	}
+	if strings.TrimSpace(req.RunnerID) != "" {
+		if _, err := s.store.UpsertRunnerHeartbeat(r.Context(), strings.TrimSpace(req.RunnerID), "", "", s.now()); err != nil && s.log != nil {
+			s.log.Warn("runner heartbeat update failed", "runner_id", req.RunnerID, "error", err)
+		}
 	}
 	if isTerminalBuild(build.Status) {
 		writeJSON(w, http.StatusOK, build)
@@ -564,8 +599,9 @@ func (s *Server) handleRunnerResult(w http.ResponseWriter, r *http.Request) {
 		}
 		s.recordTransition(r.Context(), build.SpaceID, build, build.Status, updated.Status)
 		s.auditAs(r, nil, &build.SpaceID, "build.finish", "build", build.ID.String(), "SUCCESS")
-		// 构建成功后按项目配置自动发布（默认关闭）；不阻塞 Runner 上报。
+		// 构建成功后按项目配置自动发布（默认关闭）；PR/MR 预览构建走独立部署路径。
 		s.maybeAutoDeploy(r.Context(), updated, artifacts)
+		s.maybeDeployPreview(r.Context(), updated, artifacts)
 		// 构建结果通知：订阅了 build.succeeded 的渠道异步收到推送。
 		s.notifyBuildResult(r.Context(), updated, artifacts)
 

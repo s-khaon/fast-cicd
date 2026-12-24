@@ -427,7 +427,9 @@ EMAIL=admin@example.com PASSWORD='<初始密码>' \
 
 ## 8. 保留期与审计导出
 
-- 系统配置新增 `retention.audit_days`（默认 `365`）与 `retention.build_log_days`（默认 `30`），`0` 表示不清理。
+- 系统配置提供 `retention.audit_days`（默认 `365`）、`retention.build_log_days`（默认 `30`）、
+  `retention.approval_days`（默认 `0`，清理已结束审批，`PENDING` 永不清理）与
+  `retention.auto_deploy_days`（默认 `0`，清理自动发布尝试记录），`0` 表示不清理。
   只有平台管理员可在「系统配置 → 数据保留」修改。
 - 清理命令（可作为 Job 或 `kubectl exec` 执行）：
 

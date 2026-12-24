@@ -35,7 +35,7 @@ import (
 )
 
 var (
-	version = "0.1.25"
+	version = "0.1.40"
 	commit  = "dev"
 )
 
@@ -154,10 +154,12 @@ type maintenanceStage struct {
 }
 
 type maintenanceReport struct {
-	DryRun   bool             `json:"dry_run"`
-	Actor    string           `json:"actor"`
-	Audit    maintenanceStage `json:"audit"`
-	BuildLog maintenanceStage `json:"build_log"`
+	DryRun     bool             `json:"dry_run"`
+	Actor      string           `json:"actor"`
+	Audit      maintenanceStage `json:"audit"`
+	BuildLog   maintenanceStage `json:"build_log"`
+	Approval   maintenanceStage `json:"approval"`
+	AutoDeploy maintenanceStage `json:"auto_deploy_attempt"`
 }
 
 type retentionPurgeDetail struct {
@@ -169,13 +171,15 @@ type retentionPurgeDetail struct {
 	Actor   string `json:"actor"`
 }
 
-// runMaintenance 按系统配置的保留期清理 audit_event 与 build_log。
+// runMaintenance 按系统配置的保留期清理 audit_event、build_log、已结束审批与自动发布尝试记录。
 // 审计清理在删除的同一事务内写入审计留痕；0 天表示不清理。
 func runMaintenance(args []string) error {
 	fs := flag.NewFlagSet("maintenance", flag.ContinueOnError)
 	dbURL := fs.String("database-url", os.Getenv("FAST_CICD_DATABASE_URL"), "数据库连接串")
 	auditDays := fs.Int("audit-days", -1, "覆盖 retention.audit_days；0 表示不清理")
 	buildLogDays := fs.Int("build-log-days", -1, "覆盖 retention.build_log_days；0 表示不清理")
+	approvalDays := fs.Int("approval-days", -1, "覆盖 retention.approval_days；0 表示不清理")
+	autoDeployDays := fs.Int("auto-deploy-days", -1, "覆盖 retention.auto_deploy_days；0 表示不清理")
 	dryRun := fs.Bool("dry-run", false, "只统计将清理的行数，不删除")
 	actorFlag := fs.String("actor", "", "执行者标识，默认 cli:<当前系统用户>")
 	actorEmail := fs.String("actor-email", "", "可选：关联平台用户邮箱，作为审计 actor_id")
@@ -208,11 +212,29 @@ func runMaintenance(args []string) error {
 			return fmt.Errorf("读取 %s 失败: %w", settings.KeyRetentionBuildLogDays, err)
 		}
 	}
+	if *approvalDays < 0 {
+		*approvalDays, err = settingSvc.Int(ctx, settings.KeyRetentionApprovalDays)
+		if err != nil {
+			return fmt.Errorf("读取 %s 失败: %w", settings.KeyRetentionApprovalDays, err)
+		}
+	}
+	if *autoDeployDays < 0 {
+		*autoDeployDays, err = settingSvc.Int(ctx, settings.KeyRetentionAutoDeployDays)
+		if err != nil {
+			return fmt.Errorf("读取 %s 失败: %w", settings.KeyRetentionAutoDeployDays, err)
+		}
+	}
 	if err := retention.ValidateDays(*auditDays); err != nil {
 		return fmt.Errorf("审计保留期: %w", err)
 	}
 	if err := retention.ValidateDays(*buildLogDays); err != nil {
 		return fmt.Errorf("构建日志保留期: %w", err)
+	}
+	if err := retention.ValidateDays(*approvalDays); err != nil {
+		return fmt.Errorf("审批保留期: %w", err)
+	}
+	if err := retention.ValidateDays(*autoDeployDays); err != nil {
+		return fmt.Errorf("自动发布尝试保留期: %w", err)
 	}
 
 	actor := strings.TrimSpace(*actorFlag)
@@ -235,6 +257,8 @@ func runMaintenance(args []string) error {
 	now := time.Now().UTC()
 	auditCutoff, auditOn := retention.Cutoff(now, *auditDays)
 	buildCutoff, buildOn := retention.Cutoff(now, *buildLogDays)
+	approvalCutoff, approvalOn := retention.Cutoff(now, *approvalDays)
+	autoDeployCutoff, autoDeployOn := retention.Cutoff(now, *autoDeployDays)
 	report := maintenanceReport{
 		DryRun: *dryRun,
 		Actor:  actor,
@@ -242,12 +266,20 @@ func runMaintenance(args []string) error {
 		BuildLog: maintenanceStage{
 			Days: *buildLogDays,
 		},
+		Approval:   maintenanceStage{Days: *approvalDays},
+		AutoDeploy: maintenanceStage{Days: *autoDeployDays},
 	}
 	if auditOn {
 		report.Audit.Cutoff = auditCutoff.Format(time.RFC3339)
 	}
 	if buildOn {
 		report.BuildLog.Cutoff = buildCutoff.Format(time.RFC3339)
+	}
+	if approvalOn {
+		report.Approval.Cutoff = approvalCutoff.Format(time.RFC3339)
+	}
+	if autoDeployOn {
+		report.AutoDeploy.Cutoff = autoDeployCutoff.Format(time.RFC3339)
 	}
 
 	if *dryRun {
@@ -264,6 +296,20 @@ func runMaintenance(args []string) error {
 				return fmt.Errorf("统计构建日志失败: %w", err)
 			}
 			report.BuildLog.Matched = n
+		}
+		if approvalOn {
+			n, err := st.CountApprovalRequestsBefore(ctx, approvalCutoff)
+			if err != nil {
+				return fmt.Errorf("统计审批请求失败: %w", err)
+			}
+			report.Approval.Matched = n
+		}
+		if autoDeployOn {
+			n, err := st.CountAutoDeployAttemptsBefore(ctx, autoDeployCutoff)
+			if err != nil {
+				return fmt.Errorf("统计自动发布尝试失败: %w", err)
+			}
+			report.AutoDeploy.Matched = n
 		}
 		return printMaintenanceReport(report)
 	}
@@ -321,6 +367,64 @@ func runMaintenance(args []string) error {
 				Result:       "SUCCESS",
 			}); err != nil {
 				return fmt.Errorf("写入构建日志清理审计失败: %w", err)
+			}
+		}
+	}
+	if approvalOn {
+		stats, err := st.PurgeApprovalRequestsBefore(ctx, approvalCutoff)
+		if err != nil {
+			return fmt.Errorf("清理审批请求失败: %w", err)
+		}
+		report.Approval.Deleted = stats.Deleted
+		report.Approval.Oldest = optionalTime(stats.Oldest)
+		report.Approval.Newest = optionalTime(stats.Newest)
+		if stats.Deleted > 0 {
+			detail := retentionPurgeDetail{
+				Deleted: stats.Deleted,
+				Oldest:  stats.Oldest.UTC().Format(time.RFC3339),
+				Newest:  stats.Newest.UTC().Format(time.RFC3339),
+				Before:  approvalCutoff.Format(time.RFC3339),
+				Days:    *approvalDays,
+				Actor:   actor,
+			}
+			raw, _ := json.Marshal(detail)
+			if err := st.InsertAuditEvent(ctx, model.AuditEvent{
+				ActorID:      actorID,
+				Action:       "environment_approval.retention.purge",
+				ResourceType: "environment_approval",
+				ResourceID:   string(raw),
+				Result:       "SUCCESS",
+			}); err != nil {
+				return fmt.Errorf("写入审批清理审计失败: %w", err)
+			}
+		}
+	}
+	if autoDeployOn {
+		stats, err := st.PurgeAutoDeployAttemptsBefore(ctx, autoDeployCutoff)
+		if err != nil {
+			return fmt.Errorf("清理自动发布尝试失败: %w", err)
+		}
+		report.AutoDeploy.Deleted = stats.Deleted
+		report.AutoDeploy.Oldest = optionalTime(stats.Oldest)
+		report.AutoDeploy.Newest = optionalTime(stats.Newest)
+		if stats.Deleted > 0 {
+			detail := retentionPurgeDetail{
+				Deleted: stats.Deleted,
+				Oldest:  stats.Oldest.UTC().Format(time.RFC3339),
+				Newest:  stats.Newest.UTC().Format(time.RFC3339),
+				Before:  autoDeployCutoff.Format(time.RFC3339),
+				Days:    *autoDeployDays,
+				Actor:   actor,
+			}
+			raw, _ := json.Marshal(detail)
+			if err := st.InsertAuditEvent(ctx, model.AuditEvent{
+				ActorID:      actorID,
+				Action:       "auto_deploy_attempt.retention.purge",
+				ResourceType: "auto_deploy_attempt",
+				ResourceID:   string(raw),
+				Result:       "SUCCESS",
+			}); err != nil {
+				return fmt.Errorf("写入自动发布尝试清理审计失败: %w", err)
 			}
 		}
 	}
@@ -430,6 +534,9 @@ func runServe() error {
 	server.StartSelfReconciler(ctx)
 	server.StartDeploymentReconciler(ctx)
 	server.StartDeployWindowScheduler(ctx)
+	server.StartApprovalExpiryScheduler(ctx)
+	server.StartRateLimitCleanupScheduler(ctx)
+	server.StartPreviewExpiryScheduler(ctx)
 
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,

@@ -14,9 +14,11 @@ import (
 )
 
 // SessionToken 描述已校验的令牌载荷。
+// IssuedAt 优先读取 payload 中的签发时间；兼容旧的三段式令牌（exp - ttl 推导）。
 type SessionToken struct {
 	UserID    string
 	ExpiresAt int64
+	IssuedAt  int64
 }
 
 // SessionManager 签发并校验 HMAC-SHA256 会话令牌。
@@ -39,7 +41,7 @@ func NewSessionManager(secret []byte, ttlSeconds int64) (*SessionManager, error)
 // Issue 为指定用户签发令牌。
 func (m *SessionManager) Issue(userID string, nowUnix int64) string {
 	exp := nowUnix + m.ttl
-	payload := userID + "|" + strconv.FormatInt(exp, 10) + "|" + randomNonce()
+	payload := userID + "|" + strconv.FormatInt(exp, 10) + "|" + strconv.FormatInt(nowUnix, 10) + "|" + randomNonce()
 	return b64(payload) + "." + b64(string(m.sign(payload)))
 }
 
@@ -61,7 +63,7 @@ func (m *SessionManager) Verify(token string, nowUnix int64) (SessionToken, erro
 		return SessionToken{}, errors.New("会话令牌签名不匹配")
 	}
 	fields := strings.Split(payload, "|")
-	if len(fields) != 3 {
+	if len(fields) != 3 && len(fields) != 4 {
 		return SessionToken{}, errors.New("会话令牌载荷结构非法")
 	}
 	exp, err := strconv.ParseInt(fields[1], 10, 64)
@@ -71,7 +73,14 @@ func (m *SessionManager) Verify(token string, nowUnix int64) (SessionToken, erro
 	if nowUnix >= exp {
 		return SessionToken{}, errors.New("会话已过期")
 	}
-	return SessionToken{UserID: fields[0], ExpiresAt: exp}, nil
+	issuedAt := exp - m.ttl
+	if len(fields) == 4 {
+		issuedAt, err = strconv.ParseInt(fields[2], 10, 64)
+		if err != nil {
+			return SessionToken{}, errors.New("会话令牌签发时间非法")
+		}
+	}
+	return SessionToken{UserID: fields[0], ExpiresAt: exp, IssuedAt: issuedAt}, nil
 }
 
 func (m *SessionManager) sign(payload string) []byte {

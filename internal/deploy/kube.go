@@ -206,6 +206,52 @@ func (c *KubeCluster) Apply(ctx context.Context, namespace string, manifest []by
 	return nil
 }
 
+// DeleteManifest 逐个删除清单中的资源；已不存在的资源忽略，权限不足返回 RBAC_DENIED。
+func (c *KubeCluster) DeleteManifest(ctx context.Context, namespace string, manifest []byte) error {
+	if len(bytes.TrimSpace(manifest)) == 0 {
+		return nil
+	}
+	dec := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(manifest), 4096)
+	deleted := 0
+	for {
+		obj := &unstructured.Unstructured{}
+		if err := dec.Decode(obj); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return NewError(ErrApplyFailed, "解析渲染清单失败: "+err.Error())
+		}
+		if len(obj.Object) == 0 {
+			continue
+		}
+		kind := obj.GetKind()
+		gvr, ok := manifestGVR[kind]
+		if !ok {
+			return NewError(ErrApplyFailed, "清单包含不支持的资源类型 "+kind)
+		}
+		name := obj.GetName()
+		if name == "" {
+			return NewError(ErrApplyFailed, "清单缺少 metadata.name")
+		}
+		ns := obj.GetNamespace()
+		if ns == "" {
+			ns = namespace
+		}
+		if err := c.dyn.Resource(gvr).Namespace(ns).Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if apierrors.IsForbidden(err) {
+				return NewError(ErrRBACDenied, "无权删除 "+kind+" "+name)
+			}
+			return NewError(ErrApplyFailed, fmt.Sprintf("删除 %s/%s 失败", kind, name))
+		}
+		deleted++
+	}
+	_ = deleted
+	return nil
+}
+
 // WaitRollout 等待 Deployment 可用，并提前识别镜像拉取/启动失败。
 func (c *KubeCluster) WaitRollout(ctx context.Context, namespace, appName string, timeout, poll time.Duration) (RolloutResult, error) {
 	if timeout <= 0 {

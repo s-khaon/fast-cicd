@@ -30,10 +30,12 @@ type FakeCluster struct {
 	PVCs   map[string]string
 	PVCErr error
 
-	AppliedManifest string
-	AppliedCount    int
-	SecretEnsured   bool
-	PreflightCalls  int
+	AppliedManifest  string
+	AppliedCount     int
+	DeletedManifests []string
+	DeleteErr        error
+	SecretEnsured    bool
+	PreflightCalls   int
 
 	// Status 是 Inspect 返回的快照；PodLogsText / PodLogsErr 用于单个 Pod 日志接口测试。
 	Status      WorkloadStatus
@@ -118,6 +120,16 @@ func (f *FakeCluster) Apply(_ context.Context, _ string, manifest []byte) error 
 	}
 	f.AppliedCount++
 	f.AppliedManifest = string(manifest)
+	return nil
+}
+
+func (f *FakeCluster) DeleteManifest(_ context.Context, _ string, manifest []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.DeleteErr != nil {
+		return f.DeleteErr
+	}
+	f.DeletedManifests = append(f.DeletedManifests, string(manifest))
 	return nil
 }
 

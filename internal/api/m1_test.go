@@ -28,24 +28,51 @@ const testRunnerToken = "runner-token-for-tests-0123456789"
 // m1Store 在 M0 fakeStore 之上补齐 M1 需要的存储方法（内存实现）。
 type m1Store struct {
 	*fakeStore
-	spaces      map[uuid.UUID]model.Space
-	projects    map[uuid.UUID]model.Project
-	sources     map[uuid.UUID]model.SourceConnection
-	builds      map[uuid.UUID]model.Build
-	logs        map[uuid.UUID][]model.BuildLog
-	artifacts   map[uuid.UUID][]model.ImageArtifact
-	transitions []model.StateTransition
+	spaces        map[uuid.UUID]model.Space
+	projects      map[uuid.UUID]model.Project
+	sources       map[uuid.UUID]model.SourceConnection
+	builds        map[uuid.UUID]model.Build
+	logs          map[uuid.UUID][]model.BuildLog
+	artifacts     map[uuid.UUID][]model.ImageArtifact
+	runners       map[string]model.Runner
+	environments  map[uuid.UUID][]model.ProjectEnvironment
+	approvals     map[uuid.UUID]model.PromotionApproval
+	approvalVotes map[uuid.UUID][]model.PromotionApprovalVote
+	transitions   []model.StateTransition
+	rateBuckets   map[string]testRateBucket
+	loginAttempts map[string]testLoginAttempt
+	previews      map[uuid.UUID]model.ProjectPreview
+}
+
+type testRateBucket struct {
+	windowStart time.Time
+	count       int
+	updatedAt   time.Time
+}
+
+type testLoginAttempt struct {
+	windowStart time.Time
+	failures    int
+	lockedUntil time.Time
+	updatedAt   time.Time
 }
 
 func newM1Store() *m1Store {
 	return &m1Store{
-		fakeStore: newFakeStore(),
-		spaces:    map[uuid.UUID]model.Space{},
-		projects:  map[uuid.UUID]model.Project{},
-		sources:   map[uuid.UUID]model.SourceConnection{},
-		builds:    map[uuid.UUID]model.Build{},
-		logs:      map[uuid.UUID][]model.BuildLog{},
-		artifacts: map[uuid.UUID][]model.ImageArtifact{},
+		fakeStore:     newFakeStore(),
+		spaces:        map[uuid.UUID]model.Space{},
+		projects:      map[uuid.UUID]model.Project{},
+		sources:       map[uuid.UUID]model.SourceConnection{},
+		builds:        map[uuid.UUID]model.Build{},
+		logs:          map[uuid.UUID][]model.BuildLog{},
+		artifacts:     map[uuid.UUID][]model.ImageArtifact{},
+		runners:       map[string]model.Runner{},
+		environments:  map[uuid.UUID][]model.ProjectEnvironment{},
+		approvals:     map[uuid.UUID]model.PromotionApproval{},
+		approvalVotes: map[uuid.UUID][]model.PromotionApprovalVote{},
+		rateBuckets:   map[string]testRateBucket{},
+		loginAttempts: map[string]testLoginAttempt{},
+		previews:      map[uuid.UUID]model.ProjectPreview{},
 	}
 }
 
@@ -91,11 +118,189 @@ func (m *m1Store) GetProject(_ context.Context, spaceID, projectID uuid.UUID) (m
 	return p, nil
 }
 
+func (m *m1Store) GetProjectByID(_ context.Context, projectID uuid.UUID) (model.Project, error) {
+	p, ok := m.projects[projectID]
+	if !ok {
+		return model.Project{}, store.ErrNotFound
+	}
+	return p, nil
+}
+
+func (m *m1Store) UpdateProjectWebhook(_ context.Context, spaceID, projectID uuid.UUID, enabled bool, refs []string, secretEnc *string) (model.Project, error) {
+	p, ok := m.projects[projectID]
+	if !ok || p.SpaceID != spaceID {
+		return model.Project{}, store.ErrNotFound
+	}
+	p.WebhookEnabled = enabled
+	if refs == nil {
+		refs = []string{}
+	}
+	p.WebhookRefs = append([]string{}, refs...)
+	if secretEnc != nil {
+		p.WebhookSecretEnc = *secretEnc
+	}
+	p.UpdatedAt = time.Unix(1000, 0)
+	m.projects[projectID] = p
+	return p, nil
+}
+
+func (m *m1Store) MarkProjectWebhookTriggered(_ context.Context, projectID, buildID uuid.UUID, at time.Time) error {
+	p, ok := m.projects[projectID]
+	if !ok {
+		return store.ErrNotFound
+	}
+	p.WebhookLastTriggeredAt = &at
+	p.WebhookLastBuildID = &buildID
+	p.UpdatedAt = at
+	m.projects[projectID] = p
+	return nil
+}
+
 func (m *m1Store) ListProjects(_ context.Context, spaceID uuid.UUID) ([]model.Project, error) {
 	out := []model.Project{}
 	for _, p := range m.projects {
 		if p.SpaceID == spaceID {
 			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func (m *m1Store) UpdateProjectPreview(_ context.Context, spaceID, projectID uuid.UUID, enabled bool, ttlMinutes int) (model.Project, error) {
+	p, ok := m.projects[projectID]
+	if !ok || p.SpaceID != spaceID {
+		return model.Project{}, store.ErrNotFound
+	}
+	if ttlMinutes < 15 {
+		ttlMinutes = 1440
+	}
+	p.PreviewEnabled = enabled
+	p.PreviewTTLMinutes = ttlMinutes
+	p.UpdatedAt = time.Unix(1000, 0)
+	m.projects[projectID] = p
+	return p, nil
+}
+
+func (m *m1Store) UpsertProjectPreview(_ context.Context, in model.ProjectPreview) (model.ProjectPreview, error) {
+	if in.ID == uuid.Nil {
+		in.ID = uuid.New()
+	}
+	if in.Status == "" {
+		in.Status = model.PreviewPending
+	}
+	if in.LastEventAt.IsZero() {
+		in.LastEventAt = time.Unix(1000, 0)
+	}
+	if in.CreatedAt.IsZero() {
+		in.CreatedAt = in.LastEventAt
+	}
+	if in.UpdatedAt.IsZero() {
+		in.UpdatedAt = in.LastEventAt
+	}
+	for id, existing := range m.previews {
+		if existing.ProjectID == in.ProjectID && existing.PRNumber == in.PRNumber {
+			in.ID = id
+			in.CreatedAt = existing.CreatedAt
+			if in.DeploymentID == nil {
+				in.DeploymentID = existing.DeploymentID
+			}
+			in.ClosedAt = nil
+			in.ErrorCode = ""
+			in.ErrorDetail = ""
+			m.previews[id] = in
+			return in, nil
+		}
+	}
+	m.previews[in.ID] = in
+	return in, nil
+}
+
+func (m *m1Store) GetProjectPreviewByNumber(_ context.Context, projectID uuid.UUID, prNumber int) (model.ProjectPreview, error) {
+	for _, p := range m.previews {
+		if p.ProjectID == projectID && p.PRNumber == prNumber {
+			return p, nil
+		}
+	}
+	return model.ProjectPreview{}, store.ErrNotFound
+}
+
+func (m *m1Store) GetProjectPreviewByBuild(_ context.Context, buildID uuid.UUID) (model.ProjectPreview, error) {
+	var found model.ProjectPreview
+	ok := false
+	for _, p := range m.previews {
+		if p.BuildID != nil && *p.BuildID == buildID {
+			if !ok || p.UpdatedAt.After(found.UpdatedAt) {
+				found = p
+				ok = true
+			}
+		}
+	}
+	if !ok {
+		return model.ProjectPreview{}, store.ErrNotFound
+	}
+	return found, nil
+}
+
+func (m *m1Store) UpdateProjectPreviewDeploy(_ context.Context, id uuid.UUID, status string, deploymentID *uuid.UUID, url, errorCode, errorDetail string, at time.Time) (model.ProjectPreview, error) {
+	p, ok := m.previews[id]
+	if !ok {
+		return model.ProjectPreview{}, store.ErrNotFound
+	}
+	p.Status = status
+	if deploymentID != nil {
+		p.DeploymentID = deploymentID
+	}
+	p.URL = url
+	p.ErrorCode = errorCode
+	p.ErrorDetail = errorDetail
+	p.UpdatedAt = at
+	m.previews[id] = p
+	return p, nil
+}
+
+func (m *m1Store) CloseProjectPreview(_ context.Context, id uuid.UUID, status, errorDetail string, at time.Time) (model.ProjectPreview, error) {
+	p, ok := m.previews[id]
+	if !ok {
+		return model.ProjectPreview{}, store.ErrNotFound
+	}
+	p.Status = status
+	if errorDetail != "" {
+		p.ErrorDetail = errorDetail
+	}
+	p.ClosedAt = &at
+	p.UpdatedAt = at
+	m.previews[id] = p
+	return p, nil
+}
+
+func (m *m1Store) ListProjectPreviews(_ context.Context, spaceID, projectID uuid.UUID, limit int) ([]model.ProjectPreview, error) {
+	out := []model.ProjectPreview{}
+	for _, p := range m.previews {
+		if p.SpaceID == spaceID && p.ProjectID == projectID {
+			out = append(out, p)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *m1Store) ClaimExpiredProjectPreviews(_ context.Context, now time.Time, limit int) ([]model.ProjectPreview, error) {
+	out := []model.ProjectPreview{}
+	for id, p := range m.previews {
+		if p.Status == model.PreviewClosed || p.Status == model.PreviewExpired || p.ExpiresAt.After(now) {
+			continue
+		}
+		p.Status = model.PreviewExpired
+		closed := now
+		p.ClosedAt = &closed
+		p.UpdatedAt = now
+		m.previews[id] = p
+		out = append(out, p)
+		if limit > 0 && len(out) >= limit {
+			break
 		}
 	}
 	return out, nil
@@ -124,10 +329,265 @@ func (m *m1Store) GetSourceConnection(_ context.Context, projectID uuid.UUID) (m
 	return sc, nil
 }
 
+func (m *m1Store) ListProjectEnvironments(_ context.Context, spaceID, projectID uuid.UUID) ([]model.ProjectEnvironment, error) {
+	p, ok := m.projects[projectID]
+	if !ok || p.SpaceID != spaceID {
+		return nil, store.ErrNotFound
+	}
+	out := append([]model.ProjectEnvironment(nil), m.environments[projectID]...)
+	return out, nil
+}
+
+func (m *m1Store) approvalWithVotes(a model.PromotionApproval) model.PromotionApproval {
+	votes := append([]model.PromotionApprovalVote{}, m.approvalVotes[a.ID]...)
+	a.Votes = votes
+	return a
+}
+
+func (m *m1Store) CreatePromotionApproval(_ context.Context, a model.PromotionApproval) (model.PromotionApproval, error) {
+	for _, existing := range m.approvals {
+		if existing.SpecID == a.SpecID && existing.TargetEnvironment == a.TargetEnvironment && existing.Status == model.ApprovalPending {
+			return m.approvalWithVotes(existing), nil
+		}
+	}
+	if a.ID == uuid.Nil {
+		a.ID = uuid.New()
+	}
+	if a.RequiredApprovals < 1 {
+		a.RequiredApprovals = 1
+	}
+	if a.Status == "" {
+		a.Status = model.ApprovalPending
+	}
+	now := time.Unix(1000, 0)
+	if a.ExpiresAt.IsZero() {
+		a.ExpiresAt = now.Add(24 * time.Hour)
+	}
+	a.CreatedAt = now
+	a.UpdatedAt = now
+	m.approvals[a.ID] = a
+	m.approvalVotes[a.ID] = []model.PromotionApprovalVote{}
+	return m.approvalWithVotes(a), nil
+}
+
+func (m *m1Store) GetPromotionApproval(_ context.Context, spaceID, projectID, approvalID uuid.UUID) (model.PromotionApproval, error) {
+	a, ok := m.approvals[approvalID]
+	if !ok || a.SpaceID != spaceID || a.ProjectID != projectID {
+		return model.PromotionApproval{}, store.ErrNotFound
+	}
+	return m.approvalWithVotes(a), nil
+}
+
+func (m *m1Store) ListPromotionApprovals(_ context.Context, spaceID, projectID uuid.UUID, status string, limit int) ([]model.PromotionApproval, error) {
+	out := []model.PromotionApproval{}
+	for _, a := range m.approvals {
+		if a.SpaceID != spaceID || a.ProjectID != projectID {
+			continue
+		}
+		if status != "" && a.Status != status {
+			continue
+		}
+		out = append(out, m.approvalWithVotes(a))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *m1Store) VotePromotionApproval(_ context.Context, approvalID, userID uuid.UUID, email, displayName, decision, comment string, at time.Time) (model.PromotionApproval, error) {
+	a, ok := m.approvals[approvalID]
+	if !ok {
+		return model.PromotionApproval{}, store.ErrNotFound
+	}
+	if a.Status != model.ApprovalPending {
+		return model.PromotionApproval{}, store.ErrApprovalNotPending
+	}
+	if !a.ExpiresAt.IsZero() && !a.ExpiresAt.After(at) {
+		return model.PromotionApproval{}, store.ErrApprovalNotPending
+	}
+	if a.RequestedBy != nil && *a.RequestedBy == userID {
+		return model.PromotionApproval{}, store.ErrApprovalSelfVote
+	}
+	for _, vote := range m.approvalVotes[approvalID] {
+		if vote.UserID == userID {
+			return model.PromotionApproval{}, store.ErrApprovalAlreadyVoted
+		}
+	}
+	vote := model.PromotionApprovalVote{
+		ApprovalID: approvalID, UserID: userID, ApproverEmail: email, ApproverName: displayName,
+		Decision: decision, Comment: comment, CreatedAt: at,
+	}
+	m.approvalVotes[approvalID] = append(m.approvalVotes[approvalID], vote)
+	if strings.TrimSpace(comment) != "" {
+		a.DecisionNote = strings.TrimSpace(comment)
+	}
+	if decision == model.ApprovalVoteReject {
+		a.Status = model.ApprovalRejected
+		decided := at
+		a.DecidedAt = &decided
+	} else {
+		approvals := 0
+		for _, item := range m.approvalVotes[approvalID] {
+			if item.Decision == model.ApprovalVoteApprove {
+				approvals++
+			}
+		}
+		if approvals >= a.RequiredApprovals {
+			a.Status = model.ApprovalApproved
+			decided := at
+			a.DecidedAt = &decided
+		}
+	}
+	a.UpdatedAt = at
+	m.approvals[approvalID] = a
+	return m.approvalWithVotes(a), nil
+}
+
+func (m *m1Store) CancelPromotionApproval(_ context.Context, spaceID, projectID, approvalID uuid.UUID, note string, at time.Time) (model.PromotionApproval, error) {
+	a, ok := m.approvals[approvalID]
+	if !ok || a.SpaceID != spaceID || a.ProjectID != projectID {
+		return model.PromotionApproval{}, store.ErrNotFound
+	}
+	if a.Status != model.ApprovalPending {
+		return model.PromotionApproval{}, store.ErrApprovalNotPending
+	}
+	if !a.ExpiresAt.IsZero() && !a.ExpiresAt.After(at) {
+		return model.PromotionApproval{}, store.ErrApprovalNotPending
+	}
+	a.Status = model.ApprovalCanceled
+	if strings.TrimSpace(note) == "" {
+		note = "发起人取消"
+	}
+	a.DecisionNote = strings.TrimSpace(note)
+	decided := at
+	a.DecidedAt = &decided
+	a.UpdatedAt = at
+	m.approvals[approvalID] = a
+	return m.approvalWithVotes(a), nil
+}
+
+func (m *m1Store) SetPromotionApprovalExecution(_ context.Context, approvalID uuid.UUID, deploymentID *uuid.UUID, execError string, at time.Time) (model.PromotionApproval, error) {
+	a, ok := m.approvals[approvalID]
+	if !ok {
+		return model.PromotionApproval{}, store.ErrNotFound
+	}
+	a.DeploymentID = deploymentID
+	a.ExecutionError = execError
+	a.UpdatedAt = at
+	m.approvals[approvalID] = a
+	return m.approvalWithVotes(a), nil
+}
+
+func (m *m1Store) ExpirePromotionApprovals(_ context.Context, now time.Time) ([]model.PromotionApproval, error) {
+	expired := []model.PromotionApproval{}
+	for id, a := range m.approvals {
+		if a.Status != model.ApprovalPending || a.ExpiresAt.IsZero() || a.ExpiresAt.After(now) {
+			continue
+		}
+		a.Status = model.ApprovalExpired
+		if strings.TrimSpace(a.DecisionNote) == "" {
+			a.DecisionNote = "审批超时自动过期"
+		}
+		decided := now
+		a.DecidedAt = &decided
+		a.UpdatedAt = now
+		m.approvals[id] = a
+		expired = append(expired, m.approvalWithVotes(a))
+	}
+	sort.Slice(expired, func(i, j int) bool { return expired[i].CreatedAt.Before(expired[j].CreatedAt) })
+	return expired, nil
+}
+
+func (m *m1Store) RemindPromotionApproval(_ context.Context, spaceID, projectID, approvalID uuid.UUID, at time.Time, cooldown time.Duration) (model.PromotionApproval, error) {
+	a, ok := m.approvals[approvalID]
+	if !ok || a.SpaceID != spaceID || a.ProjectID != projectID {
+		return model.PromotionApproval{}, store.ErrNotFound
+	}
+	if a.Status != model.ApprovalPending || (!a.ExpiresAt.IsZero() && !a.ExpiresAt.After(at)) {
+		return model.PromotionApproval{}, store.ErrApprovalNotPending
+	}
+	if a.LastRemindedAt != nil && at.Sub(*a.LastRemindedAt) < cooldown {
+		return model.PromotionApproval{}, store.ErrApprovalRemindCool
+	}
+	reminded := at
+	a.LastRemindedAt = &reminded
+	a.ReminderCount++
+	a.UpdatedAt = at
+	m.approvals[approvalID] = a
+	return m.approvalWithVotes(a), nil
+}
+
+func (m *m1Store) ClaimPromotionApprovalReminders(_ context.Context, now time.Time) ([]model.PromotionApproval, error) {
+	out := []model.PromotionApproval{}
+	for id, a := range m.approvals {
+		if a.Status != model.ApprovalPending || a.ExpiryRemindedAt != nil || !a.ExpiresAt.After(now) {
+			continue
+		}
+		ttl := a.ExpiresAt.Sub(a.CreatedAt)
+		if ttl <= 0 || now.Before(a.CreatedAt.Add(ttl/2)) {
+			continue
+		}
+		threshold := ttl / 4
+		if threshold > time.Hour {
+			threshold = time.Hour
+		}
+		if a.ExpiresAt.Sub(now) > threshold {
+			continue
+		}
+		reminded := now
+		a.ExpiryRemindedAt = &reminded
+		a.UpdatedAt = now
+		m.approvals[id] = a
+		out = append(out, m.approvalWithVotes(a))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (m *m1Store) ReplaceProjectEnvironments(_ context.Context, spaceID, projectID uuid.UUID, envs []model.ProjectEnvironment) (model.Project, []model.ProjectEnvironment, error) {
+	p, ok := m.projects[projectID]
+	if !ok || p.SpaceID != spaceID {
+		return model.Project{}, nil, store.ErrNotFound
+	}
+	now := time.Unix(1000, 0)
+	out := make([]model.ProjectEnvironment, 0, len(envs))
+	for i, env := range envs {
+		id := env.ID
+		if id == uuid.Nil {
+			id = uuid.New()
+		}
+		out = append(out, model.ProjectEnvironment{
+			ID: id, SpaceID: spaceID, ProjectID: projectID, Name: env.Name,
+			TargetID: env.TargetID, Position: i, AutoPromote: env.AutoPromote,
+			ApprovalRequired: env.ApprovalRequired, ApprovalCount: env.ApprovalCount,
+			ApprovalTTLMinutes: env.ApprovalTTLMinutes,
+			CreatedAt:          now, UpdatedAt: now,
+		})
+	}
+	m.environments[projectID] = out
+	if len(out) > 0 {
+		tid := out[0].TargetID
+		p.TargetID = &tid
+	} else {
+		p.TargetID = nil
+	}
+	p.UpdatedAt = now
+	m.projects[projectID] = p
+	return p, out, nil
+}
+
 func (m *m1Store) UpdateProjectConfig(_ context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, autoDeployEnabled bool, autoDeployRefs []string, defaultBranch, status string, validatedAt *time.Time, window model.ProjectDeployWindow) (model.Project, error) {
 	p, ok := m.projects[projectID]
 	if !ok || p.SpaceID != spaceID {
 		return model.Project{}, store.ErrNotFound
+	}
+	if targetID == nil {
+		delete(m.environments, projectID)
+	} else if envs := m.environments[projectID]; len(envs) > 0 {
+		envs[0].TargetID = *targetID
+		m.environments[projectID] = envs
 	}
 	p.Name = name
 	p.DockerfilePath = dockerfilePath
@@ -309,6 +769,174 @@ func (m *m1Store) HeartbeatBuild(_ context.Context, buildID uuid.UUID, runnerID 
 	return b.CancelRequested, nil
 }
 
+func (m *m1Store) UpsertRunnerHeartbeat(_ context.Context, runnerID, version, hostname string, at time.Time) (model.Runner, error) {
+	r, ok := m.runners[runnerID]
+	if !ok {
+		r = model.Runner{ID: runnerID, CreatedAt: at}
+	}
+	if version != "" {
+		r.Version = version
+	}
+	if hostname != "" {
+		r.Hostname = hostname
+	}
+	r.LastSeenAt = at
+	r.UpdatedAt = at
+	m.runners[runnerID] = r
+	return r, nil
+}
+
+func (m *m1Store) ListRunners(_ context.Context) ([]model.Runner, error) {
+	out := make([]model.Runner, 0, len(m.runners))
+	for _, r := range m.runners {
+		for id, b := range m.builds {
+			if b.RunnerID == r.ID && (b.Status == model.BuildBuilding || b.Status == model.BuildPushing) {
+				copyID := id
+				r.ActiveBuildID = &copyID
+				break
+			}
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (m *m1Store) SetRunnerDraining(_ context.Context, runnerID string, draining bool) (model.Runner, error) {
+	r, ok := m.runners[runnerID]
+	if !ok {
+		return model.Runner{}, store.ErrNotFound
+	}
+	r.Draining = draining
+	r.UpdatedAt = time.Unix(1000, 0)
+	m.runners[runnerID] = r
+	return r, nil
+}
+
+func (m *m1Store) IssueRunnerToken(_ context.Context, runnerID, tokenHash, tokenPrefix string, at time.Time) (model.Runner, bool, error) {
+	r, ok := m.runners[runnerID]
+	had := ok && r.TokenHash != ""
+	if !ok {
+		r = model.Runner{ID: runnerID, CreatedAt: at}
+	}
+	created := at
+	r.TokenHash = tokenHash
+	r.TokenPrefix = tokenPrefix
+	r.HasToken = true
+	r.TokenCreatedAt = &created
+	r.TokenLastUsedAt = nil
+	r.TokenRevokedAt = nil
+	r.UpdatedAt = at
+	m.runners[runnerID] = r
+	return r, had, nil
+}
+
+func (m *m1Store) RevokeRunnerToken(_ context.Context, runnerID string, at time.Time) (model.Runner, error) {
+	r, ok := m.runners[runnerID]
+	if !ok || r.TokenHash == "" {
+		return model.Runner{}, store.ErrNotFound
+	}
+	revoked := at
+	r.TokenHash = ""
+	r.HasToken = false
+	r.TokenRevokedAt = &revoked
+	r.UpdatedAt = at
+	m.runners[runnerID] = r
+	return r, nil
+}
+
+func (m *m1Store) VerifyRunnerToken(_ context.Context, tokenHash string, at time.Time) (model.Runner, error) {
+	for id, r := range m.runners {
+		if r.TokenHash != "" && r.TokenHash == tokenHash && r.TokenRevokedAt == nil {
+			used := at
+			r.TokenLastUsedAt = &used
+			m.runners[id] = r
+			return r, nil
+		}
+	}
+	return model.Runner{}, store.ErrNotFound
+}
+
+func (m *m1Store) IncrementRateLimitBucket(_ context.Context, key string, window time.Duration, now time.Time) (int, error) {
+	bucket, ok := m.rateBuckets[key]
+	if !ok || !bucket.windowStart.After(now.Add(-window)) {
+		bucket = testRateBucket{windowStart: now, count: 1}
+	} else {
+		bucket.count++
+	}
+	bucket.updatedAt = now
+	m.rateBuckets[key] = bucket
+	return bucket.count, nil
+}
+
+func (m *m1Store) LoginLockRemaining(_ context.Context, keys []string, now time.Time) (time.Duration, error) {
+	var remaining time.Duration
+	for _, key := range keys {
+		entry, ok := m.loginAttempts[key]
+		if ok && entry.lockedUntil.After(now) {
+			if wait := entry.lockedUntil.Sub(now); wait > remaining {
+				remaining = wait
+			}
+		}
+	}
+	return remaining, nil
+}
+
+func (m *m1Store) RecordLoginFailures(_ context.Context, keys []string, maxFailures int, window, lockout time.Duration, now time.Time) (bool, time.Duration, error) {
+	if maxFailures < 1 {
+		maxFailures = 1
+	}
+	justLocked := false
+	var lockFor time.Duration
+	for _, key := range keys {
+		entry := m.loginAttempts[key]
+		if entry.lockedUntil.After(now) {
+			if wait := entry.lockedUntil.Sub(now); wait > lockFor {
+				lockFor = wait
+			}
+			continue
+		}
+		entry.lockedUntil = time.Time{}
+		if entry.windowStart.IsZero() || now.Sub(entry.windowStart) >= window {
+			entry.windowStart = now
+			entry.failures = 0
+		}
+		entry.failures++
+		if entry.failures >= maxFailures {
+			entry.lockedUntil = now.Add(lockout)
+			entry.failures = 0
+			entry.windowStart = now
+			justLocked = true
+			if lockout > lockFor {
+				lockFor = lockout
+			}
+		}
+		entry.updatedAt = now
+		m.loginAttempts[key] = entry
+	}
+	return justLocked, lockFor, nil
+}
+
+func (m *m1Store) ResetLoginAttempts(_ context.Context, keys []string) error {
+	for _, key := range keys {
+		delete(m.loginAttempts, key)
+	}
+	return nil
+}
+
+func (m *m1Store) PruneRateLimitState(_ context.Context, before time.Time) error {
+	for key, bucket := range m.rateBuckets {
+		if bucket.updatedAt.Before(before) {
+			delete(m.rateBuckets, key)
+		}
+	}
+	for key, entry := range m.loginAttempts {
+		if entry.updatedAt.Before(before) {
+			delete(m.loginAttempts, key)
+		}
+	}
+	return nil
+}
+
 func (m *m1Store) AppendBuildLogs(_ context.Context, buildID uuid.UUID, lines []string) error {
 	for _, line := range lines {
 		m.logs[buildID] = append(m.logs[buildID], model.BuildLog{
@@ -362,8 +990,8 @@ func (m *m1Store) ListStateTransitions(_ context.Context, resourceType string, r
 	return out, nil
 }
 
-func (m *m1Store) GetTarget(_ context.Context, spaceID, targetID uuid.UUID) (model.Target, error) {
-	return model.Target{}, store.ErrNotFound
+func (m *m1Store) GetTarget(ctx context.Context, spaceID, targetID uuid.UUID) (model.Target, error) {
+	return m.fakeStore.GetTarget(ctx, spaceID, targetID)
 }
 
 // stubProvider 是确定性的源码适配器，避免测试依赖外部 Git 服务。

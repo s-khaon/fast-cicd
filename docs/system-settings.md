@@ -44,12 +44,14 @@
 | `runtime.deploy_timeout` | 运行限制 | 时长 | `5m` | `FAST_CICD_DEPLOY_TIMEOUT` | 部署等待上限，30s–15m |
 | `retention.audit_days` | 数据保留 | 整数 | `365` | `FAST_CICD_RETENTION_AUDIT_DAYS` | `fast-cicd maintenance` 清理审计事件的天数；`0` 不清理 |
 | `retention.build_log_days` | 数据保留 | 整数 | `30` | `FAST_CICD_RETENTION_BUILD_LOG_DAYS` | 清理 `build_log` 的天数；`0` 不清理 |
+| `retention.approval_days` | 数据保留 | 整数 | `0` | `FAST_CICD_RETENTION_APPROVAL_DAYS` | 清理已结束（`APPROVED/REJECTED/CANCELED/EXPIRED`）审批的天数；`0` 不清理，`PENDING` 永不清理 |
+| `retention.auto_deploy_days` | 数据保留 | 整数 | `0` | `FAST_CICD_RETENTION_AUTO_DEPLOY_DAYS` | 清理 `auto_deploy_attempt` 的天数；`0` 不清理，不影响构建/部署历史 |
 
 运行限制在每次创建构建、生成计划或执行部署时读取并校验；已有进行中的任务不会被追溯修改。
 
 ## 数据保留与审计导出
 
-- 「数据保留」分组的两个 `retention.*` 都是非 secret，只有平台管理员可改；空间 owner 不能修改，但具备
+- 「数据保留」分组的 `retention.*` 都是非 secret，只有平台管理员可改；空间 owner 不能修改，但具备
   `audit.read` 的角色可以导出本空间审计。
 - 清理是显式运维动作，不在控制面后台静默执行：
 
@@ -60,8 +62,12 @@
     /fast-cicd maintenance --actor-email admin@example.com
   ```
 
-  `maintenance` 读取 `retention.audit_days` / `retention.build_log_days`，也可用
-  `--audit-days` / `--build-log-days` 临时覆盖；`--dry-run` 只统计不删除。
+  `maintenance` 读取 `retention.audit_days` / `retention.build_log_days` / `retention.approval_days` /
+  `retention.auto_deploy_days`，也可用 `--audit-days` / `--build-log-days` / `--approval-days` /
+  `--auto-deploy-days` 临时覆盖；`--dry-run` 只统计不删除。
+  已结束审批按结束时间（`COALESCE(decided_at, updated_at)`）早于截止时间清理，投票随外键级联删除；`PENDING` 请求即使很旧也不会被清理。
+  自动发布尝试按 `created_at` 清理，只删除 `auto_deploy_attempt` 记录，不删除构建与部署历史。
+  清理结果写审计 `environment_approval.retention.purge` / `auto_deploy_attempt.retention.purge`；
   审计清理与“删除条数、时间范围、执行者”留痕在同一个数据库事务内完成，失败整体回滚；
   普通 API 对 `audit_event` 仍是 append-only。
 - `GET /api/v1/spaces/{sid}/audit/export?from=<RFC3339>&to=<RFC3339>&limit=<1-50000>`：
@@ -74,7 +80,7 @@
 
 - **出站白名单**：控制面访问自建 GitLab/SSH 时使用。默认只允许公网 HTTPS 默认端口；私网地址、HTTP、非默认端口必须显式加入。格式 `host:port` 或 `CIDR:port`，逗号分隔。
 - **可信代理网段**：只有 `RemoteAddr` 命中时才解析 `X-Forwarded-For`（从右往左取第一个非可信地址）；留空表示完全不信任 XFF。不要填写 `0.0.0.0/0`。
-- **登录失败次数 / 窗口 / 锁定**：`/auth/login` 按 IP 与邮箱双维度独立计数，达到阈值后返回 `429` + `Retry-After`；未知邮箱与密码错误使用同一文案。
+- **登录失败次数 / 窗口 / 锁定**：`/auth/login` 按 IP 与邮箱双维度独立计数，状态在 PostgreSQL 中跨副本共享，达到阈值后返回 `429` + `Retry-After`；未知邮箱与密码错误使用同一文案。
 
 ### 自建 GitLab 接入步骤
 
@@ -85,7 +91,7 @@
 
 ### 多副本边界
 
-登录失败计数、凭证测试限流与邀请限流都是**进程内**实现：每个副本独立计数，重启后清零。多副本部署时实际阈值约为副本数倍，生产建议在 Ingress/网关叠加限流。需要跨副本一致时，后续可接入共享存储或网关限流。
+登录失败计数、凭证测试、邀请、找回密码与 Webhook 等限流都先经过进程内固定窗口，再写入 PostgreSQL 共享桶（`rate_limit_bucket` / `login_attempt`），多副本共享同一阈值；数据库异常时限流退回本地计数（记录 warn），避免放大为全站登录阻断。共享状态每小时清理 48 小时前的旧行；生产仍建议在 Ingress/网关叠加限流。
 
 ## 加密与只写不读
 
@@ -137,7 +143,7 @@ Helm 中的 `config.publicURL`、`config.smtp.*`、`config.ai*` 仍然渲染为�
 | SMTP host/port/username/password/from/TLS/启用 | 页面 | 运行期读取；密码加密入库 |
 | `ai.endpoint/model/api_key/timeout` | 页面 | 运行期读取；API Key 加密入库 |
 | `planTTL`、`buildTimeout`、`deployTimeout` | 页面 | 每次操作读取并校验范围 |
-| `retention.audit_days`、`retention.build_log_days` | 页面 | 非 secret；由显式 `maintenance` 命令读取，`0` 表示不清理 |
+| `retention.audit_days`、`retention.build_log_days`、`retention.approval_days`、`retention.auto_deploy_days` | 页面 | 非 secret；由显式 `maintenance` 命令读取，`0` 表示不清理 |
 | master key、session secret、runner token、bootstrap 密码 | Helm/Secret | 启动时用于解密、签名、准入与首次引导；页面存储会形成自举/提权风险 |
 | 数据库连接串 | Helm/Secret | 启动前必须存在，无法存数据库 |
 | Ingress / TLS 证书 / Service | Helm | 属于集群入口与证书生命周期，需 GitOps/证书管理器 |
@@ -153,7 +159,7 @@ Helm 中的 `config.publicURL`、`config.smtp.*`、`config.ai*` 仍然渲染为�
 - `logLevel`：日志器在进程启动时固定级别；动态改级别需要把 `slog.LevelVar` 从 `main` 注入所有组件并重新验证，风险高于本期范围，暂留 Helm `config.logLevel`。
 - `POST /api/v1/system/settings/test-ai`：AI 设置已可页面保存并生效，但未提供在线连通性测试按钮；建议在生成 AppSpec 时观察降级警告，或后续补 test-ai。
 - `deployPoll`、self-upgrade timeout、session TTL 等未迁移：分别属于部署节奏与自升级/会话边界，保持 Helm 配置。
-- 登录、凭证连接测试与邀请限流均为进程内实现，多副本各自计数；生产建议在 Ingress/网关叠加。
+- 登录锁定与通用限流已使用 PostgreSQL 共享状态（本地固定窗口作为第一层）；生产仍建议在 Ingress/网关叠加。
 
 ## 测试
 

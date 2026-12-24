@@ -86,7 +86,7 @@ M1 为每个凭证记录允许的用途，使用前逐项校验；类型与默�
 ## Runner 隔离
 
 - 每个构建任务启动独立 `buildkitd` 子进程（rootless，`--oci-worker-no-process-sandbox`），任务结束后清理工作目录。
-- Runner 使用专用令牌 `FAST_CICD_RUNNER_TOKEN`（≥ 24 字符，Helm 生成并存 Secret），内部 API 使用常量时间比较。
+- Runner 认证支持部署级共享 `FAST_CICD_RUNNER_TOKEN`（≥ 24 字符，Helm 生成并存 Secret，常量时间比较）以及平台管理员为单个 Runner 签发的独立 Token。独立 Token 格式 `fcr_<base64url>`，数据库只保存 SHA-256 哈希与 12 字符前缀，明文仅在签发/轮换响应中返回一次；可随时轮换（旧 Token 立即失效）或吊销。使用独立 Token 时请求体/`X-Runner-Id` 必须与绑定的 Runner ID 一致，否则返回 `403 RUNNER_IDENTITY_MISMATCH`；审计记录 `runner.token.issue` / `runner.token.rotate` / `runner.token.revoke`。共享 Token 保留用于 Helm 内置 Runner 与旧部署兼容。
 - 快照解压拒绝绝对路径、`..` 穿越、越界符号链接/硬链接，并限制总字节数。
 - 构建参数通过 `--opt build-arg` 传入；secret 通过 `--secret id=...,src=...` 挂载，不写入镜像层。
 - 日志按构建 secret 与 registry 密码做掩码；日志只保留构建输出，不记录凭证请求体。
@@ -122,13 +122,17 @@ M1 为每个凭证记录允许的用途，使用前逐项校验；类型与默�
 - 指纹：`sha256:` + 明文 SHA-256 前 8 字节，用于列表展示与比对，不可逆。
 - API 与日志永远不返回 `payload_enc` 或明文；列表接口只返回类型、指纹、状态。
 - 主密钥轮换需重新导入凭证（M0 未提供在线轮换）。
+- 凭证治理：`GET /credentials/{cid}/references` 汇总 target 与项目（源码/镜像仓库）引用；`DELETE /credentials/{cid}` 在仍有引用时返回 `409 CREDENTIAL_IN_USE` 并列出受影响资源，必须解除引用或显式 `?force=true` 才会撤销；轮换会替换密钥与指纹，后续构建/部署使用新值，旧值立即失效。K8s 目标页展示其绑定凭证是否有效/已撤销/缺失。
 
 ## 认证与会话
 
 - 密码：Argon2id，`m=64MiB, t=3, p=2`，PHC 格式存储；用户不存在时执行等价开销的 dummy 校验，降低账号枚举。
-- 会话：HMAC-SHA256 签名的无状态 Cookie（`fc_session`），默认 12 小时；`HttpOnly`、`SameSite=Lax`、默认 `Secure`。
+- 修改密码：`POST /api/v1/me/password` 校验当前密码（限流 5 次/分钟/用户+IP），成功后写入 `password_changed_at` 并使修改前签发的旧会话全部失效，同时为当前浏览器重新签发会话 Cookie。
+- 自助找回密码：登录页「忘记密码？」调用 `POST /api/v1/auth/forgot-password`（IP 限流 10 次/分钟、同邮箱 15 分钟最多 3 封；SMTP 未启用返回 503；未知邮箱或禁用账号仍返回 202 防止枚举）。有效账号收到 30 分钟有效的 32 字节随机令牌邮件（数据库只保存 SHA-256 哈希；再次申请会使旧链接失效）；`POST /api/v1/auth/reset-password` 消费令牌并更新密码与 `password_changed_at`，令牌一次性且过期/禁用账号不可用，成功后旧会话全部失效、需用新密码重新登录。审计 `auth.password_reset.request` / `auth.password_reset`。
+- 平台管理员用户治理：`GET /api/v1/users` 查看用户元数据；`POST /api/v1/users/{uid}/reset-password` 为他人重置密码（至少 8 字符，不返回/不回显密码）；`PATCH /api/v1/users/{uid}/status` 禁用/启用账号。不能通过管理员接口修改自己的密码或禁用当前管理员；禁用会推进 `password_changed_at`，旧会话失效且启用后不复用；审计记录 `admin.user.reset_password` / `admin.user.disable` / `admin.user.enable`。
+- 会话：HMAC-SHA256 签名的无状态 Cookie（`fc_session`），默认 12 小时；`HttpOnly`、`SameSite=Lax`、默认 `Secure`。新令牌 payload 含签发时间 `iat`，`requireAuth` 会拒绝签发早于 `password_changed_at` 的旧 Cookie；旧三段式令牌回退用 `exp - ttl` 推导签发时间。
 - 写操作强制 `Content-Type: application/json`，配合 SameSite 降低 CSRF 面。
-- 退出登录只清除客户端 Cookie；轮换 `FAST_CICD_SESSION_SECRET` 可使全部会话立即失效。
+- 退出登录只清除客户端 Cookie；修改密码会使该账号旧会话失效；轮换 `FAST_CICD_SESSION_SECRET` 可使全部会话立即失效。
 
 ### 登录限流与锁定
 
@@ -136,7 +140,7 @@ M1 为每个凭证记录允许的用途，使用前逐项校验；类型与默�
 - 默认 5 次失败 / 1 分钟窗口 / 锁定 15 分钟；可在「系统配置 → 安全」修改 `security.login_max_failures`、`security.login_window`、`security.login_lockout`，也可用 `FAST_CICD_LOGIN_*` 环境变量或 Helm `config.login*` 作为种子。
 - 未知邮箱与密码错误返回相同的 `401 INVALID_CREDENTIALS` 文案；账号被禁用时也先校验密码，避免用 403 枚举邮箱是否存在。
 - 失败写审计 `auth.login`（`FAILURE`），触发锁定时额外写 `auth.login.locked`（`LOCKED`）；锁定期内的 429 拒绝只写 warn 日志，避免攻击者把审计表当作写入放大器。
-- **多副本边界**：计数在进程内，每个副本独立计算；N 个副本意味着实际阈值约为 N 倍。生产建议在 Ingress/网关叠加登录限流，或后续接入共享存储/Redis。重启进程会清空计数。
+- **多副本共享**：登录失败计数、锁定状态与通用限流桶存入 PostgreSQL（迁移 `0029_shared_rate_limit.sql` 的 `login_attempt` / `rate_limit_bucket`），跨副本阈值一致；进程内固定窗口保留为第一层快速拦截。数据库不可用时记录 warn 并退回本地计数，避免因限流存储故障阻断登录。共享状态每小时清理 48 小时前的旧行，防止 key 长期累积。生产仍建议在 Ingress/网关叠加登录限流。
 
 ### 可信 X-Forwarded-For
 
@@ -269,7 +273,7 @@ subjects:
 kubectl -n app-a create token fast-cicd-deployer --duration=24h
 ```
 
-自检时还需 `create selfsubjectaccessreviews`（默认 `system:basic-user` 已授予）与可选的 `resourcequotas` 读权限。
+自检时还需 `create selfsubjectaccessreviews`（默认 `system:basic-user` 已授予）与可选的 `resourcequotas` / `limitranges` 只读权限（用于配额/LimitRange 展示与部署前配额校验；缺少时跳过并提示，不影响自检通过）。
 namespace 列表通常被拒绝，此时接口返回 `limited=true` 且只显示目标 namespace，这是预期行为。
 
 ## 审计
@@ -333,8 +337,8 @@ namespace 列表通常被拒绝，此时接口返回 `limited=true` 且只显示
 
 ## M1 已知安全边界
 
-- 登录已加 IP + 邮箱双维度失败计数与锁定（见上文），但**计数为进程内**，多副本各自独立；无密码修改 API、无 MFA/SSO（按方案延后）。
-- 会话无法服务端吊销（除非轮换全局密钥）。
+- 登录已加 IP + 邮箱双维度失败计数与锁定（见上文），状态由 PostgreSQL 在多副本间共享，本地固定窗口作为第一层；已支持用户自助修改密码、自助找回密码（需启用 SMTP）、平台管理员重置密码与禁用/启用账号（旧会话失效）；无 MFA/SSO（按方案延后）。
+- 会话为无状态签名 Cookie：修改密码/管理员重置/禁用账号后旧会话失效、启用不恢复旧会话、轮换全局 `FAST_CICD_SESSION_SECRET` 可使全部会话失效；没有单会话服务端吊销列表。
 - 审计写入失败不阻断主流程。
 - 内置 PostgreSQL 仅适合试用，生产建议外部托管并启用 TLS 与备份。
 - Runner 目前未内置 NetworkPolicy、任务级 CPU/内存隔离与租约到期自动回收；生产需在集群侧补齐 NetworkPolicy 与资源配额。

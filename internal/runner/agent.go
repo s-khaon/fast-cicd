@@ -26,6 +26,8 @@ type Config struct {
 	ControlPlaneURL  string
 	Token            string
 	RunnerID         string
+	Version          string
+	Hostname         string
 	WorkDir          string
 	BuildkitdBin     string
 	BuildctlBin      string
@@ -141,6 +143,11 @@ func New(cfg Config, log *slog.Logger) *Agent {
 	if cfg.HealthAddr == "" {
 		cfg.HealthAddr = ":8081"
 	}
+	if cfg.Hostname == "" {
+		if host, err := os.Hostname(); err == nil {
+			cfg.Hostname = host
+		}
+	}
 	return &Agent{
 		cfg:    cfg,
 		log:    log,
@@ -193,7 +200,11 @@ func sleep(ctx context.Context, d time.Duration) {
 func (a *Agent) claim(ctx context.Context) (*Task, error) {
 	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	body, _ := json.Marshal(map[string]string{"runner_id": a.cfg.RunnerID})
+	body, _ := json.Marshal(map[string]string{
+		"runner_id": a.cfg.RunnerID,
+		"version":   a.cfg.Version,
+		"hostname":  a.cfg.Hostname,
+	})
 	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, a.baseURL()+"/internal/v1/runner/claim", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -508,7 +519,11 @@ func (a *Agent) heartbeat(ctx context.Context, task *Task, cancel context.Cancel
 			return
 		case <-ticker.C:
 			callCtx, c := context.WithTimeout(context.Background(), 10*time.Second)
-			resp, err := a.postJSON(callCtx, "/internal/v1/builds/"+task.BuildID+"/heartbeat", map[string]string{"runner_id": a.cfg.RunnerID})
+			resp, err := a.postJSON(callCtx, "/internal/v1/builds/"+task.BuildID+"/heartbeat", map[string]string{
+				"runner_id": a.cfg.RunnerID,
+				"version":   a.cfg.Version,
+				"hostname":  a.cfg.Hostname,
+			})
 			if err == nil {
 				a.health.touch()
 				var out struct {

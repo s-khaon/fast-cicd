@@ -82,6 +82,7 @@ code { font-family: var(--mono); font-size: .92em; background: #f1f5f9; border: 
 .login-card h2 { margin-top: 14px; font-size: 24px; font-weight: 700; color: var(--ink); letter-spacing: -.3px; }
 .login-card .sub { margin-top: 6px; color: var(--muted); font-size: 13px; line-height: 1.7; }
 .login-form { display: flex; flex-direction: column; gap: 15px; margin-top: 24px; }
+.login-forgot { display: flex; justify-content: flex-end; margin-top: -4px; font-size: 12px; }
 .login-note { margin-top: 18px; font-size: 11.5px; color: var(--faint); text-align: center; line-height: 1.8; }
 .form-error { margin-top: 10px; font-size: 12.5px; color: var(--danger); }
 .form-error:empty { display: none; }
@@ -423,6 +424,22 @@ details.advanced .advanced-body { padding: 2px 0 12px; }
 .divider { height: 1px; background: var(--line-2); margin: 14px 0; }
 .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .row.between { justify-content: space-between; }
+.webhook-endpoint { width: 100%; }
+.webhook-endpoint input { flex: 1 1 260px; min-width: 0; }
+.env-list { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; }
+.env-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px; border: 1px solid var(--line); border-radius: 9px; background: #fbfcff; }
+.env-row input, .env-row select { width: 100%; min-width: 0; }
+.env-row input[type="checkbox"] { width: 15px; min-width: 15px; }
+.env-row [data-env-name] { flex: 0 1 140px; }
+.env-row [data-env-target] { flex: 1 1 180px; }
+.env-row .env-auto, .env-row .env-approval { white-space: nowrap; min-height: 30px; padding: 0 8px; flex: none; }
+.env-row .env-approval-count select { width: 62px; }
+.env-row .env-approval-ttl input { width: 82px; }
+.env-row .field { gap: 0; flex: none; }
+.env-row .actions { margin-left: auto; }
+.env-index { display: inline-grid; place-items: center; width: 24px; height: 24px; border-radius: 999px; background: #eef2ff; color: #4338ca; font-size: 11px; font-weight: 600; }
+@media (max-width: 899px) { .env-row .actions { width: 100%; justify-content: flex-end; } }
+
 
 /* ---------- 侧栏三态 ---------- */
 @media (min-width: 1280px) {

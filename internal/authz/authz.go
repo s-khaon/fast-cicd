@@ -58,6 +58,7 @@ const (
 	DeploymentCreate   = "deployment.create"
 	DeploymentConfirm  = "deployment.confirm"
 	DeploymentRollback = "deployment.rollback"
+	DeploymentApprove  = "deployment.approve"
 
 	RunnerRead   = "runner.read"
 	RunnerManage = "runner.manage"
@@ -137,6 +138,7 @@ var Catalog = []Group{
 		{DeploymentCreate, "创建部署", "生成并确认部署计划"},
 		{DeploymentConfirm, "确认部署", ""},
 		{DeploymentRollback, "回滚部署", ""},
+		{DeploymentApprove, "审批晋级", "审批环境晋级/受保护环境部署请求，不能审批自己发起的请求"},
 	}},
 	{Key: "runner", Label: "Runner", Permissions: []PermissionDef{
 		{RunnerRead, "查看 runner", ""},
@@ -205,7 +207,7 @@ func SystemPermissions(name string) []string {
 			TargetRead, TargetCreate, TargetUpdate, TargetDelete, TargetTest,
 			ProjectRead, ProjectCreate, ProjectUpdate, ProjectDelete, ProjectBuild,
 			BuildRead, BuildTrigger, BuildCancel,
-			DeploymentRead, DeploymentCreate, DeploymentConfirm, DeploymentRollback,
+			DeploymentRead, DeploymentCreate, DeploymentConfirm, DeploymentRollback, DeploymentApprove,
 			RunnerRead, RunnerManage, AuditRead,
 			NotificationRead, NotificationManage,
 		})

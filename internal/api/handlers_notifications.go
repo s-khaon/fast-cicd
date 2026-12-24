@@ -289,7 +289,7 @@ func (s *Server) applyNotificationRequest(channel *model.NotificationChannel, re
 	}
 	events := normalizeNotifyEvents(req.Events)
 	if len(events) == 0 {
-		return errors.New("至少要订阅一个事件（构建成功/构建失败/发布成功/发布失败）")
+		return errors.New("至少要订阅一个事件（构建结果、发布结果或环境审批）")
 	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
@@ -538,6 +538,38 @@ func (s *Server) notifyDeploymentResult(deployment model.Deployment, detail stri
 		msg.URL = base + "/#/deployments/" + deployment.ID.String()
 	}
 	s.dispatchNotification(deployment.SpaceID, deployment.ProjectID, event, msg)
+}
+
+// notifyApproval 推送环境审批相关通知（请求待处理、通过、拒绝、过期）。
+func (s *Server) notifyApproval(approval model.PromotionApproval, event, title, extra string) {
+	lines := []string{
+		"审批：" + shortID(approval.ID.String()),
+		"目标环境：" + fallbackText(approval.TargetEnvironment, "—"),
+		"来源：" + fallbackText(approval.FromEnvironment, "直接部署"),
+		"镜像 digest：" + fallbackText(approval.ImageDigest, "—"),
+		fmt.Sprintf("需要审批：%d 人", approval.RequiredApprovals),
+		"状态：" + approval.Status,
+	}
+	if approval.RequestedBy != nil {
+		lines = append(lines, "发起人："+shortID(approval.RequestedBy.String()))
+	} else {
+		lines = append(lines, "发起人：系统 / 自动晋级")
+	}
+	if !approval.ExpiresAt.IsZero() && approval.Status == model.ApprovalPending {
+		lines = append(lines, "有效期至："+approval.ExpiresAt.Format(time.RFC3339))
+	}
+	if strings.TrimSpace(approval.DecisionNote) != "" {
+		lines = append(lines, "说明："+approval.DecisionNote)
+	}
+	if strings.TrimSpace(extra) != "" {
+		lines = append(lines, extra)
+	}
+	lines = append(lines, "时间："+s.now().Format(time.RFC3339))
+	msg := notify.Message{Title: title, Lines: lines}
+	if base := s.publicBase(context.Background()); base != "" {
+		msg.URL = base + "/#/projects/" + approval.ProjectID.String() + "/deployments"
+	}
+	s.dispatchNotification(approval.SpaceID, approval.ProjectID, event, msg)
 }
 
 func shortID(value string) string {

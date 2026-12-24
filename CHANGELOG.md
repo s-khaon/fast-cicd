@@ -3,6 +3,205 @@
 本文件记录 fast-cicd 的所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.40] - 2026-12-26
+
+### Added
+
+- **PR/MR 预览环境（v1.5 起点，默认关闭）**：GitHub `pull_request` 与 GitLab `Merge Request Hook` 事件可触发预览构建与部署；每个 PR/MR 使用独立应用名 `<project-app>-pr-<number>` 与 `<app>.<target.base_domain>` 域名，部署到项目首个环境/主 target 的 namespace。
+- 项目配置扩展 `preview_enabled` / `preview_ttl_minutes`（15-10080，默认 1440）；Webhook 设置 API/UI 支持预览开关与 TTL，关闭 Webhook 会同时关闭预览；PR/MR 事件不受 push ref 白名单过滤，草稿 PR 忽略 `preview_draft`。
+- 新增迁移 `0030_pr_preview_environments.sql`：`project.preview_enabled` / `preview_ttl_minutes` 与 `project_preview` 表（唯一 `(project_id, pr_number)`，状态 `PENDING/DEPLOYING/ACTIVE/FAILED/CLOSED/EXPIRED`）。
+- 预览构建成功后自动生成预览 spec/plan 并部署；`CLOSED`/`EXPIRED` 状态按部署清单清理 Deployment/Service/Ingress 与平台托管 ConfigMap/Secret；控制面每分钟扫描过期预览并原子领取清理（`StartPreviewExpiryScheduler`）。
+- 新 API：`GET /projects/{pid}/previews`（`project.read`）、`POST /projects/{pid}/previews/{prid}/close`（`project.update`）；审计 `webhook.preview`、`preview.deploy`、`preview.active`、`preview.close`、`preview.expire`。
+- 集群接口新增 `DeleteManifest`（真实集群按清单删除并忽略 NotFound，FakeCluster 记录清理调用）。
+
+### Changed
+
+- 预览构建不会触发主自动发布或定时发布窗口：`LatestSucceededBuild` 排除预览构建，自动发布链路显式跳过预览构建；预览 spec 生成不会 supersede 主流程待确认 spec。
+- 相同 PR/MR 相同 commit 重复事件幂等返回 `preview_unchanged`；重开 PR 复用已完成构建时会直接触发预览部署。
+- 控制台项目部署页新增「PR / MR 预览环境」卡片（状态、构建/部署链接、访问地址、有效期与关闭清理按钮），Webhook 设置页支持预览开关/TTL 与事件勾选提示。
+
+## [0.1.39] - 2026-12-26
+
+### Added
+
+- **跨集群凭证治理**：新增 `GET /api/v1/spaces/{sid}/credentials/{cid}/references`，返回引用该凭证的 K8s target、项目源码凭证与项目镜像仓库凭证；`GET /credentials` 返回每个凭证的 `usage_count`。
+- 控制台凭证页展示引用计数与「引用」弹窗（target 状态、项目链接），已撤销凭证标记状态并禁用轮换/测试/撤销；轮换抽屉提示受影响引用数量；K8s 目标页展示绑定凭证有效/已撤销/缺失状态。
+- 撤销保护：`DELETE /credentials/{cid}` 在仍有 target/项目引用时返回 `409 CREDENTIAL_IN_USE` 并列出受影响资源；确认弹窗展示引用清单并支持显式 `?force=true` 强制撤销（响应带 `forced`，并写 `credential.revoke` 审计）。
+
+### Changed
+
+- 凭证明文、密文仍永不返回；引用关系只包含资源名称、ID、namespace 与状态。历史构建/部署记录不阻止撤销，但强制撤销后后续使用该凭证的操作会失败。
+
+## [0.1.38] - 2026-12-26
+
+### Added
+
+- **配额与 LimitRange 展示**：target 权限自检快照新增 `limit_ranges`（默认 limits/requests、max/min）；K8s 目标页新增「配额 / LimitRange」列与详情弹窗，展示 ResourceQuota 的 hard、当前用量与使用率。
+- 部署向导前置检查、部署摘要显示所选 target 的配额摘要；部署详情新增「部署预检快照」卡片，展示 namespace、ResourceQuota hard 与预检告警（含预检失败时保留的快照）。
+- 部署向导/AppSpec 语义校验重新读取 ResourceQuota：修复 `normalizeQuota` 未解析 `items[].hard` 导致配额校验被跳过的问题；旧 `hard`/扁平快照格式仍兼容。
+- target 所需权限文档与 UI 提示补可选 `resourcequotas` / `limitranges` 只读权限。
+
+### Changed
+
+- 部署预检失败时也会把已读取的预检结果写入 `health_result.preflight`，便于部署详情定位 `QUOTA_EXCEEDED` 等问题。
+
+## [0.1.37] - 2026-12-26
+
+### Added
+
+- **多副本共享限流与登录锁定**：迁移 `0029_shared_rate_limit.sql` 新增 `rate_limit_bucket` / `login_attempt` 表；登录失败计数/锁定以及注册、邀请、找回密码、Webhook、凭证测试、系统测试等通用限流改为 PostgreSQL 原子共享状态，跨副本阈值一致。
+- 进程内固定窗口保留为第一层快速拦截；数据库异常时记录 warn 并退回本地计数，避免限流存储故障导致登录/入口全阻断。
+- 控制面每小时清理 48 小时前的共享限流与登录失败状态（`StartRateLimitCleanupScheduler`），避免 key 长期累积。
+
+### Changed
+
+- 登录成功/禁用账号会同时清除本地与 PostgreSQL 中的失败计数与锁定；`Retry-After` 取两个维度中最长锁定剩余时间。
+- `forgot-password` 同邮箱 15 分钟 3 封的限额也纳入共享计数。
+
+## [0.1.36] - 2026-12-26
+
+### Added
+
+- **单 Runner 独立 Token**：平台管理员可通过 `POST /api/v1/runners/{rid}/token` 为指定 Runner ID 签发/轮换独立 Token、`DELETE /api/v1/runners/{rid}/token` 吊销；明文 `fcr_<base64url>` 只在响应中返回一次，数据库只保存 SHA-256 哈希与 12 字符展示前缀（迁移 `0028_runner_tokens.sql`）。
+- 独立 Token 认证自动绑定 Runner ID：领取/心跳/结果上报的 `runner_id` 必须与 Token 绑定 ID 一致，否则 `403 RUNNER_IDENTITY_MISMATCH`；轮换/吊销后旧 Token 立即失效（401）。审计记录 `runner.token.issue` / `runner.token.rotate` / `runner.token.revoke`。
+- 控制台「设置与审计 → 执行器」展示独立 Token 前缀/最近使用/吊销时间，支持签发新 Token、轮换、吊销与明文一次性复制弹窗。
+- Helm 新增可选 `runner.id`、`runner.tokenSecretName`、`runner.tokenSecretKey`，便于内置 Runner 使用外部 Secret 中的单 Runner Token；默认仍使用 Chart 生成共享 Token。
+
+### Changed
+
+- 保留部署级共享 `FAST_CICD_RUNNER_TOKEN` 作为兼容路径（常量时间比较）；`runner.token.last_used_at` 每请求最多每分钟刷新一次，避免轮询放大写入。
+
+## [0.1.35] - 2026-12-26
+
+### Added
+
+- **数据清理策略扩展**：`fast-cicd maintenance` 新增清理已结束环境审批（`retention.approval_days`，默认 `0` 关闭）与自动发布尝试记录（`retention.auto_deploy_days`，默认 `0` 关闭）；已结束审批按 `COALESCE(decided_at, updated_at)` 判定，`PENDING` 请求永不清理，投票随外键级联删除；自动发布尝试只删除 `auto_deploy_attempt`，不影响构建与部署历史。
+- CLI 新增 `--approval-days` / `--auto-deploy-days` 覆盖项，`--dry-run` 与 JSON 报告新增 `approval` / `auto_deploy_attempt` 统计；实际清理写审计 `environment_approval.retention.purge` / `auto_deploy_attempt.retention.purge`。
+- 系统配置「数据保留」新增两个非 secret 设置项（仅平台管理员可改），环境变量兜底 `FAST_CICD_RETENTION_APPROVAL_DAYS` / `FAST_CICD_RETENTION_AUTO_DEPLOY_DAYS`。
+
+### Changed
+
+- 保留期清理仍通过显式运维命令执行，并继续使用同一 PostgreSQL advisory lock 串行化；新增两类清理失败会返回明确错误，不静默删除。
+
+## [0.1.34] - 2026-12-26
+
+### Added
+
+- **审批催办与过期前自动提醒**：新增 `POST /api/v1/spaces/{sid}/projects/{pid}/approvals/{aid}/remind`（需 `deployment.create`），人工催办 PENDING 请求，同一请求 5 分钟冷却（超限 429 `APPROVAL_REMIND_COOLDOWN`）；记录 `reminder_count` / `last_reminded_at`，写审计 `deployment.approval.remind` 并推送 `approval.reminded`。
+- 控制面每分钟扫描还会给即将过期的 PENDING 审批自动提醒一次（已过 TTL 一半且剩余不超过 TTL/4 与 1 小时较小值），写审计 `deployment.approval.remind_auto` 并推送 `approval.reminded`；多副本通过 `FOR UPDATE SKIP LOCKED` 与 `expiry_reminded_at` 保证只提醒一次。
+- 迁移 `0027_approval_reminders.sql`：`environment_approval.last_reminded_at` / `reminder_count` / `expiry_reminded_at` 与待提醒索引。
+- 通知渠道新增可订阅事件 `approval.reminded`；项目部署页审批卡片展示催办次数，PENDING 请求新增「催办」按钮。
+
+### Changed
+
+- 审批过期扫描 scheduler 同一轮同时处理过期收敛与过期前提醒；`NotifyEvents` 增加 `approval.reminded`。
+
+## [0.1.33] - 2026-12-26
+
+### Added
+
+- **自助找回密码**：登录页新增「忘记密码？」与 `#/reset-password/<token>` 重置页；公开接口 `POST /api/v1/auth/forgot-password`（SMTP 发送 30 分钟一次性重置链接）与 `POST /api/v1/auth/reset-password`（消费令牌并更新密码）。
+- 迁移 `0026_password_reset_tokens.sql` 新增 `password_reset_token` 表（仅保存令牌 SHA-256 哈希、过期/使用时间）；再次申请会使同用户旧令牌全部失效；未知邮箱/禁用账号仍返回 202 防枚举，SMTP 未启用返回 503 `SMTP_NOT_CONFIGURED`。
+- 限流：忘记密码按 IP 10 次/分钟、同邮箱 15 分钟最多 3 封；重置接口按 IP 20 次/分钟。重置成功推进 `password_changed_at` 使旧会话全部失效，并审计 `auth.password_reset.request` / `auth.password_reset`。
+
+### Changed
+
+- 配置 `SMTP` 后普通用户无需管理员即可自行重置密码；未配置 SMTP 时仍由平台管理员在「设置与审计 → 用户」重置。
+
+## [0.1.32] - 2026-12-23
+
+### Added
+
+- **平台管理员账号治理**：新增 `GET /api/v1/users`、`POST /api/v1/users/{uid}/reset-password`、`PATCH /api/v1/users/{uid}/status`（均仅平台管理员）。支持查看用户列表、为其他用户重置密码、禁用/启用账号；不能通过管理员接口重置自己或禁用当前管理员，禁用平台管理员需保留至少一个启用中的管理员（防御性校验）。
+- 控制台「设置与审计 → 用户」页：搜索/状态筛选、重置密码弹窗（至少 8 字符）、禁用/启用确认；禁用与重置密码写审计 `admin.user.reset_password` / `admin.user.disable` / `admin.user.enable`。
+
+### Changed
+
+- 重置密码与禁用账号会推进 `password_changed_at`，目标用户此前签发的会话立即失效；启用不会恢复旧会话，仍需重新登录；禁用状态由 `requireAuth` 与登录返回 `ACCOUNT_DISABLED`。
+
+## [0.1.31] - 2026-12-23
+
+### Added
+
+- **环境审批通知**：通知渠道新增可订阅事件 `approval.requested`、`approval.approved`、`approval.rejected`、`approval.expired`；创建待审批、最终审批通过（含部署创建/执行失败说明）、拒绝、过期时通过飞书/钉钉/邮件异步推送。
+- **审批超时过期**：环境新增 `approval_ttl_minutes`（5-10080，默认 1440 分钟）；审批请求记录 `expires_at`，控制面每分钟扫描并把到期的 `PENDING` 请求原子转为 `EXPIRED`（新增审计 `deployment.approval.expire`），过期后不能再审批/取消。
+- 迁移 `0025_approval_expiry_notifications.sql`：`project_environment.approval_ttl_minutes`、`environment_approval.expires_at`、状态约束补充 `EXPIRED`、到期索引。
+- 控制台环境设置支持配置审批有效期；审批卡片显示 `EXPIRED` 状态与待审批有效期；通知渠道事件选择新增审批事件。
+
+### Changed
+
+- `VotePromotionApproval` / `CancelPromotionApproval` 对已到期但尚未被定时器收敛的请求也返回 `APPROVAL_NOT_PENDING`，避免过期请求被审批；`ListPromotionApprovals` 状态过滤与 UI 状态徽章支持 `EXPIRED`。
+- 审批过期扫描在多副本下依靠条件 UPDATE 原子抢占，只会有一个副本处理并通知每条过期请求。
+
+## [0.1.30] - 2026-12-23
+
+### Added
+
+- **环境级审批闸门（可配置、默认关闭）**：每个环境可配置 `approval_required`（默认 false）与 `approval_count`（1-5，默认 1）；开启后进入该环境的部署/晋级需要指定数量的**不同审批人**同意，发起人不能审批自己的请求。
+- 审批覆盖全部进入受保护环境的入口：手动晋级、自动晋级（系统创建请求）、部署向导/`/plans/{hash}/deploy`、失败部署重试、构建成功自动发布与定时发布窗口；手动/自动回滚豁免。
+- 新增审批 API：`GET /projects/{pid}/approvals?status=`、`POST .../approvals/{aid}/approve|reject|cancel|execute`；新增权限 `deployment.approve`（默认 owner/admin 拥有，自定义角色可勾选）。
+- 迁移 `0024_environment_approvals.sql` 新增 `project_environment.approval_required` / `approval_count`、`environment_approval`、`environment_approval_vote` 表及系统角色 `deployment.approve` 权限同步。
+- 控制台环境设置新增「需审批」与审批人数；项目部署页新增「环境审批」卡片（同意/拒绝/取消/重试执行、审批进度与投票人），项目页面显示待审批提示；自动发布尝试新增 `PENDING_APPROVAL` 状态。
+
+### Changed
+
+- 审批通过后按当前环境 target 重新生成 plan 并创建/执行部署；审批前目标环境被删除或 target 变更时返回 `TARGET_ENVIRONMENT_GONE` / `TARGET_ENVIRONMENT_CHANGED`，并记录 `execution_error`。
+- 受审批保护的晋级/部署在 `apply=true` 时返回 `202 pending_approval`，不再立即创建部署；预览返回 `approval_required` 与 `required_approvals`。
+- 权限目录、系统角色矩阵与文档补充 `deployment.approve` 及审批 API。
+
+## [0.1.29] - 2026-12-23
+
+### Added
+
+- **环境自动晋级（opt-in）**：`project_environment.auto_promote` 默认关闭，非最后一个环境可在项目设置勾选「自动晋级」；该环境部署成功后异步自动晋级到下一环境（复用镜像 digest，不重新构建），最后环境禁止开启。手动/自动晋级部署记录 `promoted_from_deployment_id` 指向来源部署，详情页显示「晋级自」。
+- 自动晋级通过 `deployment.auto_promote_claimed_at` 原子抢占保证同一成功部署只自动触发一次；回滚部署不触发；失败在来源部署事件 `AUTO_PROMOTE` 与审计 `deployment.auto_promote`（`FAILURE`）留痕。
+- 迁移 `0023_environment_auto_promote.sql` 新增 `project_environment.auto_promote`、`deployment.promoted_from_deployment_id` 与 `deployment.auto_promote_claimed_at`。
+
+### Changed
+
+- 环境配置 API `PUT .../environments` 的条目支持 `auto_promote`；最后环境开启返回 400。
+- 晋级核心逻辑抽出为可复用的 `promoteEnvironment`，手动接口与自动晋级共用同一生成/校验/确认/部署链路；晋级预览与直接执行返回一致字段。
+
+## [0.1.28] - 2026-12-23
+
+### Added
+
+- **多环境部署与人工晋级链**：项目可配置最多 10 个有序部署环境（`name` + `target_id`），第一个环境为主环境并同步 `project.target_id`；部署向导步骤 1 新增环境选择，生成/确认/部署按环境解析 target 与 namespace，`deployment_spec` / `deploy_plan` / `deployment` 记录 `environment_name`。
+- 新增 `GET/PUT /api/v1/spaces/{sid}/projects/{pid}/environments` 与 `POST .../environments/{name}/promote`：晋级复用上一环境成功部署的构建产物与镜像 digest，为目标环境重新生成 spec/plan 并可选直接部署（`apply=true` 需 `deployment.confirm`），不重新构建；支持 `from_deployment_id` 校验来源环境、`ingress_host` 覆盖与目标 `base_domain` 自动 host；审计 `project.environments.update`、`deployment.promote_plan`、`deployment.promote`。
+- 迁移 `0022_project_environments.sql` 新增 `project_environment` 表与三个环境名列，并为旧项目/旧部署回填 `default` 环境名。
+- 控制台项目设置新增「部署环境与晋级链」编辑卡片（增删、上下移动、选择 target），部署详情显示环境并提供「晋级到下一环境」预览/确认。
+
+### Changed
+
+- 部署详情返回 `environments` 与 `next_environment`；自动发布与定时发布窗口使用项目第一个环境（未配置环境时保持原 `project.target_id` 行为）。
+- 手动 `PATCH` 项目绑定 target 时同步主环境；清空 target 会清空环境列表。
+
+## [0.1.27] - 2026-12-23
+
+### Added
+
+- **Runner 注册、心跳与排空管理**：Runner 在 `claim` 轮询、构建 `heartbeat` 与结果上报时自动注册并刷新 `last_seen_at`，上报版本与主机名；新增 `GET /api/v1/spaces/{sid}/runners`（`runner.read`，返回在线/离线、最近心跳、当前构建）与 `PATCH /api/v1/spaces/{sid}/runners/{rid}`（`runner.manage`，`{"draining": true|false}`）；排空后 Runner 不再领取新构建，当前构建继续完成，审计记录 `runner.drain` / `runner.undrain`。Runner 进程启动配置补充版本与主机名上报。
+- **账号安全：修改密码与会话失效**：新增 `POST /api/v1/me/password`（需登录，限流 5 次/分钟，校验当前密码，新密码 8-256 字符且不能与当前相同）；成功后写入 `password_changed_at` 使修改前签发的旧会话全部失效，并重新签发当前会话 Cookie；审计记录 `auth.password_change`（当前密码错误返回 400 `INVALID_CURRENT_PASSWORD`）。控制台顶栏新增「修改密码」入口。
+- 迁移 `0020_runners.sql` 新增 `runner` 表；迁移 `0021_user_password_changed.sql` 为 `"user"` 增加 `password_changed_at`。
+
+### Changed
+
+- 控制台「设置与审计 → 执行器」由静态占位改为真实 Runner 列表，支持排空/恢复领取；会话令牌 `SessionToken` 增加签发时间 `iat`（兼容旧三段式令牌按 `exp - ttl` 推导），`requireAuth` 拒绝签发时间早于密码修改时间的旧 Cookie。
+- `scripts/dev-db.sh` 使用 `--locale=C.UTF-8` 初始化本地 PostgreSQL，避免缺少中文 text search 配置时的警告。
+
+## [0.1.26] - 2026-12-23
+
+### Added
+
+- **Webhook 自动构建（GitHub / 自建 GitLab）**：项目设置新增「Webhook 自动构建」，生成一次性显示的 Webhook 密钥并启用公开回调地址；GitHub `push` 校验 `X-Hub-Signature-256` HMAC-SHA256（`ping` 返回 pong），GitLab `Push Hook` / `Tag Push Hook` 校验 `X-Gitlab-Token`；仅接受 `refs/heads/*` 与 `refs/tags/*`，支持精确分支/tag 白名单、仓库路径校验、删除事件忽略与幂等去重，复用「生成 spec → 自动发布 / 定时发布窗口」链路。
+- Webhook 配置 API：`GET/PUT/DELETE /api/v1/spaces/{sid}/projects/{pid}/webhook` 与 `POST .../webhook/rotate`；密钥 AES-256-GCM 加密保存（AAD 绑定空间与项目），仅在生成/轮换时返回一次明文，接口与日志不回显；`GET` 返回回调地址、启用状态、白名单与最近触发构建。
+- 审计事件 `project.webhook.update` / `project.webhook.rotate` / `project.webhook.delete` / `webhook.build`；`webhook.build` 无登录 actor，记录系统触发结果。
+- 迁移 `0019_project_webhooks.sql` 为 `project` 增加 `webhook_enabled`、`webhook_refs`、`webhook_secret_enc`、`webhook_last_triggered_at`、`webhook_last_build_id`。
+
+### Changed
+
+- 手动构建与 Webhook 触发共用 `triggerBuild` 核心流程，统一项目校验、凭证用途、目标 Dockerfile 解析、超时取值与幂等键计算；手动构建行为与错误码保持不变。
+
 ## [0.1.25] - 2026-12-23
 
 ### Added

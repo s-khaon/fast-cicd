@@ -55,15 +55,28 @@ spec:
           env:
             - name: FAST_CICD_CONTROL_PLANE_URL
               value: {{ $controlPlane | quote }}
+            {{- if .Values.runner.tokenSecretName }}
+            - name: FAST_CICD_RUNNER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.runner.tokenSecretName | quote }}
+                  key: {{ .Values.runner.tokenSecretKey | default "token" | quote }}
+            {{- else }}
             - name: FAST_CICD_RUNNER_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: {{ include "fast-cicd.secretName" . }}
                   key: runner-token
+            {{- end }}
+            {{- if .Values.runner.id }}
+            - name: FAST_CICD_RUNNER_ID
+              value: {{ .Values.runner.id | quote }}
+            {{- else }}
             - name: FAST_CICD_RUNNER_ID
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            {{- end }}
             - name: FAST_CICD_RUNNER_WORKDIR
               value: /tmp/fast-cicd-runner
             - name: FAST_CICD_RUNNER_HEALTH_ADDR

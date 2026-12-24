@@ -25,26 +25,28 @@ import (
 // m2Store 在 m1Store 之上补齐 AppSpec / DeployPlan 的内存实现。
 type m2Store struct {
 	*m1Store
-	targets          map[uuid.UUID]model.Target
-	specs            map[uuid.UUID]model.DeploymentSpec
-	plans            map[string]model.DeployPlan
-	order            []string
-	deployments      map[uuid.UUID]model.Deployment
-	deploymentEvents map[uuid.UUID][]model.DeploymentEvent
-	autoDeploys      map[uuid.UUID]model.AutoDeployAttempt
-	eventSeq         int64
-	createDeployErr  error
+	targets            map[uuid.UUID]model.Target
+	specs              map[uuid.UUID]model.DeploymentSpec
+	plans              map[string]model.DeployPlan
+	order              []string
+	deployments        map[uuid.UUID]model.Deployment
+	deploymentEvents   map[uuid.UUID][]model.DeploymentEvent
+	autoDeploys        map[uuid.UUID]model.AutoDeployAttempt
+	autoPromoteClaimed map[uuid.UUID]bool
+	eventSeq           int64
+	createDeployErr    error
 }
 
 func newM2Store() *m2Store {
 	return &m2Store{
-		m1Store:          newM1Store(),
-		targets:          map[uuid.UUID]model.Target{},
-		specs:            map[uuid.UUID]model.DeploymentSpec{},
-		plans:            map[string]model.DeployPlan{},
-		deployments:      map[uuid.UUID]model.Deployment{},
-		deploymentEvents: map[uuid.UUID][]model.DeploymentEvent{},
-		autoDeploys:      map[uuid.UUID]model.AutoDeployAttempt{},
+		m1Store:            newM1Store(),
+		targets:            map[uuid.UUID]model.Target{},
+		specs:              map[uuid.UUID]model.DeploymentSpec{},
+		plans:              map[string]model.DeployPlan{},
+		deployments:        map[uuid.UUID]model.Deployment{},
+		deploymentEvents:   map[uuid.UUID][]model.DeploymentEvent{},
+		autoDeploys:        map[uuid.UUID]model.AutoDeployAttempt{},
+		autoPromoteClaimed: map[uuid.UUID]bool{},
 	}
 }
 
@@ -197,8 +199,14 @@ func (m *m2Store) GetImageArtifact(_ context.Context, artifactID uuid.UUID) (mod
 func (m *m2Store) LatestSucceededBuild(_ context.Context, projectID uuid.UUID) (model.Build, error) {
 	var latest model.Build
 	found := false
+	previewBuilds := map[uuid.UUID]bool{}
+	for _, preview := range m.previews {
+		if preview.BuildID != nil {
+			previewBuilds[*preview.BuildID] = true
+		}
+	}
 	for _, build := range m.builds {
-		if build.ProjectID != projectID || build.Status != model.BuildSucceeded {
+		if build.ProjectID != projectID || build.Status != model.BuildSucceeded || previewBuilds[build.ID] {
 			continue
 		}
 		if !found || build.CreatedAt.After(latest.CreatedAt) {

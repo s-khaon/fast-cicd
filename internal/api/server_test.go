@@ -40,6 +40,15 @@ type fakeStore struct {
 	metricCounts    map[string]int64
 	// notifications 是通知渠道的内存实现；nil 时按空列表处理。
 	notifications map[uuid.UUID]model.NotificationChannel
+	resetTokens   map[string]model.PasswordResetToken
+}
+
+func (f *fakeStore) VerifyRunnerToken(context.Context, string, time.Time) (model.Runner, error) {
+	return model.Runner{}, store.ErrNotFound
+}
+
+func (f *fakeStore) GetProjectPreviewByBuild(context.Context, uuid.UUID) (model.ProjectPreview, error) {
+	return model.ProjectPreview{}, store.ErrNotFound
 }
 
 // MetricsCounts 让 /metrics 在 fake 环境也能输出可断言的业务计数。
@@ -54,6 +63,55 @@ func (f *fakeStore) GetUser(_ context.Context, id uuid.UUID) (model.User, error)
 		return user, nil
 	}
 	return model.User{}, store.ErrNotFound
+}
+
+func (f *fakeStore) ListUsers(_ context.Context) ([]model.User, error) {
+	out := []model.User{}
+	seen := map[uuid.UUID]bool{}
+	if f.user.ID != uuid.Nil {
+		out = append(out, f.user)
+		seen[f.user.ID] = true
+	}
+	for _, user := range f.users {
+		if seen[user.ID] {
+			continue
+		}
+		seen[user.ID] = true
+		out = append(out, user)
+	}
+	return out, nil
+}
+
+func (f *fakeStore) UpdateUserStatus(_ context.Context, userID uuid.UUID, status string, changedAt time.Time) (model.User, error) {
+	updated := false
+	var out model.User
+	apply := func(user model.User) model.User {
+		user.Status = status
+		if status == "DISABLED" {
+			t := changedAt
+			user.PasswordChangedAt = &t
+		}
+		user.UpdatedAt = changedAt
+		return user
+	}
+	if f.user.ID == userID {
+		f.user = apply(f.user)
+		out = f.user
+		updated = true
+	}
+	for email, user := range f.users {
+		if user.ID != userID {
+			continue
+		}
+		user = apply(user)
+		f.users[email] = user
+		out = user
+		updated = true
+	}
+	if !updated {
+		return model.User{}, store.ErrNotFound
+	}
+	return out, nil
 }
 
 func (f *fakeStore) usersByID(id uuid.UUID) (model.User, bool) {
@@ -76,6 +134,74 @@ func (f *fakeStore) GetUserByEmail(_ context.Context, email string) (model.User,
 		return f.user, nil
 	}
 	return model.User{}, store.ErrNotFound
+}
+
+func (f *fakeStore) UpdateUserPassword(_ context.Context, userID uuid.UUID, passwordHash string, changedAt time.Time) (model.User, error) {
+	updated := false
+	var out model.User
+	if f.user.ID == userID {
+		f.user.PasswordHash = passwordHash
+		f.user.PasswordChangedAt = &changedAt
+		f.user.UpdatedAt = changedAt
+		out = f.user
+		updated = true
+	}
+	for email, user := range f.users {
+		if user.ID != userID {
+			continue
+		}
+		user.PasswordHash = passwordHash
+		user.PasswordChangedAt = &changedAt
+		user.UpdatedAt = changedAt
+		f.users[email] = user
+		out = user
+		updated = true
+	}
+	if !updated {
+		return model.User{}, store.ErrNotFound
+	}
+	return out, nil
+}
+
+func (f *fakeStore) CreatePasswordResetToken(_ context.Context, userID uuid.UUID, tokenHash string, expiresAt time.Time) error {
+	if f.resetTokens == nil {
+		f.resetTokens = map[string]model.PasswordResetToken{}
+	}
+	now := time.Unix(1000, 0)
+	for hash, item := range f.resetTokens {
+		if item.UserID == userID && item.UsedAt == nil {
+			used := now
+			item.UsedAt = &used
+			f.resetTokens[hash] = item
+		}
+	}
+	f.resetTokens[tokenHash] = model.PasswordResetToken{
+		ID: uuid.New(), UserID: userID, TokenHash: tokenHash, ExpiresAt: expiresAt, CreatedAt: now,
+	}
+	return nil
+}
+
+func (f *fakeStore) ConsumePasswordResetToken(ctx context.Context, tokenHash, passwordHash string, now time.Time) (model.User, error) {
+	item, ok := f.resetTokens[tokenHash]
+	if !ok || item.UsedAt != nil || !item.ExpiresAt.After(now) {
+		return model.User{}, store.ErrPasswordResetInvalid
+	}
+	user, err := f.GetUser(ctx, item.UserID)
+	if err != nil || user.Status != "ACTIVE" {
+		return model.User{}, store.ErrPasswordResetInvalid
+	}
+	updated, err := f.UpdateUserPassword(ctx, item.UserID, passwordHash, now)
+	if err != nil {
+		return model.User{}, store.ErrPasswordResetInvalid
+	}
+	for hash, other := range f.resetTokens {
+		if other.UserID == item.UserID && other.UsedAt == nil {
+			used := now
+			other.UsedAt = &used
+			f.resetTokens[hash] = other
+		}
+	}
+	return updated, nil
 }
 
 func (f *fakeStore) TransferSpaceOwner(_ context.Context, spaceID, newOwnerID uuid.UUID) (model.Space, error) {
@@ -722,6 +848,7 @@ func newFakeStore() *fakeStore {
 		invitations:   map[uuid.UUID]model.Invitation{},
 		settings:      map[string]model.SystemSetting{},
 		notifications: map[uuid.UUID]model.NotificationChannel{},
+		resetTokens:   map[string]model.PasswordResetToken{},
 	}
 }
 

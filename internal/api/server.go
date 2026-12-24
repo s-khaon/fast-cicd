@@ -72,7 +72,7 @@ type Server struct {
 	probe     func(context.Context, kube.AuthPayload, string) (*kube.Result, error)
 	publicURL string
 	limiter   *ipRateLimiter
-	// loginLimiter 是登录失败计数与锁定（IP + 邮箱双维度，进程内）。
+	// loginLimiter 是登录失败计数与锁定的本地第一层（IP + 邮箱双维度）；共享状态在 PostgreSQL。
 	loginLimiter *loginLimiter
 
 	// 系统设置：SMTP/publicURL/AI/运行限制均为运行时读取，保存后立即生效。
@@ -317,10 +317,16 @@ func (s *Server) Handler() http.Handler {
 		r.With(s.rateLimit("register", 10, time.Minute)).Post("/auth/register", s.handleRegister)
 		r.With(s.rateLimit("invite-view", 60, time.Minute)).Get("/invitations/{token}", s.handleGetInvitation)
 		r.With(s.rateLimit("invite-accept", 20, time.Minute), s.requireAuth).Post("/invitations/{token}/accept", s.handleAcceptInvitation)
+		r.With(s.rateLimit("forgot-password", 10, time.Minute)).Post("/auth/forgot-password", s.handleForgotPassword)
+		r.With(s.rateLimit("reset-password", 20, time.Minute)).Post("/auth/reset-password", s.handleResetPassword)
+		// 公开 Webhook 回调：由项目密钥签名/令牌校验，不依赖登录会话。
+		r.With(s.rateLimit("webhook", 120, time.Minute)).Post("/webhooks/github/{pid}", s.handleGitHubWebhook)
+		r.With(s.rateLimit("webhook", 120, time.Minute)).Post("/webhooks/gitlab/{pid}", s.handleGitLabWebhook)
 
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireAuth)
 			r.Post("/auth/logout", s.handleLogout)
+			r.With(s.rateLimitActor("password-change", 5, time.Minute)).Post("/me/password", s.handleChangePassword)
 			r.Get("/me", s.handleMe)
 			r.Get("/ai/status", s.handleAIStatus)
 
@@ -344,6 +350,7 @@ func (s *Server) Handler() http.Handler {
 				r.With(s.requirePermission(authz.MemberInvite, "invitation.resend"), s.rateLimit("invite-resend", 30, time.Minute)).Post("/invitations/{iid}/resend", s.handleResendInvitation)
 
 				r.With(s.requirePermission(authz.CredentialRead, "credential.list")).Get("/credentials", s.handleListCredentials)
+				r.With(s.requirePermission(authz.CredentialRead, "credential.references")).Get("/credentials/{cid}/references", s.handleCredentialReferences)
 				r.With(s.requireAnyPermission([]string{authz.CredentialCreatePrivate, authz.CredentialCreateShared}, "credential.create")).Post("/credentials", s.handleCreateCredential)
 				r.With(s.requireAnyPermission([]string{authz.CredentialDeleteOwn, authz.CredentialDeleteShared}, "credential.revoke")).Delete("/credentials/{cid}", s.handleRevokeCredential)
 				r.With(s.requireAnyPermission([]string{authz.CredentialUpdateOwn, authz.CredentialUpdateShared}, "credential.update")).Patch("/credentials/{cid}", s.handleUpdateCredential)
@@ -364,6 +371,9 @@ func (s *Server) Handler() http.Handler {
 				r.With(s.requirePermission(authz.TargetTest, "target.test")).Post("/targets/{tid}/probe", s.handleProbeTarget)
 				r.With(s.requirePermission(authz.TargetRead, "target.namespaces")).Get("/targets/{tid}/namespaces", s.handleTargetNamespaces)
 
+				r.With(s.requirePermission(authz.RunnerRead, "runner.list")).Get("/runners", s.handleListRunners)
+				r.With(s.requirePermission(authz.RunnerManage, "runner.manage")).Patch("/runners/{rid}", s.handleUpdateRunner)
+
 				r.With(s.requirePermission(authz.ProjectRead, "project.list")).Get("/projects", s.handleListProjects)
 				r.With(s.requirePermission(authz.ProjectCreate, "project.create")).Post("/projects", s.handleCreateProject)
 				r.With(s.requirePermission(authz.ProjectCreate, "project.detect")).Post("/projects/detect", s.handleDetectProject)
@@ -374,6 +384,21 @@ func (s *Server) Handler() http.Handler {
 				r.With(s.requirePermission(authz.ProjectRead, "project.refs")).Get("/projects/{pid}/refs", s.handleProjectRefs)
 				r.With(s.requirePermission(authz.ProjectRead, "project.dockerfiles")).Get("/projects/{pid}/dockerfiles", s.handleProjectDockerfiles)
 				r.With(s.requirePermission(authz.ProjectRead, "project.images")).Get("/projects/{pid}/images", s.handleListProjectImages)
+				r.With(s.requirePermission(authz.ProjectRead, "project.environments.read")).Get("/projects/{pid}/environments", s.handleListEnvironments)
+				r.With(s.requirePermission(authz.ProjectUpdate, "project.environments.update")).Put("/projects/{pid}/environments", s.handleReplaceEnvironments)
+				r.With(s.requirePermission(authz.DeploymentCreate, "deployment.promote")).Post("/projects/{pid}/environments/{name}/promote", s.handlePromoteEnvironment)
+				r.With(s.requirePermission(authz.DeploymentRead, "deployment.approval.list")).Get("/projects/{pid}/approvals", s.handleListApprovals)
+				r.With(s.requirePermission(authz.DeploymentApprove, "deployment.approval.approve")).Post("/projects/{pid}/approvals/{aid}/approve", s.handleApproveApproval)
+				r.With(s.requirePermission(authz.DeploymentApprove, "deployment.approval.reject")).Post("/projects/{pid}/approvals/{aid}/reject", s.handleRejectApproval)
+				r.With(s.requirePermission(authz.DeploymentCreate, "deployment.approval.cancel")).Post("/projects/{pid}/approvals/{aid}/cancel", s.handleCancelApproval)
+				r.With(s.requirePermission(authz.DeploymentCreate, "deployment.approval.remind")).Post("/projects/{pid}/approvals/{aid}/remind", s.handleRemindApproval)
+				r.With(s.requirePermission(authz.DeploymentConfirm, "deployment.approval.execute")).Post("/projects/{pid}/approvals/{aid}/execute", s.handleExecuteApproval)
+				r.With(s.requirePermission(authz.ProjectRead, "project.previews.read")).Get("/projects/{pid}/previews", s.handleListProjectPreviews)
+				r.With(s.requirePermission(authz.ProjectUpdate, "project.previews.close")).Post("/projects/{pid}/previews/{prid}/close", s.handleCloseProjectPreview)
+				r.With(s.requirePermission(authz.ProjectRead, "project.webhook.read")).Get("/projects/{pid}/webhook", s.handleGetProjectWebhook)
+				r.With(s.requirePermission(authz.ProjectUpdate, "project.webhook.update")).Put("/projects/{pid}/webhook", s.handleUpdateProjectWebhook)
+				r.With(s.requirePermission(authz.ProjectUpdate, "project.webhook.rotate")).Post("/projects/{pid}/webhook/rotate", s.handleRotateProjectWebhook)
+				r.With(s.requirePermission(authz.ProjectUpdate, "project.webhook.delete")).Delete("/projects/{pid}/webhook", s.handleDeleteProjectWebhook)
 				r.With(s.requirePermission(authz.BuildTrigger, "build.create")).Post("/projects/{pid}/builds", s.handleCreateBuild)
 				r.With(s.requirePermission(authz.ProjectBuild, "spec.generate")).Post("/projects/{pid}/specs/generate", s.handleGenerateSpec)
 
@@ -384,6 +409,12 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/builds/{bid}", s.handleGetBuild)
 			r.Get("/builds/{bid}/logs", s.handleBuildLogs)
 			r.Post("/builds/{bid}/cancel", s.handleCancelBuild)
+
+			r.With(s.requirePlatformAdmin).Get("/users", s.handleListUsers)
+			r.With(s.requirePlatformAdmin).Post("/users/{uid}/reset-password", s.handleAdminResetPassword)
+			r.With(s.requirePlatformAdmin).Patch("/users/{uid}/status", s.handleAdminUpdateUserStatus)
+			r.With(s.requirePlatformAdmin).Post("/runners/{rid}/token", s.handleIssueRunnerToken)
+			r.With(s.requirePlatformAdmin).Delete("/runners/{rid}/token", s.handleRevokeRunnerToken)
 
 			r.With(s.requirePlatformAdmin).Get("/self", s.handleSelfStatus)
 			r.With(s.requirePlatformAdmin).Post("/self/upgrades/plan", s.handleSelfPlan)
@@ -548,18 +579,42 @@ func (s *Server) requireJSON(next http.Handler) http.Handler {
 	})
 }
 
+type ctxRunnerBinding struct{}
+
+func boundRunnerID(r *http.Request) string {
+	value, _ := r.Context().Value(ctxRunnerBinding{}).(string)
+	return value
+}
+
 func (s *Server) requireRunner(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.cfg.RunnerToken == "" {
-			writeError(w, r, http.StatusServiceUnavailable, CodeInternal, "Runner 未配置")
-			return
-		}
 		got := r.Header.Get("X-Runner-Token")
-		if subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.RunnerToken)) != 1 {
+		if got == "" {
+			if s.cfg.RunnerToken == "" {
+				writeError(w, r, http.StatusServiceUnavailable, CodeInternal, "Runner 未配置")
+				return
+			}
 			writeError(w, r, http.StatusUnauthorized, CodeAuthRequired, "Runner 认证失败")
 			return
 		}
-		next.ServeHTTP(w, r)
+		// 兼容部署级共享 Token（Helm/旧 Runner）；若配置了共享 Token 且匹配则完成认证。
+		if s.cfg.RunnerToken != "" && subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.RunnerToken)) == 1 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// 单 Runner 独立 Token：只保存哈希；验证成功后绑定 Runner 身份，后续 handler 强制校验。
+		runner, err := s.store.VerifyRunnerToken(r.Context(), hashRunnerToken(got), s.now())
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, r, http.StatusUnauthorized, CodeAuthRequired, "Runner 认证失败")
+				return
+			}
+			s.log.Error("verify runner token failed", "error", err)
+			writeError(w, r, http.StatusInternalServerError, CodeInternal, "内部错误")
+			return
+		}
+		ctx := context.WithValue(r.Context(), ctxRunnerBinding{}, runner.ID)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -592,6 +647,11 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 		}
 		if user.Status != "ACTIVE" {
 			writeError(w, r, http.StatusForbidden, CodeAccountDisabled, "账号已禁用")
+			return
+		}
+		// 修改密码后，修改前签发的旧会话立即失效；修改响应会重新签发当前会话。
+		if user.PasswordChangedAt != nil && st.IssuedAt < user.PasswordChangedAt.Unix() {
+			writeError(w, r, http.StatusUnauthorized, CodeAuthRequired, "密码已修改，请重新登录")
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxUser, &user)))
@@ -727,18 +787,22 @@ func pathUUID(w http.ResponseWriter, r *http.Request, name, notFoundMessage stri
 }
 
 func (s *Server) transition(r *http.Request, spaceID uuid.UUID, resourceType string, resourceID uuid.UUID, from, to string) {
-	var actor *uuid.UUID
+	var actorID uuid.UUID
 	if user := userFrom(r.Context()); user != nil {
-		id := user.ID
-		actor = &id
+		actorID = user.ID
 	}
-	err := s.store.InsertStateTransition(r.Context(), model.StateTransition{
+	s.transitionContext(r.Context(), spaceID, resourceType, resourceID, actorID, from, to)
+}
+
+// transitionContext 记录状态迁移；actorID 为 uuid.Nil 表示系统触发（Webhook / 自动发布）。
+func (s *Server) transitionContext(ctx context.Context, spaceID uuid.UUID, resourceType string, resourceID, actorID uuid.UUID, from, to string) {
+	err := s.store.InsertStateTransition(ctx, model.StateTransition{
 		SpaceID:      &spaceID,
 		ResourceType: resourceType,
 		ResourceID:   resourceID,
 		FromState:    from,
 		ToState:      to,
-		ActorID:      actor,
+		ActorID:      actorPtr(actorID),
 	})
 	if err != nil {
 		s.log.Error("write state transition failed", "resource_type", resourceType, "resource_id", resourceID, "error", err)

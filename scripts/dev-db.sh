@@ -16,7 +16,7 @@ done
 
 if [ ! -d "${DIR}/data" ]; then
   mkdir -p "${DIR}"
-  initdb -D "${DIR}/data" -U fastcicd --auth=trust >/dev/null
+  initdb -D "${DIR}/data" -U fastcicd --auth=trust --locale=C.UTF-8 >/dev/null
 fi
 
 if ! pg_ctl -D "${DIR}/data" status >/dev/null 2>&1; then

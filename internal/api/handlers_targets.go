@@ -170,7 +170,7 @@ func (s *Server) handleDeleteTarget(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.store.DeleteTarget(r.Context(), sid, tid); err != nil {
 		if errors.Is(err, store.ErrConflict) {
-			writeError(w, r, http.StatusConflict, CodeConflict, "target 已被部署计划或部署记录引用，无法删除")
+			writeError(w, r, http.StatusConflict, CodeConflict, "target 已被项目环境、部署计划或部署记录引用，无法删除")
 			return
 		}
 		s.writeStoreError(w, r, err)

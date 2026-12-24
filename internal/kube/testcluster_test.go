@@ -78,6 +78,24 @@ func newFakeCluster(t *testing.T) (*httptest.Server, string) {
 					},
 				}},
 			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/limitranges"):
+			writeJSONTest(w, http.StatusOK, &corev1.LimitRangeList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "LimitRangeList"},
+				Items: []corev1.LimitRange{{
+					ObjectMeta: metav1.ObjectMeta{Name: "default-limits"},
+					Spec: corev1.LimitRangeSpec{Limits: []corev1.LimitRangeItem{{
+						Type: corev1.LimitTypeContainer,
+						Default: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("500m"),
+							corev1.ResourceMemory: resource.MustParse("512Mi"),
+						},
+						DefaultRequest: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("100m"),
+							corev1.ResourceMemory: resource.MustParse("128Mi"),
+						},
+					}}},
+				}},
+			})
 
 		default:
 			writeStatus(w, http.StatusNotFound, metav1.StatusReasonNotFound)

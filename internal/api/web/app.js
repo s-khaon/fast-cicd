@@ -55,7 +55,7 @@ function statusTone(status) {
     BUILDING: "info", PUSHING: "info", QUEUED: "info", DEPLOYING: "info", PENDING_CONFIRM: "info",
     APPROVED: "info", RUNNING: "info", FAILED_PREFLIGHT: "err", FAILED_ROLLED_BACK: "warn",
     FAILED_ROLLBACK_REQUIRED: "err", ABORTED: "muted", STALE: "muted",
-    SUPERSEDED: "muted", DRAFT: "muted",
+    SUPERSEDED: "muted", DRAFT: "muted", ONLINE: "ok", OFFLINE: "muted", DISABLED: "muted",
   };
   return map[status] || "muted";
 }
@@ -99,7 +99,7 @@ const PERMISSION_GROUPS = [
   { key: "target", label: "Target", items: [["target.read", "查看"], ["target.create", "创建"], ["target.update", "修改"], ["target.delete", "删除"], ["target.test", "测试"]] },
   { key: "project", label: "项目", items: [["project.read", "查看"], ["project.create", "创建"], ["project.update", "修改"], ["project.delete", "删除"], ["project.build", "构建"]] },
   { key: "build", label: "构建", items: [["build.read", "查看"], ["build.trigger", "触发"], ["build.cancel", "取消"]] },
-  { key: "deployment", label: "部署", items: [["deployment.read", "查看"], ["deployment.create", "创建"], ["deployment.confirm", "确认"], ["deployment.rollback", "回滚"]] },
+  { key: "deployment", label: "部署", items: [["deployment.read", "查看"], ["deployment.create", "创建"], ["deployment.confirm", "确认"], ["deployment.rollback", "回滚"], ["deployment.approve", "审批"]] },
   { key: "runner", label: "Runner", items: [["runner.read", "查看"], ["runner.manage", "管理"]] },
   { key: "audit", label: "审计", items: [["audit.read", "查看"]] },
 ];
@@ -116,6 +116,31 @@ const ERROR_HELP = {
   SOURCE_UNREACHABLE: { title: "无法连接到代码源", what: "平台到代码源的网络不可达或超时。", steps: ["放行 443（HTTPS）或 22（SSH）出口", "确认地址可解析、没有多余路径或结尾 /", "内网实例改用 SSH 或联系管理员配置代理"] },
   OUTBOUND_SCHEME_DENIED: { title: "出站地址必须使用 HTTPS", what: "平台默认只允许公网 HTTPS；HTTP 需要显式白名单。", steps: ["把地址改成 https://", "如实例只能用 HTTP，请管理员在「系统配置 → 安全 → 出站白名单」加入 host:port", "保存后重新测试连接"] },
   OUTBOUND_ADDRESS_DENIED: { title: "目标地址被出站策略拒绝", what: "目标是环回、私网、链路本地或云元数据地址，且不在白名单。", steps: ["确认填写的是自建 GitLab/SSH 的真实主机", "请管理员把 host:port 加入「系统配置 → 安全 → 出站白名单」", "不要指向本机或云元数据地址"] },
+  WEBHOOK_UNAUTHORIZED: { title: "Webhook 签名或令牌无效", what: "GitHub 的 X-Hub-Signature-256 与项目密钥不匹配，或 GitLab 的 X-Gitlab-Token 与 Secret token 不一致。", steps: ["在项目设置 → Webhook 自动构建重新复制回调地址与密钥", "同步更新 GitHub Webhook Secret 或 GitLab Secret token", "如刚轮换过密钥，请确认仓库侧也已更新"] },
+  WEBHOOK_REPO_MISMATCH: { title: "Webhook 事件仓库不匹配", what: "事件中的仓库路径与项目绑定的仓库不一致，平台拒绝触发构建。", steps: ["确认同一 Webhook 密钥没有被配置到其他仓库", "核对项目仓库路径与事件里的 owner/repo 或 group/project", "移除错误仓库的 Webhook 后重试"] },
+  PREVIEW_REQUIRES_WEBHOOK: { title: "预览环境需要启用 Webhook", what: "PR/MR 预览依赖 Webhook 接收 pull_request / Merge Request 事件；未启用 Webhook 时预览无法工作。", steps: ["同时勾选「启用 Webhook 自动构建」", "在代码仓库 Webhook 中勾选 Pull requests / Merge request events", "保存后推送一次新提交或重开 PR/MR"] },
+  WEBHOOK_UNSUPPORTED: { title: "当前项目来源不支持 Webhook", what: "只有 GitHub 与自建 GitLab 项目提供公开回调地址；SSH 路径与示例项目不支持。", steps: ["使用 GitHub 或自建 GitLab 来源创建项目", "或继续手动触发构建", "需要自动发布时可在推送后手动构建并依赖自动发布"] },
+  INVALID_CURRENT_PASSWORD: { title: "当前密码不正确", what: "修改密码时当前密码校验失败，新密码不会生效。", steps: ["重新输入当前密码（注意大小写与输入法）", "本平台不提供找回旧密码接口，请核对保存的密码", "连续失败会触发频率限制，稍后重试"] },
+  PREVIOUS_ENV_NOT_READY: { title: "上一环境还没有成功部署", what: "晋级只能从上一环境最近一次成功部署开始。", steps: ["先在上一环境完成一次成功部署", "确认部署状态为 SUCCEEDED 而不是 FAILED/ROLLED_BACK", "或检查环境顺序是否配置正确"] },
+  SOURCE_DEPLOYMENT_NOT_READY: { title: "来源部署未成功", what: "只有状态为 SUCCEEDED 的部署可以作为晋级来源。", steps: ["选择上一环境的成功部署", "失败部署先重试或回滚后再晋级"] },
+  SOURCE_DEPLOYMENT_ENV_MISMATCH: { title: "来源部署不属于上一环境", what: "晋级目标环境只能使用它前一个环境的成功部署。", steps: ["检查环境顺序与部署详情里的部署环境", "清除 from_deployment_id 让平台自动选择上一环境最近成功部署"] },
+  SOURCE_ARTIFACT_MISSING: { title: "来源构建的镜像产物不存在", what: "晋级需要复用来源构建的镜像 artifact 与 digest。", steps: ["重新构建来源环境镜像", "在成功部署后再次晋级"] },
+  SPEC_NEEDS_INPUT: { title: "晋级生成的 AppSpec 需要补全", what: "目标环境的规则结果仍缺少必填字段或低置信度主机名；平台已保存待确认 spec。", steps: ["按错误 details 中的 spec_id 或重新生成查看缺失字段", "为目标 target 配置 base_domain 或填写 ingress_host", "补全后重新晋级或按向导手动确认"] },
+  APPROVAL_REQUIRED: { title: "当前环境需要审批", what: "目标环境开启了审批保护，部署请求已提交等待审批人同意。", steps: ["到项目部署页查看待审批请求", "由具备 deployment.approve 的成员审批（发起人不能审批自己的请求）", "达到所需人数后平台自动执行部署"] },
+  APPROVAL_NOT_PENDING: { title: "审批请求已处理", what: "该请求已经通过、被拒绝或取消，不能重复操作。", steps: ["刷新项目部署页查看最新状态", "需要再次发布时重新发起晋级或部署"] },
+  APPROVAL_SELF_VOTE_FORBIDDEN: { title: "不能审批自己的请求", what: "为了保证复核有效，发起人不能审批自己的部署/晋级请求。", steps: ["请其他具备 deployment.approve 的成员审批", "发起人如需撤回可以取消请求", "如无人可审批，请空间 owner 调整角色权限"] },
+  APPROVAL_ALREADY_VOTED: { title: "你已经审批过该请求", what: "每个审批人对同一请求只能提交一次意见。", steps: ["等待其他审批人处理", "需要改变决定时让发起人取消后重新提交"] },
+  APPROVAL_NOT_APPROVED: { title: "审批尚未通过", what: "只有已通过的审批请求可以执行部署。", steps: ["等待剩余审批人同意"] },
+  APPROVAL_ALREADY_EXECUTED: { title: "审批已执行过部署", what: "该审批请求已经生成过部署记录。", steps: ["到项目部署页查看部署详情"] },
+  TARGET_ENVIRONMENT_GONE: { title: "目标环境已不存在", what: "审批通过前环境配置被删除，无法执行。", steps: ["重新配置环境并提交审批"] },
+  TARGET_ENVIRONMENT_CHANGED: { title: "目标环境绑定已变更", what: "审批发起后目标环境的 target 被修改，旧 spec 不再适用。", steps: ["重新发起晋级或部署审批"] },
+  LAST_PLATFORM_ADMIN: { title: "不能禁用最后一个平台管理员", what: "系统必须保留至少一个启用中的平台管理员，否则无法再进入系统配置/用户管理。", steps: ["先为另一个账号开启平台管理员", "再禁用当前平台管理员", "平台管理员调整请使用运维命令/数据库流程"] },
+  RUNNER_IDENTITY_MISMATCH: { title: "Runner 身份不匹配", desc: "单 Runner 独立 Token 只能由绑定的 Runner ID 使用。", steps: ["检查 Runner 的 FAST_CICD_RUNNER_ID 是否与签发 Token 时填写的 ID 一致", "不一致时重新为正确 ID 签发 Token，或修改 Runner 配置并重启"] },
+  CREDENTIAL_IN_USE: { title: "凭证仍被引用", what: "仍有 target 或项目引用该凭证，直接撤销会导致后续构建或部署失败。", steps: ["打开「引用」查看受影响的 target 与项目", "先把引用切换到替代凭证，或由有权限成员确认强制撤销", "轮换凭证通常比撤销更适合替换密钥"] },
+  APPROVAL_REMIND_COOLDOWN: { title: "催办过于频繁", what: "同一条待审批请求 5 分钟内只能催办一次，避免重复打扰审批人。", steps: ["等待几分钟后再次催办", "审批人可在通知中直接打开项目部署页处理"] },
+  PASSWORD_RESET_INVALID: { title: "重置链接无效或已过期", what: "重置令牌不存在、已使用、已过期，或申请了更新的重置邮件使旧链接失效。", steps: ["回到登录页重新点击「忘记密码？」申请", "打开最新一封重置邮件中的链接（30 分钟内有效）", "仍失败请联系平台管理员在「用户」页重置密码"] },
+  SMTP_NOT_CONFIGURED: { title: "邮件服务未启用", what: "平台未配置或未启用 SMTP，无法发送邀请或密码重置邮件。", steps: ["联系平台管理员在「系统配置 → 邮件」配置 SMTP", "启用后重新申请找回密码", "紧急情况下可由平台管理员直接重置密码"] },
+  OUTBOUND_DENIED: { title: "出站访问被拒绝", what: "控制面访问代码源/AI 等外部地址被出站策略拦截。", steps: ["确认目标地址为受信任的公网 HTTPS", "自建内网实例需管理员加入出站白名单", "修正后重新保存或触发"] },
   OUTBOUND_PORT_DENIED: { title: "目标端口不在允许范围", what: "默认只允许 HTTPS 443/8443、HTTP 80/8080、SSH 22/2222。", steps: ["改用标准端口", "或请管理员把 host:端口 加入出站白名单", "保存后重新测试连接"] },
   OUTBOUND_DNS_FAILED: { title: "域名无法解析", what: "控制面无法解析该主机名。", steps: ["检查域名拼写", "确认集群 DNS 可解析内网域名", "改用可解析的地址后重试"] },
   OUTBOUND_REDIRECT_DENIED: { title: "目标返回重定向", what: "平台不跟随重定向，避免跳转到内网地址。", steps: ["直接填写最终地址（GitLab 实例根地址）", "确认反向代理没有强制跳转", "保存后重新测试连接"] },
@@ -381,6 +406,15 @@ const state = {
   aiStatus: null,
   notifications: null,
   projectNotifications: null,
+  reset: null,
+  projectWebhooks: {},
+  webhookSecret: null,
+  runnerTokenSecret: null,
+  projectEnvironments: {},
+  projectApprovals: {},
+  projectPreviews: {},
+  adminUsers: null,
+  runners: null,
   invite: null,
   onboarding: null,
   credentialTest: null,
@@ -516,7 +550,7 @@ function preflightCard() {
   const targetDetail = !pf.targetKnown
     ? "无 target.read 权限，无法读取 target 列表"
     : pf.targetReady
-      ? `${pf.targets.length} 个可用：${pf.targets.slice(0, 2).map((target) => esc(target.name)).join("、")}${pf.targets.length > 2 ? " 等" : ""}`
+      ? `${pf.targets.length} 个可用：${pf.targets.slice(0, 2).map((target) => esc(target.name)).join("、")}${pf.targets.length > 2 ? " 等" : ""}${pf.targets[0] ? ` · 默认配额 ${esc(quotaBrief(pf.targets[0]))}` : ""}`
       : "还没有 Kubernetes target；部署前必须至少有一个，namespace 与域名可沿用推荐值";
   const registryDetail = !pf.credKnown
     ? "无 credential.read 权限，无法读取凭证列表"
@@ -751,13 +785,18 @@ function showLogin() {
   state.user = null;
   $("#app-panel").hidden = true;
   $("#invite-panel").hidden = true;
+  $("#reset-panel").hidden = true;
   $("#login-panel").hidden = false;
   $("#login-password").value = "";
+  $("#logout").hidden = true;
+  $("#change-password").hidden = true;
+  state.reset = null;
 }
 
 function showApp() {
   $("#login-panel").hidden = true;
   $("#invite-panel").hidden = true;
+  $("#reset-panel").hidden = true;
   $("#app-panel").hidden = false;
 }
 
@@ -784,8 +823,11 @@ async function loadMe() {
   state.user = me.user;
   state.spaces = me.spaces || [];
   $("#logout").hidden = false;
+  $("#change-password").hidden = false;
   const version = await api("/version").catch(() => null);
   if (version && version.version) $("#version").textContent = `v${version.version}`;
+  const navUsers = $("#nav-users");
+  if (navUsers) navUsers.hidden = !(state.user && state.user.is_platform_admin);
   const navPlatform = $("#nav-platform");
   if (navPlatform) navPlatform.hidden = !(state.user && state.user.is_platform_admin);
   const navSystem = $("#nav-system");
@@ -813,6 +855,10 @@ async function selectSpace(space) {
   state.deps = {};
   state.projectImages = {};
   state.projectRefs = {};
+  state.projectEnvironments = {};
+  state.projectApprovals = {};
+  state.projectPreviews = {};
+  state.projectWebhooks = {};
   state.buildDrafts = {};
   state.dockerScan = null;
   state.loadedAt = { details: {}, deps: {} };
@@ -927,7 +973,7 @@ function requiredPermission(route) {
   if (route.name === "credentialsNew") return canAny(["credential.create_private", "credential.create_shared"]) ? null : "credential.create_private";
   if (route.name === "resources") return canAny(["credential.read", "target.read"]) ? null : (route.tab === "targets" ? "target.read" : "credential.read");
   if (route.name === "settings") {
-    if (route.tab === "platform" || route.tab === "system") return "__platform_admin__";
+    if (route.tab === "platform" || route.tab === "system" || route.tab === "users") return "__platform_admin__";
     return {
       members: "member.read", roles: "role.read", runners: "runner.read",
       audit: "audit.read", space: "space.read", notifications: "notification.read",
@@ -971,6 +1017,7 @@ function parseRoute() {
   }
   if (first === "deploy") return { name: "deploy", query };
   if (first === "invite" && second) return { name: "invite", token: second, query };
+  if (first === "reset-password" && second) return { name: "reset-password", token: second, query };
   if (first === "resources") return { name: "resources", tab: second || "credentials", query };
   if (first === "settings") return { name: "settings", tab: second || "members", query };
   return { name: "overview", unknown: true, query };
@@ -1002,7 +1049,7 @@ function setCrumbs(route) {
   if (route.name === "deployment") parts = ["部署", route.id.slice(0, 8)];
   if (route.name === "deploy") parts = ["部署", "新建部署"];
   if (route.name === "resources") parts = ["资源", route.tab === "targets" ? "K8s 目标" : "凭证与仓库"];
-  if (route.name === "settings") parts = ["设置与审计", { members: "成员", roles: "角色", runners: "执行器", audit: "审计", space: "空间设置", notifications: "通知", platform: "平台升级", system: "系统配置" }[route.tab] || route.tab];
+  if (route.name === "settings") parts = ["设置与审计", { members: "成员", roles: "角色", runners: "执行器", audit: "审计", notifications: "通知", space: "空间设置", users: "用户", platform: "平台升级", system: "系统配置" }[route.tab] || route.tab];
   $("#crumbs").innerHTML = crumb(parts);
 }
 
@@ -1030,6 +1077,10 @@ async function route() {
   }
   if (parsed.name === "invite") {
     await openInvite(parsed.token);
+    return;
+  }
+  if (parsed.name === "reset-password") {
+    openResetPassword(parsed.token);
     return;
   }
   if (!state.user) return;
@@ -1065,7 +1116,11 @@ async function loadRouteData(route) {
     await loadProjectDetail(route.id);
     const tasks = [loadProjectDeps(route.id), loadProjectImages(route.id)];
     if (route.tab === "builds" || route.tab === "settings") tasks.push(loadProjectRefs(route.id));
+    if (route.tab === "settings" && can("project.read")) tasks.push(loadProjectWebhook(route.id).catch(() => {}));
+    if (route.tab === "settings" && can("project.read")) tasks.push(loadProjectEnvironments(route.id).catch(() => {}));
     if (route.tab === "settings" && can("notification.read")) tasks.push(loadProjectNotifications(route.id).catch(() => {}));
+    if (can("project.read")) tasks.push(loadProjectPreviews(route.id).catch(() => {}));
+    if (can("deployment.read")) tasks.push(loadProjectApprovals(route.id).catch(() => {}));
     await Promise.all(tasks);
     return;
   }
@@ -1086,6 +1141,8 @@ async function loadRouteData(route) {
   }
   if (route.name === "settings" && route.tab === "platform") { await loadSelf(); }
   if (route.name === "settings" && route.tab === "system" && state.user && state.user.is_platform_admin) { await loadSystemSettings(); }
+  if (route.name === "settings" && route.tab === "users" && state.user && state.user.is_platform_admin) { await loadAdminUsers(); }
+  if (route.name === "settings" && route.tab === "runners" && can("runner.read")) { await loadRunners(); }
   if (route.name === "settings" && route.tab === "notifications" && can("notification.read")) { await loadNotifications(); }
 }
 
@@ -1439,13 +1496,18 @@ function renderProject(route) {
   else if (tab === "settings") body = projectSettingsTab(project, route.id, detail);
   else body = projectOverviewTab(project, detail, builds, deps);
 
+  const pendingApprovals = ((state.projectApprovals[route.id] && state.projectApprovals[route.id].items) || [])
+    .filter((item) => item.status === "PENDING").length;
+  const approvalBanner = pendingApprovals && tab !== "deployments"
+    ? notice("warn", `有 ${pendingApprovals} 个环境审批请求等待处理，<a class="help-inline-link" href="#/projects/${route.id}/deployments">去部署页查看并审批</a>。`)
+    : "";
   return `${pageHead(esc(project.name), `${esc(sourceLabel(project.source_kind))} · <span class="mono">${esc(project.image_repository || "未设置镜像仓库")}</span>`, `
       <span class="badge ${statusTone(project.status)}">${esc(project.status)}</span>
       <button class="btn" type="button" data-action="refresh">刷新</button>
       <button class="btn primary" type="button" data-action="deploy-new" data-project="${project.id}" ${disabledAttr(can("deployment.create"), "deployment.create")}>新建部署</button>
     `)}
     ${tabs}
-    <div class="stack" data-tab-panel>${body}</div>`;
+    <div class="stack" data-tab-panel>${approvalBanner}${body}</div>`;
 }
 
 function projectTab(id, tab, label, active) {
@@ -1947,6 +2009,143 @@ function projectBuildsTab(projectId, builds, project, detail) {
     </div>`;
 }
 
+async function loadProjectApprovals(projectId, force = false) {
+  const cached = state.projectApprovals[projectId];
+  if (!force && cached && Date.now() - (cached.loadedAt || 0) < 5000) return cached;
+  const data = await api(`/spaces/${state.space.id}/projects/${projectId}/approvals`);
+  state.projectApprovals[projectId] = { items: data.items || [], loadedAt: Date.now() };
+  return state.projectApprovals[projectId];
+}
+
+function approvalBadge(status) {
+  const tone = { PENDING: "warn", APPROVED: "ok", REJECTED: "err", CANCELED: "muted", EXPIRED: "muted" }[status] || "muted";
+  const label = { PENDING: "待审批", APPROVED: "已通过", REJECTED: "已拒绝", CANCELED: "已取消", EXPIRED: "已过期" }[status] || status;
+  return `<span class="badge ${tone}">${esc(label)}</span>`;
+}
+
+async function loadProjectPreviews(projectId, force = false) {
+  const cached = state.projectPreviews[projectId];
+  if (!force && cached && Date.now() - (cached.loadedAt || 0) < 5000) return cached;
+  const data = await api(`/spaces/${state.space.id}/projects/${projectId}/previews`);
+  state.projectPreviews[projectId] = { items: data.items || [], loadedAt: Date.now() };
+  return state.projectPreviews[projectId];
+}
+
+function previewBadge(status) {
+  const tone = { PENDING: "warn", DEPLOYING: "ai", ACTIVE: "ok", FAILED: "err", CLOSED: "muted", EXPIRED: "muted" }[status] || "muted";
+  const label = { PENDING: "等待构建", DEPLOYING: "部署中", ACTIVE: "运行中", FAILED: "失败", CLOSED: "已关闭", EXPIRED: "已过期" }[status] || status;
+  return `<span class="badge ${tone}">${esc(label)}</span>`;
+}
+
+function projectPreviewsCard(projectId) {
+  const project = projectOf(projectId);
+  const entry = state.projectPreviews[projectId];
+  const items = (entry && entry.items) || [];
+  if (!project || (!project.preview_enabled && items.length === 0)) return "";
+  const editable = can("project.update");
+  const rows = items.map((item) => {
+    const open = !["CLOSED", "EXPIRED"].includes(item.status);
+    const provider = item.provider === "github" ? "PR" : "MR";
+    const branch = item.source_branch ? `${item.source_branch}${item.target_branch ? ` → ${item.target_branch}` : ""}` : (item.commit_sha ? item.commit_sha.slice(0, 8) : "—");
+    const build = item.build_id ? `<a class="mono" href="#/builds/${esc(item.build_id)}">${esc(String(item.build_id).slice(0, 8))}</a>` : "—";
+    const deployment = item.deployment_id ? `<a class="mono" href="#/deployments/${esc(item.deployment_id)}">${esc(String(item.deployment_id).slice(0, 8))}</a>` : "—";
+    const url = item.url ? `<a class="mono" href="${esc(item.url)}" target="_blank" rel="noreferrer">${esc(item.host || item.url)}</a>` : (item.host ? `<span class="mono">${esc(item.host)}</span>` : "—");
+    const action = open && editable ? `<button class="btn sm danger" type="button" data-action="preview-close" data-id="${esc(item.id)}" data-project="${esc(projectId)}" data-pr="${esc(String(item.pr_number))}">关闭清理</button>` : "";
+    return [
+      td(`<span class="cell-title">${esc(provider)} #${esc(String(item.pr_number))}</span><div class="cell-sub">${esc(item.provider === "github" ? "GitHub" : "GitLab")}</div>`),
+      td(`${esc(item.title || "—")}<div class="cell-sub">${esc(branch)}${item.commit_sha ? ` · <span class="mono">${esc(item.commit_sha.slice(0, 8))}</span>` : ""}</div>`),
+      td(`${previewBadge(item.status)}${item.error_code ? `<div class="cell-sub mono">${esc(item.error_code)}</div>` : ""}${item.error_detail ? `<div class="cell-sub" title="${esc(item.error_detail)}">${esc(shortDigest(item.error_detail, 40))}</div>` : ""}`),
+      td(build),
+      td(deployment, "col-optional"),
+      td(url, "col-optional"),
+      td(`${esc(fmtTime(item.expires_at))}${item.closed_at ? `<div class="cell-sub">关闭 ${esc(fmtTime(item.closed_at))}</div>` : ""}`, "col-optional"),
+      td(`<div class="actions">${action || "—"}</div>`, "right"),
+    ];
+  });
+  return `<div class="card">
+      <div class="card-head"><div><div class="card-title">PR / MR 预览环境</div><div class="card-sub">每个 PR/MR 使用独立应用名与域名；关闭/合并或到期后自动清理集群资源</div></div><div class="right"><span class="badge ${items.some((item) => !["CLOSED", "EXPIRED"].includes(item.status)) ? "warn" : "muted"}">活跃 ${items.filter((item) => !["CLOSED", "EXPIRED"].includes(item.status)).length}</span></div></div>
+      <div class="card-body tight">${table([th("PR / MR"), th("标题 / 分支"), th("状态"), th("构建"), th("部署", "col-optional"), th("访问地址", "col-optional"), th("有效期", "col-optional"), th("", "right")], rows, project.preview_enabled ? "尚未收到 PR/MR 事件。在 GitHub/GitLab Webhook 中勾选 Pull request / Merge request 事件即可自动触发。" : "PR/MR 预览环境已关闭。")}</div>
+    </div>`;
+}
+
+function confirmClosePreview(projectId, previewId, prNumber) {
+  openModal(`关闭预览环境 #${prNumber || ""}`, `
+    <p>将删除该 PR/MR 在目标 namespace 中的 Deployment / Service / Ingress 及平台托管的 ConfigMap / Secret。</p>
+    ${notice("warn", "关闭后该预览链接失效；重新打开 PR/MR 或推送新提交会重新创建。")}
+  `, `<button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn danger" type="button" data-action="do-close-preview" data-id="${esc(previewId)}" data-project="${esc(projectId)}">确认关闭并清理</button>`);
+}
+
+async function closeProjectPreview(projectId, previewId, button) {
+  if (button) setBusy(button, true);
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/${projectId}/previews/${previewId}/close`, { method: "POST", body: {} });
+    closeModal();
+    toast(data.warning ? `预览已关闭（${data.warning}）` : "预览环境已关闭并清理集群资源", data.warning ? "warn" : "ok");
+    await loadProjectPreviews(projectId, true).catch(() => {});
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+    if (button) setBusy(button, false);
+  }
+}
+
+function projectApprovalsCard(projectId) {
+  if (!can("deployment.read")) return "";
+  const entry = state.projectApprovals[projectId];
+  const items = (entry && entry.items) || [];
+  const sorted = items.slice().sort((a, b) => {
+    const pa = a.status === "PENDING" ? 0 : 1;
+    const pb = b.status === "PENDING" ? 0 : 1;
+    if (pa !== pb) return pa - pb;
+    return new Date(b.created_at) - new Date(a.created_at);
+  });
+  const canApprove = can("deployment.approve");
+  const canCreate = can("deployment.create");
+  const canConfirm = can("deployment.confirm");
+  const rows = sorted.map((item) => {
+    const votes = item.votes || [];
+    const approves = votes.filter((vote) => vote.decision === "APPROVE").length;
+    const rejects = votes.filter((vote) => vote.decision === "REJECT").length;
+    const self = item.requested_by && state.user && item.requested_by === state.user.id;
+    const progress = `同意 ${approves}/${item.required_approvals || 1}${rejects ? ` · 拒绝 ${rejects}` : ""}`;
+    const voteNames = votes.map((vote) => `${vote.approver_display_name || vote.approver_email || String(vote.user_id).slice(0, 8)}:${vote.decision === "APPROVE" ? "同意" : "拒绝"}`).join(" · ");
+    const source = item.source_deployment_id
+      ? `${esc(item.from_environment || "上一环境")} → <a class="mono" href="#/deployments/${esc(item.source_deployment_id)}">${esc(String(item.source_deployment_id).slice(0, 8))}</a>`
+      : "直接部署";
+    const requester = item.requested_by ? `<span class="mono" title="${esc(item.requested_by)}">${esc(String(item.requested_by).slice(0, 8))}</span>` : "系统 / 自动晋级";
+    let actions = "";
+    if (item.status === "PENDING") {
+      if (canApprove && !self) {
+        actions += `<button class="btn sm primary" type="button" data-action="approval-decide" data-decision="APPROVE" data-id="${item.id}" data-project="${projectId}">同意</button>
+          <button class="btn sm danger" type="button" data-action="approval-decide" data-decision="REJECT" data-id="${item.id}" data-project="${projectId}">拒绝</button>`;
+      } else if (canApprove && self) {
+        actions += `<span class="tip" title="发起人不能审批自己的请求">发起人不可审批</span>`;
+      }
+      if (canCreate) actions += `<button class="btn sm" type="button" data-action="approval-remind" data-id="${item.id}" data-project="${projectId}">催办</button>
+        <button class="btn sm" type="button" data-action="approval-cancel" data-id="${item.id}" data-project="${projectId}">取消</button>`;
+    } else if (item.status === "APPROVED") {
+      if (item.deployment_id) actions += `<a class="btn sm" href="#/deployments/${esc(item.deployment_id)}">查看部署</a>`;
+      else if (canConfirm) actions += `<button class="btn sm primary" type="button" data-action="approval-execute" data-id="${item.id}" data-project="${projectId}">重试执行</button>`;
+      if (item.execution_error) actions += `<div class="hint" title="${esc(item.execution_error)}">执行失败：${esc(shortDigest(item.execution_error, 40))}</div>`;
+    }
+    return [
+      td(`${approvalBadge(item.status)}${item.decision_note ? `<div class="cell-sub">${esc(item.decision_note)}</div>` : ""}`),
+      td(`<b>${esc(item.target_environment || "—")}</b>`),
+      td(source, "col-optional"),
+      td(`<span class="mono">${esc(shortDigest(item.image_digest, 19))}</span>`, "col-optional"),
+      td(`${esc(progress)}${voteNames ? `<div class="cell-sub">${esc(voteNames)}</div>` : ""}`, "col-optional"),
+      td(requester, "col-optional"),
+      td(`${esc(fmtTime(item.created_at))}${item.status === "PENDING" && item.expires_at ? `<div class="cell-sub">至 ${esc(fmtTime(item.expires_at))}</div>` : ""}${item.reminder_count ? `<div class="cell-sub">已催办 ${esc(String(item.reminder_count))} 次</div>` : ""}`, "col-optional"),
+      td(`<div class="actions">${actions || "—"}</div>`, "right"),
+    ];
+  });
+  return `<div class="card">
+      <div class="card-head"><div><div class="card-title">环境审批</div><div class="card-sub">受审批保护的环境在审批通过后才会部署；发起人不能审批自己的请求</div></div><div class="right"><span class="badge ${sorted.some((item) => item.status === "PENDING") ? "warn" : "muted"}">待审批 ${sorted.filter((item) => item.status === "PENDING").length}</span></div></div>
+      <div class="card-body tight">${table([th("状态"), th("目标环境"), th("来源", "col-optional"), th("镜像 digest", "col-optional"), th("审批进度", "col-optional"), th("发起人", "col-optional"), th("创建时间", "col-optional"), th("", "right")], rows, "暂无环境审批请求。")}</div>
+    </div>`;
+}
+
 function projectDepsTab(projectId, deps) {
   const body = deps.map((dep) => [
     td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a><div class="cell-sub">${esc(dep.id.slice(0, 8))}</div>`),
@@ -1956,9 +2155,13 @@ function projectDepsTab(projectId, deps) {
     td(esc(fmtTime(dep.created_at)), "col-optional"),
     td(`<div class="actions"><a class="btn sm" href="#/deployments/${dep.id}">详情</a></div>`, "right"),
   ]);
-  return `<div class="card">
+  return `<div class="stack">
+      ${projectPreviewsCard(projectId)}
+      ${projectApprovalsCard(projectId)}
+      <div class="card">
       <div class="card-head"><div><div class="card-title">部署记录</div><div class="card-sub">回滚会生成新的 revision，不重新构建</div></div><div class="right"><a class="btn primary sm" href="#/deploy?project=${projectId}">新建部署</a></div></div>
       <div class="card-body tight">${table([th("Revision"), th("状态"), th("镜像 digest", "col-optional"), th("错误码", "col-optional"), th("时间", "col-optional"), th("", "right")], body, "暂无部署记录。")}</div>
+    </div>
     </div>`;
 }
 
@@ -2040,7 +2243,214 @@ function projectSettingsTab(project, projectId, detail) {
         </form>
       </div>
     </div>
+    ${projectEnvironmentsCard(project)}
+    ${projectWebhookCard(project)}
     ${projectNotifyCard(project)}`;
+}
+
+// 项目设置里的部署环境与晋级链：有序环境列表，每个环境绑定一个 target。
+function projectEnvironmentsCard(project) {
+  const editable = can("project.update");
+  const disabled = disabledAttr(editable, "project.update");
+  const entry = state.projectEnvironments[project.id];
+  if (!entry) {
+    return `<div class="card">
+      <div class="card-head"><div><div class="card-title">部署环境与晋级链</div><div class="card-sub">dev / staging / prod 等有序环境</div></div></div>
+      <div class="card-body"><div class="row between"><span class="hint">部署环境暂未加载或不可用。</span><button class="btn sm" type="button" data-action="refresh">重新加载</button></div></div>
+    </div>`;
+  }
+  const draft = entry.draft || [];
+  const targets = state.targets || [];
+  const targetName = (id) => {
+    const t = targets.find((item) => item.id === id);
+    return t ? `${t.name} · ${t.namespace}` : id;
+  };
+  const targetOptions = (selected) => `<option value="">选择 target</option>${targets.map((t) => `<option value="${t.id}" ${t.id === selected ? "selected" : ""}>${esc(t.name)} · ${esc(t.namespace)}${t.base_domain ? ` · ${esc(t.base_domain)}` : ""}</option>`).join("")}`;
+  const rows = draft.length
+    ? draft.map((env, index) => `<div class="env-row" data-env-row data-index="${index}">
+        <span class="env-index">${index + 1}</span>
+        <input data-env-name value="${esc(env.name || "")}" placeholder="dev" ${editable ? "" : "disabled"} aria-label="环境名称">
+        <select data-env-target ${editable ? "" : "disabled"} aria-label="目标 target">${targetOptions(env.target_id)}</select>
+        <label class="check-field env-auto" title="当前环境部署成功后自动晋级到下一个环境"><input type="checkbox" data-env-auto ${env.auto_promote ? "checked" : ""} ${!editable || index === draft.length - 1 ? "disabled" : ""}><span>自动晋级</span></label>
+        <label class="check-field env-approval" title="进入该环境的部署/晋级需要其他审批人同意"><input type="checkbox" data-env-approval ${env.approval_required ? "checked" : ""} ${editable ? "" : "disabled"}><span>需审批</span></label>
+        <label class="field env-approval-count" title="需要多少个不同审批人同意（发起人不能审批自己的请求）"><select data-env-approval-count ${!editable || !env.approval_required ? "disabled" : ""}>
+          ${[1, 2, 3, 4, 5].map((n) => `<option value="${n}" ${Number(env.approval_count || 1) === n ? "selected" : ""}>${n} 人</option>`).join("")}
+        </select></label>
+        <label class="field env-approval-ttl" title="审批有效期（分钟），过期自动标记 EXPIRED"><input type="number" data-env-approval-ttl min="5" max="10080" step="5" value="${esc(String(Number(env.approval_ttl_minutes) || 1440))}" ${!editable || !env.approval_required ? "disabled" : ""} aria-label="审批有效期分钟"></label>
+        <div class="actions">
+          <button class="btn sm" type="button" data-action="env-move-up" data-project="${project.id}" data-index="${index}" ${disabled || index === 0 ? "disabled" : ""} title="上移">↑</button>
+          <button class="btn sm" type="button" data-action="env-move-down" data-project="${project.id}" data-index="${index}" ${disabled || index === draft.length - 1 ? "disabled" : ""} title="下移">↓</button>
+          <button class="btn sm danger" type="button" data-action="env-remove" data-project="${project.id}" data-index="${index}" ${disabled}>移除</button>
+        </div>
+      </div>`).join("")
+    : `<div class="empty-inline">还没有配置部署环境。添加环境并按顺序绑定 target；只配置一个环境时也可用于显式选择部署目标。</div>`;
+  const targetHint = targets.length
+    ? ""
+    : `<p class="hint">还没有 Kubernetes target。${can("target.create") ? `<button class="help-inline-link" type="button" data-action="target-drawer" data-preset="${esc(project.name)}" data-project="${project.id}">添加 K8s 目标</button>` : "请让有权限的成员添加"}</p>`;
+  const primary = draft[0] ? ` · 当前主环境 <b>${esc(draft[0].name || "未命名")}</b>（${esc(targetName(draft[0].target_id))}）` : "";
+  return `<div class="card">
+      <div class="card-head"><div><div class="card-title">部署环境与晋级链</div><div class="card-sub">按顺序形成晋级链：第一个环境是主环境/自动发布目标；后续环境可从上一环境最近一次成功部署晋级，不重新构建${primary}</div></div><div class="right"><span class="badge outline">${draft.length} 个环境</span></div></div>
+      <div class="card-body">
+        ${editable ? "" : notice("warn", esc(permissionTip("project.update")))}
+        ${notice("info", "保存后项目默认 target 会同步为第一个环境的目标；部署向导步骤 1 可选择环境，部署详情可将成功部署晋级到下一环境。「自动晋级」开启后，该环境部署成功会自动晋级到下一环境（最后一个环境不可开启，默认关闭）。「需审批」开启后，进入该环境的部署/晋级（含自动晋级）需审批人数同意（1-5 人，发起人不能审批自己的请求；关闭则立即部署），审批有效期默认 1440 分钟，过期自动失效并通知。")}
+        ${targetHint}
+        <form data-form="project-environments" data-project="${project.id}" class="stack-form">
+          <div class="env-list">${rows}</div>
+          <div class="form-actions">
+            <button class="btn" type="button" data-action="env-add" data-project="${project.id}" ${disabled}>+ 添加环境</button>
+            <button class="btn primary" type="submit" ${disabled}>保存环境与晋级链</button>
+          </div>
+        </form>
+      </div>
+    </div>`;
+}
+
+async function loadProjectEnvironments(projectId, force = false) {
+  const cached = state.projectEnvironments[projectId];
+  if (!force && cached && Date.now() - (cached.loadedAt || 0) < 8000) return cached;
+  const data = await api(`/spaces/${state.space.id}/projects/${projectId}/environments`);
+  const items = data.items || [];
+  state.projectEnvironments[projectId] = {
+    items,
+    draft: items.map((env) => ({
+      name: env.name || "", target_id: env.target_id || "", auto_promote: !!env.auto_promote,
+      approval_required: !!env.approval_required, approval_count: Number(env.approval_count) || 1,
+      approval_ttl_minutes: Number(env.approval_ttl_minutes) || 1440,
+    })),
+    loadedAt: Date.now(),
+  };
+  return state.projectEnvironments[projectId];
+}
+
+function syncEnvironmentDraft(projectId) {
+  const entry = state.projectEnvironments[projectId];
+  if (!entry) return;
+  const form = document.querySelector(`[data-form="project-environments"][data-project="${projectId}"]`);
+  if (form) {
+    entry.draft = Array.from(form.querySelectorAll("[data-env-row]")).map((row) => ({
+      name: (row.querySelector("[data-env-name]") || {}).value || "",
+      target_id: (row.querySelector("[data-env-target]") || {}).value || "",
+      auto_promote: !!((row.querySelector("[data-env-auto]") || {}).checked),
+      approval_required: !!((row.querySelector("[data-env-approval]") || {}).checked),
+      approval_count: Number((row.querySelector("[data-env-approval-count]") || {}).value) || 1,
+      approval_ttl_minutes: Number((row.querySelector("[data-env-approval-ttl]") || {}).value) || 1440,
+    }));
+  } else if (!entry.draft) {
+    entry.draft = (entry.items || []).map((env) => ({
+      name: env.name || "", target_id: env.target_id || "", auto_promote: !!env.auto_promote,
+      approval_required: !!env.approval_required, approval_count: Number(env.approval_count) || 1,
+      approval_ttl_minutes: Number(env.approval_ttl_minutes) || 1440,
+    }));
+  }
+}
+
+async function submitProjectEnvironments(form) {
+  const projectId = form.dataset.project;
+  const rows = Array.from(form.querySelectorAll("[data-env-row]")).map((row) => ({
+    name: ((row.querySelector("[data-env-name]") || {}).value || "").trim(),
+    target_id: (row.querySelector("[data-env-target]") || {}).value || "",
+    auto_promote: !!((row.querySelector("[data-env-auto]") || {}).checked),
+    approval_required: !!((row.querySelector("[data-env-approval]") || {}).checked),
+    approval_count: Number((row.querySelector("[data-env-approval-count]") || {}).value) || 1,
+    approval_ttl_minutes: Number((row.querySelector("[data-env-approval-ttl]") || {}).value) || 1440,
+  }));
+  for (const row of rows) {
+    if (!row.name) throw new Error("每个部署环境都需要填写名称");
+    if (!row.target_id) throw new Error(`环境 ${row.name} 还没有选择 target`);
+    if (row.approval_count < 1 || row.approval_count > 5) throw new Error(`环境 ${row.name} 的审批人数必须在 1-5 之间`);
+    if (row.approval_ttl_minutes < 5 || row.approval_ttl_minutes > 10080) throw new Error(`环境 ${row.name} 的审批有效期必须在 5-10080 分钟之间`);
+  }
+  if (rows.some((row) => row.auto_promote) && rows[rows.length - 1].auto_promote) {
+    throw new Error("最后一个环境没有下一环境，不能开启自动晋级");
+  }
+  const data = await api(`/spaces/${state.space.id}/projects/${projectId}/environments`, {
+    method: "PUT",
+    body: { environments: rows },
+  });
+  const items = data.items || [];
+  state.projectEnvironments[projectId] = {
+    items,
+    draft: items.map((env) => ({
+      name: env.name || "", target_id: env.target_id || "", auto_promote: !!env.auto_promote,
+      approval_required: !!env.approval_required, approval_count: Number(env.approval_count) || 1,
+      approval_ttl_minutes: Number(env.approval_ttl_minutes) || 1440,
+    })),
+    loadedAt: Date.now(),
+  };
+  if (data.project) {
+    const idx = state.projects.findIndex((item) => item.id === projectId);
+    if (idx >= 0) state.projects[idx] = data.project;
+    if (state.details[projectId] && state.details[projectId].data) state.details[projectId].data.project = data.project;
+  }
+  toast("部署环境与晋级链已保存", "ok");
+  renderCurrent();
+}
+
+// 项目设置里的 Webhook 自动构建区块：GitHub / GitLab push & tag 事件触发构建。
+function projectWebhookCard(project) {
+  const provider = project.source_kind === "github" ? "github" : project.source_kind === "gitlab" ? "gitlab" : "";
+  if (!provider) {
+    return `<div class="card">
+      <div class="card-head"><div><div class="card-title">Webhook 自动构建</div><div class="card-sub">代码 push / tag 事件自动触发构建</div></div><div class="right"><span class="badge outline">当前来源不支持</span></div></div>
+      <div class="card-body">${notice("info", "只有 GitHub 与自建 GitLab 项目支持 Webhook；SSH 路径与内置示例不提供公开回调入口。")}</div>
+    </div>`;
+  }
+  const info = state.projectWebhooks[project.id];
+  const editable = can("project.update");
+  const disabled = disabledAttr(editable, "project.update");
+  if (!info) {
+    return `<div class="card">
+      <div class="card-head"><div><div class="card-title">Webhook 自动构建</div><div class="card-sub">代码 push / tag 事件自动触发构建</div></div></div>
+      <div class="card-body"><div class="row between"><span class="hint">Webhook 配置暂未加载或不可用。</span><button class="btn sm" type="button" data-action="refresh">重新加载</button></div></div>
+    </div>`;
+  }
+  const providerLabel = provider === "github" ? "GitHub" : "GitLab";
+  const endpoint = info.url || info.path || "";
+  const statusBadge = info.enabled
+    ? `<span class="badge ok">已启用</span>`
+    : `<span class="badge muted">未启用</span>`;
+  const secretBadge = info.secret_configured
+    ? `<span class="badge outline">密钥已配置</span>`
+    : `<span class="badge warn">未生成密钥</span>`;
+  const freshSecret = state.webhookSecret && state.webhookSecret.projectId === project.id ? state.webhookSecret.secret : "";
+  const secretBox = freshSecret
+    ? `<div class="field wide"><span class="label-hint">Webhook 密钥（仅本次显示，离开页面后不再回显）</span>
+        <div class="row webhook-endpoint"><input class="mono" readonly value="${esc(freshSecret)}" aria-label="Webhook 密钥"><button class="btn sm" type="button" data-action="copy-webhook-secret">复制密钥</button></div>
+        <span class="hint">请立即填入 ${providerLabel} 的 Webhook 配置；平台只保存加密后的密文。</span></div>`
+    : "";
+  const setupGuide = provider === "github"
+    ? `在仓库 <b>Settings → Webhooks → Add webhook</b>：Payload URL 填上方地址，Content type 选 <span class="mono">application/json</span>，Secret 填 Webhook 密钥，事件选择 <b>Just the push event</b>；启用 PR 预览时额外勾选 <b>Pull requests</b>。`
+    : `在项目 <b>Settings → Webhooks → Add new webhook</b>：URL 填上方地址，Secret token 填 Webhook 密钥，勾选 <b>Push events</b>（tag 事件可一并勾选 <b>Tag push events</b>）；启用 MR 预览时额外勾选 <b>Merge request events</b>。`;
+  const lastRun = info.last_build_id
+    ? `<a href="#/builds/${esc(info.last_build_id)}">构建 ${esc(String(info.last_build_id).slice(0, 8))}</a>${info.last_triggered_at ? ` · ${esc(fmtTime(info.last_triggered_at))}` : ""}`
+    : "尚未触发";
+  return `<div class="card">
+      <div class="card-head"><div><div class="card-title">Webhook 自动构建</div><div class="card-sub">代码 push / tag 事件自动触发构建；构建成功后可按「发布自动化」继续自动发布</div></div><div class="right">${statusBadge} ${secretBadge}</div></div>
+      <div class="card-body">
+        ${editable ? "" : notice("warn", esc(permissionTip("project.update")))}
+        ${info.supported === false ? notice("warn", "当前项目来源暂不支持 Webhook。") : ""}
+        <div class="summary-list">
+          <div class="summary-row"><b>回调地址</b><span><div class="row webhook-endpoint"><input class="mono" readonly value="${esc(endpoint)}" aria-label="Webhook 回调地址"><button class="btn sm" type="button" data-action="copy-webhook-url" data-url="${esc(endpoint)}">复制地址</button></div></span></div>
+          <div class="summary-row"><b>最近触发</b><span>${lastRun}</span></div>
+        </div>
+        <div class="divider"></div>
+        <form data-form="project-webhook" data-project="${project.id}" class="stack-form">
+          ${secretBox}
+          ${notice("info", setupGuide + " 配置完成后可用代码源的测试推送或 push 一次提交验证；签名/令牌错误会返回 401，事件不会创建构建。")}
+          <div class="form-grid">
+            <label class="check-field"><input type="checkbox" name="enabled" ${info.enabled ? "checked" : ""} ${editable ? "" : "disabled"}><span>启用 Webhook 自动构建</span></label>
+            <label class="field">允许触发的分支 / tag<input name="refs" value="${esc((info.refs || []).join(", "))}" placeholder="留空表示所有分支和 tag" ${editable ? "" : "disabled"}><span class="hint">逗号分隔、精确匹配；可填 main、release 或 refs/tags/v1.0，不支持通配符（PR/MR 事件不受此过滤）</span></label>
+            <label class="check-field"><input type="checkbox" name="preview_enabled" ${info.preview_enabled ? "checked" : ""} ${editable ? "" : "disabled"}><span>启用 PR / MR 预览环境（需同时启用 Webhook）</span></label>
+            <label class="field">预览环境 TTL（分钟）<input name="preview_ttl_minutes" type="number" min="15" max="10080" step="5" value="${esc(String(info.preview_ttl_minutes || 1440))}" ${editable ? "" : "disabled"}><span class="hint">15-10080 分钟；到期自动清理预览资源。需要项目 target 配置 Base Domain</span></label>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" type="submit" ${disabled}>保存 Webhook 设置</button>
+            <button class="btn" type="button" data-action="webhook-rotate" data-project="${project.id}" ${disabled}>${info.secret_configured ? "轮换密钥并启用" : "生成密钥并启用"}</button>
+            ${info.secret_configured ? `<button class="btn danger" type="button" data-action="webhook-delete" data-project="${project.id}" ${disabled}>停用并清除密钥</button>` : ""}
+          </div>
+        </form>
+      </div>
+    </div>`;
 }
 
 // 项目设置里的通知订阅区块：项目级渠道 + 空间级渠道对该项目同样生效。
@@ -2196,8 +2606,9 @@ function autoDeployNotice(attempt) {
     SUCCEEDED: "自动发布成功",
     FAILED: "自动发布失败",
     SKIPPED: "自动发布已跳过",
+    PENDING_APPROVAL: "环境审批待处理",
   };
-  const tones = { STARTED: "info", SUCCEEDED: "ok", FAILED: "warn", SKIPPED: "warn" };
+  const tones = { STARTED: "info", SUCCEEDED: "ok", FAILED: "warn", SKIPPED: "warn", PENDING_APPROVAL: "info" };
   const label = labels[attempt.status] || "自动发布";
   const reason = attempt.reason ? ` · ${esc(attempt.reason)}` : "";
   const reasonCode = attempt.reason_code ? `（${esc(attempt.reason_code)}）` : "";
@@ -2271,6 +2682,18 @@ function renderDeployment(route) {
     health = typeof dep.health_result === "string" ? JSON.parse(dep.health_result) : (dep.health_result || {});
   } catch { health = {}; }
   const access = health.access_url || health.AccessURL;
+  const preflight = health.preflight || null;
+  const preflightQuotaEntries = preflight && preflight.quota ? Object.entries(preflight.quota) : [];
+  const preflightHTML = preflight ? `<div class="card">
+      <div class="card-head"><div><div class="card-title">部署预检快照</div><div class="card-sub">namespace、ResourceQuota 与预检告警；配额不足会在 apply 前中止</div></div><div class="right"><span class="badge ${dep.error_code === "QUOTA_EXCEEDED" || dep.error_code === "PREFLIGHT_FAILED" ? "warn" : "ok"}">${dep.error_code === "QUOTA_EXCEEDED" ? "配额不足" : "已执行"}</span></div></div>
+      <div class="card-body">
+        <div class="meta-grid">
+          <div class="meta-item"><div class="m-label">Namespace 存在</div><div class="m-value">${preflight.namespace_exists === false ? "否" : "是"}</div></div>
+          <div class="meta-item"><div class="m-label">ResourceQuota</div><div class="m-value">${esc(quotaMapText(preflight.quota))}</div></div>
+        </div>
+        ${(preflight.warnings || []).length ? notice("warn", esc(preflight.warnings.join("；"))) : ""}
+      </div>
+    </div>` : "";
   const live = state.depStatus && state.depStatus.id === dep.id ? ((state.depStatus.data || {}).status || null) : null;
   const livePods = live && live.pods && live.pods.length ? live.pods : pods;
   const clusterEvents = (live && live.events) || [];
@@ -2313,10 +2736,12 @@ function renderDeployment(route) {
   const eventText = events.map((event) => `[${event.phase}] ${event.message}`).join("\n");
   const terminal = ["SUCCEEDED", "FAILED", "ROLLED_BACK"].includes(dep.status);
   const rollbackable = dep.revision >= 2;
+  const nextEnv = data.next_environment || "";
   return `${pageHead(`部署 revision ${dep.revision}`, `${esc(project ? project.name : "—")} · <span class="mono">${esc(dep.app_name || "—")}</span>`, `
       <span id="dep-live" class="badge ${statusTone(dep.status)}">${esc(dep.status)}</span>
       <button class="btn" type="button" data-action="refresh">刷新</button>
       <a class="btn" href="#/projects/${dep.project_id}/deployments">项目部署</a>
+      ${nextEnv && can("deployment.create") ? `<button class="btn primary" type="button" data-action="promote" data-id="${dep.id}" data-env="${esc(nextEnv)}" data-project="${dep.project_id}">晋级到 ${esc(nextEnv)}</button>` : ""}
       <button class="btn primary" type="button" data-action="retry" data-id="${dep.id}" ${dep.status === "FAILED" && can("deployment.create") ? "" : "hidden"}>重试部署</button>
       <button class="btn danger" type="button" data-action="rollback" data-id="${dep.id}" ${rollbackable && can("deployment.rollback") ? "" : `disabled title="${esc(can("deployment.rollback") ? "没有可回滚的上一 revision" : permissionTip("deployment.rollback"))}"`}>回滚到上一 revision</button>
     `)}
@@ -2334,17 +2759,20 @@ function renderDeployment(route) {
           <div class="meta-grid">
             <div class="meta-item"><div class="m-label">镜像 digest</div><div class="m-value">${esc(dep.image_digest || "—")}</div></div>
             <div class="meta-item"><div class="m-label">应用名</div><div class="m-value">${esc(dep.app_name || "—")}</div></div>
+            <div class="meta-item"><div class="m-label">部署环境</div><div class="m-value">${esc(dep.environment || "默认")}</div></div>
             <div class="meta-item"><div class="m-label">目标</div><div class="m-value">${esc(dep.target_id || "—")}</div></div>
             <div class="meta-item"><div class="m-label">Plan</div><div class="m-value">${esc(data.plan && data.plan.plan_hash ? data.plan.plan_hash.slice(0, 18) : "—")}</div></div>
             <div class="meta-item"><div class="m-label">开始</div><div class="m-value">${esc(fmtTime(dep.started_at))}</div></div>
             <div class="meta-item"><div class="m-label">结束</div><div class="m-value">${esc(fmtTime(dep.finished_at))}</div></div>
             <div class="meta-item"><div class="m-label">耗时</div><div class="m-value">${esc(fmtDuration(dep.started_at, dep.finished_at))}</div></div>
             <div class="meta-item"><div class="m-label">回滚自</div><div class="m-value">${esc(dep.rollback_of || "—")}</div></div>
+            <div class="meta-item"><div class="m-label">晋级自</div><div class="m-value">${dep.promoted_from ? `<a class="mono" href="#/deployments/${esc(dep.promoted_from)}">${esc(dep.promoted_from.slice(0, 8))}</a>` : "—"}</div></div>
             <div class="meta-item"><div class="m-label">触发方式</div><div class="m-value">${dep.trigger_build_id ? `构建成功后自动发布 · <a class="mono" href="#/builds/${dep.trigger_build_id}">${esc(dep.trigger_build_id.slice(0, 8))}</a>` : "手动部署"}</div></div>
           </div>
         </div>
       </div>
 
+      ${preflightHTML}
       <div class="card">
         <div class="card-head">
           <div><div class="card-title">运行状态</div><div class="card-sub">${live ? `集群实时快照 · ${esc(fmtTime(live.fetched_at))}` : "读取集群当前副本、就绪与事件"}</div></div>
@@ -2418,13 +2846,22 @@ async function initWizard(query) {
       secRowsExtra: 0,
       cmPairExtras: {},
       secPairExtras: {},
+      environment: query.get("env") || "",
     };
   } else {
     if (buildId) state.wizard.buildId = buildId;
     if (artifactId) state.wizard.artifactId = artifactId;
+    if (query.get("env")) state.wizard.environment = query.get("env");
   }
   if (projectId) {
-    await Promise.all([loadProjectDetail(projectId), loadProjectImages(projectId)]);
+    await Promise.all([
+      loadProjectDetail(projectId),
+      loadProjectImages(projectId),
+      loadProjectEnvironments(projectId).catch(() => {}),
+    ]);
+    const envs = projectEnvironmentsOf(projectId);
+    const envNames = envs.map((env) => env.name);
+    if (!envNames.includes(state.wizard.environment)) state.wizard.environment = envNames[0] || "";
     const detail = detailOf(projectId);
     const builds = ((detail && detail.builds) || []).filter((build) => build.status === "SUCCEEDED");
     const images = projectImagesOf(projectId);
@@ -2438,6 +2875,11 @@ async function initWizard(query) {
     }
     if (!state.wizard.buildId && builds.length) state.wizard.buildId = builds[0].id;
   }
+}
+
+function projectEnvironmentsOf(projectId) {
+  const entry = state.projectEnvironments[projectId];
+  return (entry && entry.items) || [];
 }
 
 function renderWizard() {
@@ -2465,6 +2907,10 @@ function renderWizard() {
       : wizard.step === 3
         ? wizardStepHealth(wizard)
         : wizardStepConfirm(wizard);
+  const pendingEnv = project ? projectEnvironmentsOf(project.id).find((env) => env.name === wizard.environment) : null;
+  const approvalNotice = wizard.step === 4 && pendingEnv && pendingEnv.approval_required
+    ? notice("warn", `部署环境 <b>${esc(pendingEnv.name)}</b> 开启了审批保护：需要 <b>${esc(String(pendingEnv.approval_count || 1))}</b> 位不同审批人同意（发起人不能审批自己的请求）；点击部署后只提交审批，审批通过后才会部署。`)
+    : "";
 
   const footer = `<div class="wizard-footer">
       <span class="hint">步骤 ${wizard.step}/4 · ${esc(stepLabels[wizard.step - 1])}</span>
@@ -2481,6 +2927,7 @@ function renderWizard() {
       <a class="btn" href="#/deployments">部署列表</a>
     `)}
     ${wizard.error ? notice("err", esc(wizard.error)) : ""}
+    ${approvalNotice}
     <div class="card">
       <div class="card-body">${steps}</div>
       <div class="card-body step-panel">${body}</div>
@@ -2495,7 +2942,7 @@ function wizardPreflight(project) {
   const targetReady = Boolean(project && project.target_id);
   const registryReady = Boolean(project && project.registry_credential_id) || registries.length > 0;
   const targetDetail = targetReady
-    ? `已绑定 ${esc(target ? `${target.name} · ${target.namespace}` : shortDigest(project.target_id, 12))}`
+    ? `已绑定 ${esc(target ? `${target.name} · ${target.namespace}` : shortDigest(project.target_id, 12))}${target ? ` · 配额 ${esc(quotaBrief(target))}` : ""}`
     : "项目未绑定 target；部署需要集群地址、namespace 与域名";
   const registryDetail = project && project.registry_credential_id
     ? "项目已绑定镜像仓库凭证"
@@ -2570,7 +3017,10 @@ function wizardStepBasic(wizard, project, builds) {
       ? permissionTip("project.build")
       : registryBlocked ? "缺少 registry 凭证，构建无法推送镜像" : "";
   const target = project && project.target_id ? state.targets.find((item) => item.id === project.target_id) : null;
-  const targetNamespace = (target && target.namespace) || "目标 namespace";
+  const wizardEnvs = project ? projectEnvironmentsOf(project.id) : [];
+  const selectedEnvInfo = wizardEnvs.find((env) => env.name === wizard.environment) || null;
+  const selectedEnvTarget = selectedEnvInfo ? state.targets.find((item) => item.id === selectedEnvInfo.target_id) : null;
+  const targetNamespace = (selectedEnvTarget && selectedEnvTarget.namespace) || (target && target.namespace) || "目标 namespace";
   const aiStatus = state.aiStatus || {};
   const aiReady = !!aiStatus.ready;
   const aiSummary = aiReady
@@ -2588,6 +3038,10 @@ function wizardStepBasic(wizard, project, builds) {
         <label class="field">项目<select name="project_id" data-wizard-project>${projectOptions}</select></label>
         <label class="field">成功构建<select name="build_id" data-wizard-build>${buildOptions}</select></label>
         ${images.length ? `<label class="field">部署镜像<select name="artifact_id" data-wizard-artifact>${imageOptions}</select></label>` : ""}
+        ${wizardEnvs.length ? `<label class="field">部署环境<select name="environment" data-wizard-env><option value="">不指定（使用项目绑定 target）</option>${wizardEnvs.map((env) => {
+          const envTarget = state.targets.find((item) => item.id === env.target_id);
+          return `<option value="${esc(env.name)}" ${wizard.environment === env.name ? "selected" : ""}>${esc(env.name)} · ${esc(envTarget ? `${envTarget.name} · ${envTarget.namespace}` : env.target_id)}</option>`;
+        }).join("")}</select><span class="hint">生成与部署都将绑定该环境的 target 与 namespace；切换环境需重新生成 AppSpec</span></label>` : ""}
       </div>
       <div class="form-actions">
         <button class="btn primary" type="button" data-action="wizard-generate" ${generateReason ? `disabled title="${esc(generateReason)}"` : ""}>生成 AppSpec</button>
@@ -2597,7 +3051,7 @@ function wizardStepBasic(wizard, project, builds) {
     </div>
     <div class="form-section"><div class="form-section-title">同步与 AI</div>
       <div class="form-grid">
-        <label class="check-field"><input type="checkbox" data-wizard-sync ${wizard.syncCluster === false ? "" : "checked"}><span>生成时同步集群当前部署（${esc(targetNamespace)}）</span></label>
+        <label class="check-field"><input type="checkbox" data-wizard-sync ${wizard.syncCluster === false ? "" : "checked"}><span>生成时同步集群当前部署（${esc(targetNamespace)}${selectedEnvInfo ? ` · 环境 ${esc(selectedEnvInfo.name)}` : ""}）</span></label>
         <label class="field">AI 补全方式<select data-wizard-ai>
           <option value="auto" ${wizard.aiProvider !== "rules" ? "selected" : ""}>跟随系统配置（${aiReady ? "AI 已启用" : "规则模式"}）</option>
           <option value="rules" ${wizard.aiProvider === "rules" ? "selected" : ""}>仅使用内置规则（不调用 AI）</option>
@@ -2937,7 +3391,9 @@ function wizardStepConfirm(wizard) {  const spec = wizard.raw;
   const ready = status === "PENDING_CONFIRM" || status === "CONFIRMED";
   const lowFields = Object.keys(fields).filter((path) => (fields[path].confidence || 0) < 0.6 && fields[path].origin === "ai");
   const project = projectOf(wizard.projectId);
-  const target = project && project.target_id ? state.targets.find((item) => item.id === project.target_id) : null;
+  const wizardEnvList = project ? projectEnvironmentsOf(project.id) : [];
+  const wizardEnv = wizardEnvList.find((env) => env.name === wizard.environment);
+  const target = (state.targets || []).find((item) => item.id === ((wizardEnv && wizardEnv.target_id) || (project && project.target_id)));
   const namespace = (wizard.plan && wizard.plan.namespace) || (target && target.namespace) || "未绑定 target";
   const host = (wizard.plan && wizard.plan.ingress_host) || (ingress.enabled ? ingress.host : "");
   const digest = (spec.image && spec.image.digest) || "—";
@@ -2953,6 +3409,7 @@ function wizardStepConfirm(wizard) {  const spec = wizard.raw;
           <div class="summary-row"><b>镜像 digest</b><span class="mono">${esc((spec.image && spec.image.digest) || "—")}</span></div>
           <div class="summary-row"><b>副本 / 端口</b><span>${esc(spec.replicas || 1)} 副本 · 容器 ${esc(ports.container_port || "—")} → Service ${esc(ports.service_port || "—")}</span></div>
           <div class="summary-row"><b>资源</b><span>requests ${esc(resources.requests.cpu || "—")} / ${esc(resources.requests.memory || "—")} · limits ${esc(resources.limits.cpu || "—")} / ${esc(resources.limits.memory || "—")}</span></div>
+          <div class="summary-row"><b>Namespace 配额</b><span>${esc(target ? quotaBrief(target) : "未绑定 target")}</span></div>
           <div class="summary-row"><b>Ingress</b><span>${ingress.enabled ? `${esc(ingress.host || "未填 host")}${esc(ingress.path || "/")} · ${ingress.tls ? "TLS" : "HTTP"}` : "未启用"}</span></div>
           <div class="summary-row"><b>存储</b><span>${esc(storageSummary(spec))}</span></div>
           <div class="summary-row"><b>配置与密钥</b><span>${esc(managedSummary(spec))}</span></div>
@@ -3169,22 +3626,27 @@ function renderCredentials() {
   const body = rows.map((cred) => {
     const own = state.user && cred.owner_user_id === state.user.id;
     const privateCred = cred.visibility === "private";
-    const canTest = privateCred ? (own && can("credential.test_own")) : can("credential.test_shared");
-    const canDelete = privateCred ? (own && can("credential.delete_own")) : can("credential.delete_shared");
-    const canRotate = privateCred ? (own && can("credential.update_own")) : can("credential.update_shared");
-    const rotateTip = privateCred ? permissionTip("credential.update_own", "private 仅创建者可轮换") : permissionTip("credential.update_shared", "shared 由具备 shared 权限的角色轮换");
+    const revoked = !!cred.revoked_at;
+    const canTest = !revoked && (privateCred ? (own && can("credential.test_own")) : can("credential.test_shared"));
+    const canDelete = !revoked && (privateCred ? (own && can("credential.delete_own")) : can("credential.delete_shared"));
+    const canRotate = !revoked && (privateCred ? (own && can("credential.update_own")) : can("credential.update_shared"));
+    const revokedTip = "凭证已撤销，不可再测试/轮换/撤销";
+    const rotateTip = revoked ? revokedTip : privateCred ? permissionTip("credential.update_own", "private 仅创建者可轮换") : permissionTip("credential.update_shared", "shared 由具备 shared 权限的角色轮换");
+    const deleteTip = revoked ? revokedTip : privateCred ? permissionTip("credential.delete_own", "private 仅创建者可撤销") : permissionTip("credential.delete_shared", "shared 由具备 shared 权限的角色撤销");
     const testableType = ["git", "gitlab"].includes(cred.type);
-    const testTip = !testableType ? "该类凭证在连接向导或项目校验中测试" : privateCred ? permissionTip("credential.test_own", "private 仅创建者可测试") : permissionTip("credential.test_shared", "shared 由具备 shared 权限的角色测试");
+    const testTip = revoked ? revokedTip : !testableType ? "该类凭证在连接向导或项目校验中测试" : privateCred ? permissionTip("credential.test_own", "private 仅创建者可测试") : permissionTip("credential.test_shared", "shared 由具备 shared 权限的角色测试");
+    const uses = cred.usage_count || 0;
     return [
-      td(`<span class="cell-title">${esc(credentialProviderLabel(cred))}</span><div class="cell-sub mono">${esc(cred.id.slice(0, 8))}</div>`),
+      td(`<span class="cell-title">${esc(credentialProviderLabel(cred))}</span>${revoked ? ` <span class="badge err">已撤销</span>` : ""}<div class="cell-sub mono">${esc(cred.id.slice(0, 8))}</div>`),
       td(esc(privateCred ? "仅本人" : "空间共享") + (privateCred && !own ? `<div class="cell-sub">他人 private（不可操作）</div>` : ""), "col-optional"),
-      td(esc((cred.allowed_uses || []).join(", ") || "—"), "col-optional"),
+      td(esc((cred.allowed_uses || []).join(", ") || "—") + (uses ? `<div class="cell-sub"><span class="badge ${uses ? "warn" : "muted"}">引用 ${uses} 处</span></div>` : `<div class="cell-sub">未被引用</div>`), "col-optional"),
       td(`<span class="mono">${esc(shortDigest(cred.fingerprint, 22))}</span>`, "col-optional"),
       td(esc(fmtTime(cred.created_at)), "col-optional"),
       td(`<div class="actions">
+        <button class="btn sm" type="button" data-action="credential-references" data-id="${cred.id}">引用 ${uses}</button>
         <button class="btn sm" type="button" data-action="test-credential" data-id="${cred.id}" ${(canTest && testableType) ? "" : `disabled title="${esc(testTip)}"`}>测试</button>
         <button class="btn sm" type="button" data-action="rotate-credential" data-id="${cred.id}" ${canRotate ? "" : `disabled title="${esc(rotateTip)}"`}>轮换</button>
-        <button class="btn sm danger" type="button" data-action="revoke-credential" data-id="${cred.id}" ${canDelete ? "" : disabledAttr(false, privateCred ? "credential.delete_own" : "credential.delete_shared", privateCred ? "private 仅创建者可撤销" : "shared 由具备 shared 权限的角色撤销")}>撤销</button>
+        <button class="btn sm danger" type="button" data-action="revoke-credential" data-id="${cred.id}" ${canDelete ? "" : `disabled title="${esc(deleteTip)}"`}>撤销</button>
       </div>`, "right"),
     ];
   });
@@ -3193,7 +3655,7 @@ function renderCredentials() {
       <p class="hint">还没有 target 或项目也可以先跑内置示例。</p>`
     : "";
   return `${state.errors.credentials ? notice("err", esc(state.errors.credentials)) : ""}
-    ${notice("info", "private 凭证仅创建者可见、可用、可测试、可撤销；shared 凭证由具备 credential.create_shared/test_shared/delete_shared 的角色管理，member 可在项目与构建中引用，但看不到明文。")}
+    ${notice("info", "private 凭证仅创建者可见、可用、可测试、可撤销；shared 凭证由具备 credential.create_shared/test_shared/delete_shared 的角色管理，member 可在项目与构建中引用，但看不到明文。撤销前会检查 target/项目引用，被引用的凭证需先解除引用或显式强制撤销。")}
     ${empty}
     ${providerCards()}
     <div class="card">
@@ -3225,6 +3687,9 @@ function credentialProviderLabel(cred) {
   if (cred.type === "gitlab") return "GitLab · Access Token";
   if (cred.type === "ssh") return "SSH · 只读部署密钥";
   if (cred.type === "registry") return "镜像仓库 · registry";
+  if (cred.type === "sa_token") return "K8s · ServiceAccount token";
+  if (cred.type === "kubeconfig") return "K8s · kubeconfig";
+  if (cred.type === "build_secret") return "BuildKit · secret";
   return cred.type;
 }
 
@@ -3275,6 +3740,148 @@ function providerCards() {
 }
 
 
+// ---------- 配额与 LimitRange 展示 ----------
+function parseQuantity(raw) {
+  const text = String(raw == null ? "" : raw).trim();
+  if (!text) return NaN;
+  const match = text.match(/^([+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+))(n|u|m|k|K|M|G|T|P|E|Ki|Mi|Gi|Ti|Pi|Ei)?$/);
+  if (!match) return NaN;
+  const n = Number(match[1]);
+  const suffix = match[2] || "";
+  const decimal = { "": 1, n: 1e-9, u: 1e-6, m: 1e-3, k: 1e3, K: 1e3, M: 1e6, G: 1e9, T: 1e12, P: 1e15, E: 1e18 };
+  const binary = { Ki: 1024, Mi: 1024 ** 2, Gi: 1024 ** 3, Ti: 1024 ** 4, Pi: 1024 ** 5, Ei: 1024 ** 6 };
+  if (suffix in binary) return n * binary[suffix];
+  if (suffix in decimal) return n * decimal[suffix];
+  return NaN;
+}
+
+function quotaPercent(used, hard) {
+  const u = parseQuantity(used);
+  const h = parseQuantity(hard);
+  if (!Number.isFinite(u) || !Number.isFinite(h) || h <= 0) return null;
+  return Math.max(0, Math.round((u / h) * 1000) / 10);
+}
+
+function quotaTone(percent) {
+  if (percent == null) return "muted";
+  if (percent >= 100) return "err";
+  if (percent >= 80) return "warn";
+  return "ok";
+}
+
+function quotaSnapshotOf(target) {
+  let raw = target && target.quota_snapshot;
+  if (typeof raw === "string") {
+    try { raw = JSON.parse(raw); } catch { raw = null; }
+  }
+  const out = { items: [], limitRanges: [] };
+  if (!raw || typeof raw !== "object") return out;
+  if (Array.isArray(raw.items)) {
+    out.items = raw.items.filter((item) => item && typeof item === "object").map((item) => ({
+      name: item.name || "quota",
+      hard: item.hard || {},
+      used: item.used || {},
+    }));
+  } else if (raw.hard && typeof raw.hard === "object") {
+    out.items = [{ name: "quota", hard: raw.hard, used: raw.used || {} }];
+  } else {
+    const hard = {};
+    for (const key of ["requests.cpu", "requests.memory", "limits.cpu", "limits.memory", "pods"]) {
+      if (raw[key] != null) hard[key] = String(raw[key]);
+    }
+    if (Object.keys(hard).length) out.items = [{ name: "quota", hard, used: {} }];
+  }
+  if (Array.isArray(raw.limit_ranges)) out.limitRanges = raw.limit_ranges;
+  return out;
+}
+
+function quotaSummaryPairs(snapshot, limit = 3) {
+  const pairs = [];
+  for (const item of snapshot.items) {
+    for (const key of Object.keys(item.hard || {}).sort()) {
+      const hard = item.hard[key];
+      const used = (item.used || {})[key];
+      pairs.push({ key, hard, used, percent: quotaPercent(used, hard) });
+    }
+  }
+  const rank = (key) => {
+    const order = ["requests.cpu", "requests.memory", "limits.cpu", "limits.memory", "pods"];
+    const idx = order.indexOf(key);
+    return idx >= 0 ? idx : order.length;
+  };
+  pairs.sort((a, b) => rank(a.key) - rank(b.key) || a.key.localeCompare(b.key));
+  return limit > 0 ? pairs.slice(0, limit) : pairs;
+}
+
+function quotaBrief(target) {
+  const snapshot = quotaSnapshotOf(target);
+  const pairs = quotaSummaryPairs(snapshot);
+  if (pairs.length) {
+    return pairs.map((pair) => `${pair.key} ${pair.used != null && pair.used !== "" ? `${pair.used}/` : ""}${pair.hard}`).join(" · ");
+  }
+  if (snapshot.limitRanges.length) return `LimitRange ${snapshot.limitRanges.length} 个（未读取到 ResourceQuota）`;
+  return "未读取到配额快照（可执行权限自检）";
+}
+
+function quotaMapText(map) {
+  const entries = Object.entries(map || {});
+  if (!entries.length) return "—";
+  return entries.map(([key, value]) => `${key}: ${value}`).join(" · ");
+}
+
+function renderTargetQuotaModalBody(target) {
+  const snapshot = quotaSnapshotOf(target);
+  const quotaRows = [];
+  for (const item of snapshot.items) {
+    const used = item.used || {};
+    const hard = item.hard || {};
+    const keys = [...new Set([...Object.keys(hard), ...Object.keys(used)])].sort();
+    for (const key of keys) {
+      const percent = quotaPercent(used[key], hard[key]);
+      quotaRows.push([
+        td(esc(item.name)),
+        td(`<span class="mono">${esc(key)}</span>`),
+        td(esc(used[key] != null && used[key] !== "" ? used[key] : "—"), "mono"),
+        td(esc(hard[key] != null ? hard[key] : "—"), "mono"),
+        td(percent == null ? `<span class="hint">—</span>` : `<span class="badge ${quotaTone(percent)}">${esc(String(percent))}%</span>`),
+      ]);
+    }
+  }
+  const limitRows = [];
+  for (const range of snapshot.limitRanges) {
+    for (const limit of range.limits || []) {
+      limitRows.push([
+        td(esc(range.name || "—")),
+        td(esc(limit.type || "—")),
+        td(esc(quotaMapText(limit.default_request))),
+        td(esc(quotaMapText(limit.default))),
+        td(esc(quotaMapText(limit.max))),
+        td(esc(quotaMapText(limit.min))),
+      ]);
+    }
+  }
+  return `<div class="stack">
+    <div class="summary-list">
+      <div class="summary-row"><b>Target</b><span>${esc(target.name)} · <span class="mono">${esc(target.namespace)}</span></span></div>
+      <div class="summary-row"><b>最近自检</b><span>${esc(fmtTime(target.last_probed_at))}</span></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div><div class="card-title">ResourceQuota 与当前用量</div><div class="card-sub">数据来自最近一次 target 权限自检；部署预检会再次读取实时配额</div></div></div>
+      <div class="card-body tight">${table([th("Quota"), th("资源"), th("已用"), th("Hard"), th("使用率")], quotaRows, "未读取到 ResourceQuota（namespace 未配置配额，或凭证缺少 resourcequotas 只读权限）。")}</div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div><div class="card-title">LimitRange</div><div class="card-sub">可选读取；容器未显式设置 requests/limits 时由集群默认注入</div></div></div>
+      <div class="card-body tight">${table([th("LimitRange"), th("类型"), th("默认 requests"), th("默认 limits"), th("Max"), th("Min")], limitRows, "未读取到 LimitRange（namespace 未配置，或凭证缺少 limitranges 只读权限）。")}</div>
+    </div>
+  </div>`;
+}
+
+function openTargetQuotaModal(id) {
+  const target = (state.targets || []).find((item) => item.id === id);
+  if (!target) return;
+  openModal(`配额与 LimitRange · ${target.namespace}`, renderTargetQuotaModalBody(target), `<button class="btn primary" type="button" data-action="close-modal">关闭</button>`);
+}
+
 // 目标 namespace 级 SA 所需权限（与 internal/kube/probe.go 的 requiredResources 保持一致）。
 const TARGET_PERMISSIONS = [
   ["deployments", "apps", "get, list, watch, create, update, patch, delete"],
@@ -3283,20 +3890,36 @@ const TARGET_PERMISSIONS = [
   ["configmaps", "core", "get, list, watch, create, update, patch, delete"],
   ["secrets", "core", "get, list, watch, create, update, patch, delete"],
   ["persistentvolumeclaims", "core", "get（只读，部署前校验引用的 PVC）"],
+  ["resourcequotas / limitranges", "core", "get, list（可选，用于配额校验与展示）"],
 ];
 
 function renderTargets() {
-  const body = state.targets.map((target) => [
-    td(`<span class="cell-title">${esc(target.name)}</span><div class="cell-sub mono">${esc(target.id.slice(0, 8))}</div>`),
-    td(esc(target.namespace || "—")),
-    td(`<span class="mono">${esc(target.api_server || "—")}</span>`, "col-optional"),
-    td(badge(target.status)),
-    td(esc(fmtTime(target.last_probed_at)), "col-optional"),
-    td(`<div class="actions">
-      <button class="btn sm" type="button" data-action="probe-target" data-id="${target.id}" ${disabledAttr(can("target.test"), "target.test")}>权限自检</button>
-      <button class="btn sm danger" type="button" data-action="delete-target" data-id="${target.id}" ${disabledAttr(can("target.delete"), "target.delete")}>删除</button>
-    </div>`, "right"),
-  ]);
+  const body = state.targets.map((target) => {
+    const quotaBriefText = quotaBrief(target);
+    const cred = (state.creds || []).find((item) => item.id === target.credential_id);
+    let credCell = `<span class="hint">未加载凭证</span>`;
+    if (can("credential.read")) {
+      if (!cred) credCell = `<span class="badge err">凭证缺失</span>`;
+      else if (cred.revoked_at) credCell = `<span class="badge err">凭证已撤销</span><div class="cell-sub mono">${esc(shortDigest(cred.fingerprint || "", 18))}</div>`;
+      else credCell = `<span class="badge ok">凭证有效</span><div class="cell-sub mono">${esc(shortDigest(cred.fingerprint || "", 18))} · ${esc(credentialProviderLabel(cred))}</div>`;
+    } else {
+      credCell = `<span class="hint">无 credential.read 权限</span>`;
+    }
+    return [
+      td(`<span class="cell-title">${esc(target.name)}</span><div class="cell-sub mono">${esc(target.id.slice(0, 8))}</div>`),
+      td(esc(target.namespace || "—")),
+      td(credCell, "col-optional"),
+      td(`<span class="hint">${esc(quotaBriefText)}</span>`, "col-optional"),
+      td(`<span class="mono">${esc(target.api_server || "—")}</span>`, "col-optional"),
+      td(badge(target.status)),
+      td(esc(fmtTime(target.last_probed_at)), "col-optional"),
+      td(`<div class="actions">
+        <button class="btn sm" type="button" data-action="target-quota" data-id="${target.id}">配额</button>
+        <button class="btn sm" type="button" data-action="probe-target" data-id="${target.id}" ${disabledAttr(can("target.test"), "target.test")}>权限自检</button>
+        <button class="btn sm danger" type="button" data-action="delete-target" data-id="${target.id}" ${disabledAttr(can("target.delete"), "target.delete")}>删除</button>
+      </div>`, "right"),
+    ];
+  });
   return `${state.errors.targets ? notice("err", esc(state.errors.targets)) : ""}
     ${state.targets.length === 0 ? emptyState("还没有 K8s 目标", "部署需要至少一个 target；namespace、配额与域名有推荐值，保存后可自检权限。", can("target.create") ? `<button class="btn primary" type="button" data-action="target-drawer" data-preset="demo-node">添加 Kubernetes 目标</button>` : `<span class="tip" title="${esc(permissionTip("target.create"))}">添加 Kubernetes 目标需要 target.create</span>`) : ""}
     ${state.targets.length === 0 ? "" : `<div class="card">
@@ -3304,7 +3927,7 @@ function renderTargets() {
         <div><div class="card-title">K8s 目标</div><div class="card-sub">只接受 namespace 级 SA token 或 kubeconfig；拒绝 cluster-admin</div></div>
         <div class="right"><span class="badge outline">${state.targets.length} 个</span></div>
       </div>
-      <div class="card-body tight">${table([th("名称"), th("Namespace"), th("API Server", "col-optional"), th("状态"), th("最近自检", "col-optional"), th("", "right")], body, "尚未接入 K8s 目标。")}</div>
+      <div class="card-body tight">${table([th("名称"), th("Namespace"), th("凭证", "col-optional"), th("配额 / LimitRange", "col-optional"), th("API Server", "col-optional"), th("状态"), th("最近自检", "col-optional"), th("", "right")], body, "尚未接入 K8s 目标。")}</div>
     </div>`}
     <div class="card">
       <div class="card-head">
@@ -3322,7 +3945,7 @@ function renderTargets() {
 // ---------- 设置与审计 ----------
 function renderSettings(route) {
   const isAdmin = !!(state.user && state.user.is_platform_admin);
-  const tab = ["members", "roles", "runners", "audit", "notifications", "space", "platform", "system"].includes(route.tab) ? route.tab : "members";
+  const tab = ["members", "roles", "runners", "audit", "notifications", "space", "users", "platform", "system"].includes(route.tab) ? route.tab : "members";
   const labels = { members: "成员", roles: "角色", runners: "执行器", audit: "审计", space: "空间设置" };
   if (can("member.read") === false) delete labels.members;
   if (can("role.read") === false) delete labels.roles;
@@ -3331,6 +3954,7 @@ function renderSettings(route) {
   if (can("space.read") === false) delete labels.space;
   if (can("notification.read")) labels.notifications = "通知";
   if (isAdmin) {
+    labels.users = "用户";
     labels.system = "系统配置";
     labels.platform = "平台升级";
   }
@@ -3339,6 +3963,8 @@ function renderSettings(route) {
   let body = "";
   if (tab === "system") {
     body = isAdmin ? renderSystemSettings() : renderSystemSettingsForbidden();
+  } else if (tab === "users") {
+    body = isAdmin ? renderAdminUsers() : forbiddenPage("__platform_admin__");
   } else if (tab === "platform") {
     body = isAdmin ? renderPlatform() : renderPlatformForbidden();
   } else if (tab === "members") body = renderMembers();
@@ -3357,6 +3983,11 @@ const NOTIFY_EVENT_LABELS = {
   "build.failed": "构建失败",
   "deploy.succeeded": "发布成功",
   "deploy.failed": "发布失败",
+  "approval.requested": "审批待处理",
+  "approval.reminded": "审批催办",
+  "approval.approved": "审批通过",
+  "approval.rejected": "审批拒绝",
+  "approval.expired": "审批过期",
 };
 
 function notifyKindLabel(kind) {
@@ -3376,6 +4007,131 @@ async function loadNotifications() {
 async function loadProjectNotifications(projectId) {
   const data = await api(`/spaces/${state.space.id}/notifications?project_id=${encodeURIComponent(projectId)}`);
   state.projectNotifications = { projectId, items: data.items || [], canManage: !!data.can_manage };
+}
+
+function envAdd(projectId) {
+  syncEnvironmentDraft(projectId);
+  const entry = state.projectEnvironments[projectId];
+  if (!entry) return;
+  entry.draft = entry.draft || [];
+  entry.draft.push({
+    name: "", target_id: (state.targets[0] && state.targets[0].id) || "",
+    auto_promote: false, approval_required: false, approval_count: 1, approval_ttl_minutes: 1440,
+  });
+  renderCurrent();
+}
+
+function envRemove(projectId, index) {
+  syncEnvironmentDraft(projectId);
+  const entry = state.projectEnvironments[projectId];
+  if (!entry || !entry.draft) return;
+  entry.draft.splice(index, 1);
+  renderCurrent();
+}
+
+function envMove(projectId, index, delta) {
+  syncEnvironmentDraft(projectId);
+  const entry = state.projectEnvironments[projectId];
+  if (!entry || !entry.draft) return;
+  const next = index + delta;
+  if (next < 0 || next >= entry.draft.length) return;
+  const [item] = entry.draft.splice(index, 1);
+  entry.draft.splice(next, 0, item);
+  renderCurrent();
+}
+
+async function loadProjectWebhook(projectId, force = false) {
+  const cached = state.projectWebhooks[projectId];
+  if (!force && cached && Date.now() - (cached._loadedAt || 0) < 8000) return cached;
+  const data = await api(`/spaces/${state.space.id}/projects/${projectId}/webhook`);
+  const info = { ...(data.webhook || {}), _loadedAt: Date.now() };
+  state.projectWebhooks[projectId] = info;
+  return info;
+}
+
+async function submitProjectWebhook(form) {
+  const projectId = form.dataset.project;
+  const refs = field(form, "refs").value
+    .split(/[,，\s]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const enabled = field(form, "enabled").checked;
+  const previewEnabled = field(form, "preview_enabled").checked;
+  const previewTTL = Number(field(form, "preview_ttl_minutes").value) || 1440;
+  const data = await api(`/spaces/${state.space.id}/projects/${projectId}/webhook`, {
+    method: "PUT",
+    body: { enabled, refs, preview_enabled: previewEnabled, preview_ttl_minutes: previewTTL },
+  });
+  if (data.project) {
+    const idx = state.projects.findIndex((item) => item.id === projectId);
+    if (idx >= 0) state.projects[idx] = data.project;
+    if (state.details[projectId] && state.details[projectId].data) state.details[projectId].data.project = data.project;
+  }
+  state.projectWebhooks[projectId] = { ...(data.webhook || {}), _loadedAt: Date.now() };
+  if (data.secret) state.webhookSecret = { projectId, secret: data.secret };
+  toast(data.secret ? "Webhook 已启用并生成密钥，请立即复制保存" : "Webhook 设置已保存", "ok");
+  renderCurrent();
+}
+
+function confirmRotateWebhook(projectId) {
+  const info = state.projectWebhooks[projectId];
+  if (info && info.secret_configured) {
+    openModal("轮换 Webhook 密钥", "<p>轮换后旧密钥立即失效，需要同步更新 GitHub / GitLab 上的 Webhook Secret。确定继续？</p>", `
+      <button class="btn" type="button" data-action="close-modal">取消</button>
+      <button class="btn primary" type="button" data-action="do-webhook-rotate" data-project="${esc(projectId)}">确认轮换</button>`);
+    return;
+  }
+  rotateProjectWebhook(projectId, null).catch((err) => showApiError(err));
+}
+
+async function rotateProjectWebhook(projectId, button) {
+  if (button) setBusy(button, true);
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/${projectId}/webhook/rotate`, { method: "POST", body: {} });
+    state.projectWebhooks[projectId] = { ...(data.webhook || {}), _loadedAt: Date.now() };
+    state.webhookSecret = { projectId, secret: data.secret };
+    closeModal();
+    toast("Webhook 密钥已生成并启用，请立即复制保存", "ok");
+    renderCurrent();
+  } finally {
+    if (button) setBusy(button, false);
+  }
+}
+
+function confirmDeleteWebhook(projectId) {
+  openModal("停用并清除 Webhook 密钥", "<p>停用后公开回调入口立即返回 404，旧密钥与签名失效。已产生的构建记录不会删除。</p>", `
+    <button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn danger" type="button" data-action="do-webhook-delete" data-project="${esc(projectId)}">确认停用并清除</button>`);
+}
+
+async function deleteProjectWebhook(projectId) {
+  const data = await api(`/spaces/${state.space.id}/projects/${projectId}/webhook`, { method: "DELETE", body: {} });
+  state.projectWebhooks[projectId] = { ...(data.webhook || {}), _loadedAt: Date.now() };
+  if (state.webhookSecret && state.webhookSecret.projectId === projectId) state.webhookSecret = null;
+  closeModal();
+  toast("Webhook 已停用并清除密钥", "ok");
+  renderCurrent();
+}
+
+async function copyText(text, label) {
+  if (!text) return;
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const input = document.createElement("textarea");
+      input.value = text;
+      input.className = "clipboard-helper";
+      document.body.append(input);
+      input.select();
+      const ok = document.execCommand("copy");
+      input.remove();
+      if (!ok) throw new Error("copy failed");
+    }
+    toast(`${label}已复制`, "ok");
+  } catch {
+    toast("复制失败，请手动选择文本复制", "err");
+  }
 }
 
 function notifyEventBadges(events) {
@@ -3424,7 +4180,7 @@ function renderNotifications() {
     : `<span class="tip" title="${esc(permissionTip("notification.manage"))}">新建渠道需要 notification.manage</span>`;
   return `<div class="stack">
     <div class="card">
-      <div class="card-head"><div><div class="card-title">通知渠道</div><div class="card-sub">飞书群 / 钉钉群 webhook 与 SMTP 邮件；构建与发布结果分别订阅，事件发生时异步推送</div></div><div class="right">${create}</div></div>
+      <div class="card-head"><div><div class="card-title">通知渠道</div><div class="card-sub">飞书群 / 钉钉群 webhook 与 SMTP 邮件；构建、发布与环境审批事件可分别订阅，事件发生时异步推送</div></div><div class="right">${create}</div></div>
       <div class="card-body tight">${table(NOTIFY_TABLE_HEADS, notifyChannelRows(data.items), "还没有空间级通知渠道。")}</div>
       <div class="card-body">${notice("info", "空间级渠道接收全部项目的事件；项目级渠道在项目设置里配置，只接收该项目的事件。飞书 / 钉钉支持加签；邮件需要平台管理员在系统配置里启用 SMTP。")}</div>
     </div>
@@ -3436,14 +4192,14 @@ function openNotificationDrawer(channel = null, projectId = "") {
   const kind = channel ? channel.kind : "feishu";
   const kinds = (state.notifications && state.notifications.kinds) || ["feishu", "dingtalk", "email"];
   const kindOptions = kinds.map((item) => `<option value="${item}" ${item === kind ? "selected" : ""}>${esc(notifyKindLabel(item))}</option>`).join("");
-  const events = (channel && channel.events) || ["build.failed", "deploy.failed"];
+  const events = (channel && channel.events) || ["build.failed", "deploy.failed", "approval.requested", "approval.expired"];
   const eventBoxes = Object.entries(NOTIFY_EVENT_LABELS).map(([event, label]) => `
     <label class="check-field"><input type="checkbox" name="event" value="${event}" ${events.includes(event) ? "checked" : ""}><span>${esc(label)}</span></label>`).join("");
   const project = projectId ? projectOf(projectId) : null;
   const targetLabel = kind === "email" ? "收件人邮箱（逗号分隔）" : "webhook 地址";
   const secretRow = `
     <label class="field notify-secret-block"${kind === "email" ? " hidden" : ""}><span>加签密钥（可选）</span><input name="secret" type="password" autocomplete="new-password" placeholder="${channel && channel.has_secret ? "已设置；留空表示保持不变" : "未设置"}"><span class="hint">飞书 / 钉钉群开启「加签」时填写；只写不读。</span></label>`;
-  openDrawer(edit ? "编辑通知渠道" : "新建通知渠道", edit ? "修改渠道与订阅事件" : "构建与发布结果分别订阅", `
+  openDrawer(edit ? "编辑通知渠道" : "新建通知渠道", edit ? "修改渠道与订阅事件" : "构建、发布与环境审批事件分别订阅", `
     <form id="drawer-form" data-form="notification" data-channel="${edit ? channel.id : ""}" data-project="${esc(projectId)}" class="stack-form">
       ${project ? `<div class="notice info">项目级渠道：只接收项目「${esc(project.name)}」的事件。</div>` : ""}
       <div class="form-section">
@@ -3724,29 +4480,162 @@ async function removeMember(userID) {
   toast("成员已移除", "ok");
 }
 
-function renderRunners() {
-  const runners = new Map();
-  for (const build of allBuilds()) {
-    if (!build.runner_id) continue;
-    const current = runners.get(build.runner_id);
-    if (!current || new Date(build.created_at) > new Date(current.created_at)) runners.set(build.runner_id, build);
+async function loadRunners() {
+  const data = await api(`/spaces/${state.space.id}/runners`);
+  state.runners = {
+    items: data.items || [],
+    online: data.online || 0,
+    total: data.total || 0,
+    offlineAfterSeconds: data.offline_after_seconds || 30,
+    serverTime: data.server_time || null,
+  };
+}
+
+async function toggleRunnerDraining(button) {
+  const runnerId = button.dataset.id;
+  const draining = button.dataset.draining !== "1";
+  setBusy(button, true);
+  try {
+    await api(`/spaces/${state.space.id}/runners/${encodeURIComponent(runnerId)}`, {
+      method: "PATCH",
+      body: { draining },
+    });
+    toast(draining ? "已排空：该 Runner 不再领取新构建，当前构建继续完成" : "已恢复该 Runner 领取新构建", "ok");
+    await loadRunners();
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+  } finally {
+    setBusy(button, false);
   }
-  const rows = [...runners.entries()].map(([id, build]) => [
-    td(`<span class="mono">${esc(id)}</span>`),
-    td(`<a href="#/builds/${build.id}">${esc(build.id.slice(0, 8))}</a>`),
-    td(esc(fmtTime(build.created_at)), "col-optional"),
-  ]);
-  return `<div class="card">
-      <div class="card-head"><div><div class="card-title">执行器</div><div class="card-sub">数据来自构建记录，不含实时心跳</div></div><div class="right"><span class="badge warn">实时状态未开放</span></div></div>
-      <div class="card-body">
-        ${notice("warn", "当前后端未提供 Runner 注册、心跳与容量查询 API；本页不展示模拟数据。")}
-        <div class="form-actions">
-          <button class="btn" type="button" disabled>注册执行器（未开放）</button>
-          <button class="btn" type="button" disabled>轮换 Runner Token（未开放）</button>
-        </div>
-      </div>
-      <div class="card-body tight">${table([th("Runner ID"), th("最近构建"), th("时间", "col-optional")], rows, "构建记录中尚未出现 Runner。")}</div>
+}
+
+function runnerTokenBadge(runner) {
+  if (runner.has_token) {
+    const used = runner.token_last_used_at ? `<div class="cell-sub">最近使用 ${esc(fmtTime(runner.token_last_used_at))}</div>` : `<div class="cell-sub">尚未使用</div>`;
+    return `<span class="badge ok">独立 Token</span><div class="cell-sub"><span class="mono">${esc(runner.token_prefix || "")}…</span></div>${used}`;
+  }
+  if (runner.token_revoked_at) {
+    return `<span class="badge muted">已吊销</span><div class="cell-sub">${esc(fmtTime(runner.token_revoked_at))}</div>`;
+  }
+  return `<span class="hint">共享 Token / 未签发</span>`;
+}
+
+function renderRunners() {
+  const data = state.runners;
+  const onlineCount = data ? data.online : 0;
+  const totalCount = data ? data.total : 0;
+  if (!data) {
+    return `<div class="card">
+      <div class="card-head"><div><div class="card-title">执行器</div><div class="card-sub">Runner 注册、心跳、排空与独立 Token</div></div></div>
+      <div class="card-body"><div class="row between"><span class="hint">执行器状态暂未加载或不可用。</span><button class="btn sm" type="button" data-action="refresh">重新加载</button></div></div>
     </div>`;
+  }
+  const manage = can("runner.manage");
+  const platformAdmin = !!(state.user && state.user.is_platform_admin);
+  const offline = data.offlineAfterSeconds || 30;
+  const rows = data.items.map((runner) => {
+    let tokenActions = "";
+    if (platformAdmin) {
+      tokenActions = runner.has_token
+        ? `<button class="btn sm" type="button" data-action="runner-token-rotate" data-id="${esc(runner.id)}">轮换 Token</button>
+           <button class="btn sm danger" type="button" data-action="runner-token-revoke" data-id="${esc(runner.id)}">吊销 Token</button>`
+        : `<button class="btn sm" type="button" data-action="runner-token-issue" data-id="${esc(runner.id)}">签发 Token</button>`;
+    }
+    return [
+      td(`${badge(runner.status || "OFFLINE")} ${runner.draining ? `<span class="badge warn">排空中</span>` : ""}`),
+      td(`<span class="mono">${esc(runner.id)}</span>`),
+      td(runnerTokenBadge(runner), "col-optional"),
+      td(esc(runner.version || "—"), "col-optional"),
+      td(esc(runner.hostname || "—"), "col-optional"),
+      td(esc(fmtTime(runner.last_seen_at)), "col-optional"),
+      td(runner.active_build_id ? `<a href="#/builds/${esc(runner.active_build_id)}">${esc(String(runner.active_build_id).slice(0, 8))}</a>` : "—", "col-optional"),
+      td(`<div class="actions">${tokenActions}<button class="btn sm" type="button" data-action="runner-drain-toggle" data-id="${esc(runner.id)}" data-draining="${runner.draining ? "1" : "0"}" ${disabledAttr(manage, "runner.manage")}>${runner.draining ? "恢复领取" : "排空"}</button></div>`, "right"),
+    ];
+  });
+  return `<div class="card">
+      <div class="card-head"><div><div class="card-title">执行器</div><div class="card-sub">Runner 每次轮询领取任务或构建心跳都会刷新状态；超过 ${esc(String(offline))} 秒未上报视为离线</div></div><div class="right"><span class="badge ${onlineCount ? "ok" : "muted"}">在线 ${onlineCount} / 共 ${totalCount}</span></div></div>
+      <div class="card-body">
+        ${notice("info", "排空（draining）只阻止该 Runner 领取新构建，正在执行的构建会继续完成；恢复后再参与领取。平台管理员可为单个 Runner 签发独立 Token（明文只显示一次，数据库只存哈希）；未配置独立 Token 时继续兼容部署级共享 Runner Token。")}
+        ${platformAdmin ? `<div class="row" style="margin-bottom:8px"><button class="btn sm" type="button" data-action="runner-token-create">+ 签发新 Runner Token</button></div>` : ""}
+        ${manage ? "" : `<p class="hint">${esc(permissionTip("runner.manage"))}</p>`}
+      </div>
+      <div class="card-body tight">${table([th("状态"), th("Runner ID"), th("独立 Token", "col-optional"), th("版本", "col-optional"), th("主机", "col-optional"), th("最近心跳", "col-optional"), th("当前构建", "col-optional"), th("", "right")], rows, "还没有 Runner 上报心跳。启动 Runner 后首次领取任务或心跳时会自动注册。")}</div>
+    </div>`;
+}
+
+function openRunnerTokenCreate(runnerId = "") {
+  openModal("签发新 Runner Token", `
+    <p>为指定 Runner ID 生成独立 Token。Runner 需配置相同的 <span class="mono">FAST_CICD_RUNNER_ID</span> 与 <span class="mono">FAST_CICD_RUNNER_TOKEN</span>。</p>
+    ${notice("warn", "Token 明文只在生成后显示一次；如该 Runner ID 已有 Token，重新签发会立即让旧 Token 失效。")}
+    <label class="field">Runner ID<span class="req-badge">必填</span><input id="runner-token-id" type="text" maxlength="128" value="${esc(runnerId)}" placeholder="例如 runner-prod-1" ${runnerId ? "readonly" : ""}></label>
+  `, `<button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn primary" type="button" data-action="do-runner-token-create">签发 Token</button>`);
+}
+
+function showRunnerTokenModal(runnerId, data, rotated) {
+  state.runnerTokenSecret = data.token;
+  openModal(rotated ? "Runner Token 已轮换" : "Runner Token 已签发", `
+    <p>请立即复制并配置到 Runner <b>${esc(runnerId)}</b> 的 <span class="mono">FAST_CICD_RUNNER_TOKEN</span>。关闭后将无法再次查看。</p>
+    ${notice("warn", rotated ? "旧 Token 已立即失效；正在运行该 Token 的 Runner 会在下一次轮询时认证失败，请尽快更新并重启。" : "未配置该 Token 的 Runner 仍使用部署级共享 Token；数据库只保存哈希与前缀。")}
+    <label class="field">Token 明文<span class="req-badge">仅显示一次</span><textarea id="runner-token-output" class="mono" rows="2" readonly>${esc(data.token)}</textarea></label>
+  `, `<button class="btn" type="button" data-action="close-modal">我已保存，关闭</button>
+    <button class="btn primary" type="button" data-action="copy-runner-token">复制 Token</button>`);
+}
+
+async function issueRunnerToken(runnerId, button) {
+  setBusy(button, true);
+  try {
+    const data = await api(`/runners/${encodeURIComponent(runnerId)}/token`, { method: "POST", body: {} });
+    toast(data.rotated ? "Token 已轮换，旧 Token 已失效" : "Token 已签发", "ok");
+    showRunnerTokenModal(runnerId, data, !!data.rotated);
+    await loadRunners();
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
+}
+
+async function applyRunnerTokenCreate(button) {
+  const input = $("#runner-token-id");
+  const runnerId = input ? input.value.trim() : "";
+  if (!runnerId) {
+    toast("请填写 Runner ID", "warn");
+    if (input) input.focus();
+    return;
+  }
+  await issueRunnerToken(runnerId, button);
+}
+
+function confirmRunnerTokenRotate(runnerId) {
+  openModal("轮换 Runner Token", `
+    <p>为 Runner <b>${esc(runnerId)}</b> 重新签发独立 Token。</p>
+    ${notice("warn", "旧 Token 立即失效；使用旧 Token 的 Runner 下次领取/心跳会返回 401，需要更新 Token 并重启。")}
+  `, `<button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn danger" type="button" data-action="do-runner-token-rotate" data-id="${esc(runnerId)}">确认轮换</button>`);
+}
+
+function confirmRunnerTokenRevoke(runnerId) {
+  openModal("吊销 Runner Token", `
+    <p>吊销 Runner <b>${esc(runnerId)}</b> 的独立 Token。</p>
+    ${notice("warn", "吊销后该 Token 立即失效，且不能再次查看；可随时重新签发。部署级共享 Token 不受影响。")}
+  `, `<button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn danger" type="button" data-action="do-runner-token-revoke" data-id="${esc(runnerId)}">确认吊销</button>`);
+}
+
+async function revokeRunnerToken(runnerId, button) {
+  setBusy(button, true);
+  try {
+    await api(`/runners/${encodeURIComponent(runnerId)}/token`, { method: "DELETE", body: {} });
+    closeModal();
+    toast("Runner Token 已吊销，旧 Token 立即失效", "ok");
+    await loadRunners();
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
 }
 
 function renderAudit() {
@@ -3910,7 +4799,7 @@ function renderSystemGroup(group) {
     mail: ["邮件", "SMTP 邀请邮件与测试邮件"],
     ai: ["AI", "仅用于 AppSpec 生成阶段补全低置信度必填字段；只接收事实与骨架，不接触凭证/不执行命令"],
     runtime: ["运行限制", "每次操作读取并校验范围"],
-    retention: ["数据保留", "maintenance 清理审计与构建日志；0 表示不清理"],
+    retention: ["数据保留", "maintenance 清理审计、构建日志、已结束审批与自动发布尝试；0 表示不清理"],
   }[group.id] || [group.label, ""];
   let status = "";
   let extra = "";
@@ -3933,6 +4822,120 @@ function renderSystemGroup(group) {
     <div class="card-head"><div><div class="card-title">${esc(meta[0])}</div><div class="card-sub">${esc(meta[1])}</div></div><div class="right">${status}</div></div>
     <div class="card-body">${extra}<div class="form-grid">${(group.items || []).map((item) => `<div class="${item.type === "boolean" ? "wide" : ""}">${systemField(item)}</div>`).join("")}</div></div>
   </div>`;
+}
+
+// ---------- 平台管理员：用户治理 ----------
+async function loadAdminUsers(force = false) {
+  if (!force && state.adminUsers && Date.now() - state.adminUsers.loadedAt < 3000) return state.adminUsers;
+  const data = await api("/users");
+  state.adminUsers = { items: data.items || [], loadedAt: Date.now() };
+  return state.adminUsers;
+}
+
+function renderAdminUsers() {
+  const data = state.adminUsers;
+  if (!data) {
+    return `<div class="card">
+      <div class="card-head"><div><div class="card-title">用户</div><div class="card-sub">平台管理员可重置密码、禁用/启用账号</div></div></div>
+      <div class="card-body"><div class="row between"><span class="hint">用户列表加载失败或暂不可用。</span><button class="btn sm" type="button" data-action="refresh">重新加载</button></div></div>
+    </div>`;
+  }
+  const ls = listState("adminUsers");
+  const q = ls.q.trim().toLowerCase();
+  const filtered = data.items.filter((user) => {
+    if (ls.status && user.status !== ls.status) return false;
+    if (q && ![user.email, user.display_name, user.id].join(" ").toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const { rows, total, ls: current } = paginate(filtered, "adminUsers", 10);
+  const body = rows.map((user) => {
+    const self = state.user && user.id === state.user.id;
+    const nextStatus = user.status === "ACTIVE" ? "DISABLED" : "ACTIVE";
+    const actions = self
+      ? `<span class="hint">当前账号请用右上角「修改密码」</span>`
+      : `<button class="btn sm" type="button" data-action="admin-reset-password" data-id="${esc(user.id)}">重置密码</button>
+         <button class="btn sm ${nextStatus === "DISABLED" ? "danger" : ""}" type="button" data-action="admin-toggle-status" data-id="${esc(user.id)}" data-status="${nextStatus}">${nextStatus === "DISABLED" ? "禁用" : "启用"}</button>`;
+    return [
+      td(`<span class="cell-title">${esc(user.display_name || user.email)}</span>${self ? ` <span class="badge outline">当前</span>` : ""}<div class="cell-sub">${esc(user.email)} · <span class="mono">${esc(String(user.id).slice(0, 8))}</span></div>`),
+      td(badge(user.status)),
+      td(user.is_platform_admin ? `<span class="badge ai">平台管理员</span>` : `<span class="hint">—</span>`),
+      td(esc(fmtTime(user.created_at)), "col-optional"),
+      td(esc(fmtTime(user.updated_at)), "col-optional"),
+      td(`<div class="actions">${actions}</div>`, "right"),
+    ];
+  });
+  const statuses = [...new Set(data.items.map((user) => user.status))];
+  return `<div class="stack">
+    <div class="card">
+      <div class="card-head"><div><div class="card-title">用户</div><div class="card-sub">共 ${data.items.length} 个账号；禁用与重置密码会让目标旧会话立即失效</div></div><div class="right"><button class="btn sm" type="button" data-action="refresh">刷新</button></div></div>
+      <div class="card-body tight">
+        <div class="row" style="margin-bottom:8px">
+          <input class="search" type="search" placeholder="搜索邮箱 / 名称 / ID" value="${esc(current.q)}" data-filter="adminUsers.q">
+          <select class="filter-select" data-filter="adminUsers.status">
+            <option value="">全部状态</option>
+            ${statuses.map((status) => `<option value="${esc(status)}" ${current.status === status ? "selected" : ""}>${esc(status)}</option>`).join("")}
+          </select>
+        </div>
+        ${table([th("用户"), th("状态"), th("平台角色"), th("创建时间", "col-optional"), th("更新时间", "col-optional"), th("", "right")], body, "没有匹配的用户。")}
+        ${pager("adminUsers", total, current.page, current.size)}
+      </div>
+    </div>
+  </div>`;
+}
+
+function openAdminResetPassword(id) {
+  const user = ((state.adminUsers && state.adminUsers.items) || []).find((item) => item.id === id);
+  openModal("重置用户密码", `
+    <p>为 <b>${esc(user ? user.email : id)}</b> 设置新密码：</p>
+    ${notice("warn", "重置后该用户的所有旧会话立即失效，需要用新密码重新登录；平台不会再次显示此密码。")}
+    <label class="field">新密码<span class="req-badge">必填</span><input id="admin-reset-password" type="password" autocomplete="new-password" minlength="8" maxlength="256" placeholder="至少 8 个字符"></label>
+  `, `<button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn primary" type="button" data-action="do-admin-reset-password" data-id="${esc(id)}">确认重置</button>`);
+}
+
+async function applyAdminResetPassword(id, button) {
+  const input = $("#admin-reset-password");
+  const password = input ? input.value : "";
+  if (password.length < 8) {
+    toast("新密码至少需要 8 个字符", "warn");
+    if (input) input.focus();
+    return;
+  }
+  setBusy(button, true);
+  try {
+    await api(`/users/${id}/reset-password`, { method: "POST", body: { new_password: password } });
+    closeModal();
+    toast("密码已重置，目标用户旧会话已失效", "ok");
+    await loadAdminUsers(true);
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
+}
+
+function confirmAdminToggleStatus(id, status) {
+  const user = ((state.adminUsers && state.adminUsers.items) || []).find((item) => item.id === id);
+  const disabling = status === "DISABLED";
+  openModal(disabling ? "禁用用户" : "启用用户", `
+    <p>${disabling ? `禁用后 <b>${esc(user ? user.email : id)}</b> 将无法登录，且现有会话立即失效。` : `启用后 <b>${esc(user ? user.email : id)}</b> 可以重新登录（旧会话不会恢复）。`}</p>
+    ${disabling ? notice("warn", "禁用不会删除用户的空间成员关系与历史记录；可随时重新启用。") : ""}
+  `, `<button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn ${disabling ? "danger" : "primary"}" type="button" data-action="do-admin-status" data-id="${esc(id)}" data-status="${esc(status)}">${disabling ? "确认禁用" : "确认启用"}</button>`);
+}
+
+async function applyAdminToggleStatus(id, status, button) {
+  setBusy(button, true);
+  try {
+    await api(`/users/${id}/status`, { method: "PATCH", body: { status } });
+    closeModal();
+    toast(status === "DISABLED" ? "用户已禁用" : "用户已启用", "ok");
+    await loadAdminUsers(true);
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
 }
 
 function renderSystemSettings() {
@@ -4417,6 +5420,7 @@ function closeModal() {
   const root = $("#modal-root");
   if (!root || !root.children.length) return;
   root.replaceChildren();
+  state.runnerTokenSecret = null;
   restoreFocus();
 }
 
@@ -4756,7 +5760,12 @@ function openCredentialRotate(id) {
   } else {
     fields = `<div class="notice warn">该凭证类型暂不支持在界面轮换。</div>`;
   }
+  const uses = cred.usage_count || 0;
+  const usageNotice = uses
+    ? `<div class="notice warn">该凭证当前被 <b>${uses}</b> 处 target/项目引用；轮换后后续构建与部署会立即使用新内容，旧内容失效。建议轮换后先执行一次 target 权限自检或项目校验。</div>`
+    : `<div class="notice info">该凭证当前未被 target 或项目引用。</div>`;
   const body = `<div class="notice info">轮换会全量替换密钥内容并重新计算指纹，旧密钥立即失效；凭证 ID、可见性与已授权用途保持不变。</div>
+    ${usageNotice}
     <div class="summary-list">
       <div class="summary-row"><b>凭证类型</b><span>${esc(labels[type] || type)}</span></div>
       <div class="summary-row"><b>当前指纹</b><span class="mono">${esc(cred.fingerprint || "—")}</span></div>
@@ -4977,7 +5986,11 @@ async function submitProjectEdit(form) {
   delete state.projectRefs[projectId];
   if (state.buildDrafts[projectId]) state.buildDrafts[projectId].ref = "";
   await loadBase();
-  await Promise.all([loadProjectDetail(projectId, true), loadProjectImages(projectId, true)]);
+  await Promise.all([
+    loadProjectDetail(projectId, true),
+    loadProjectImages(projectId, true),
+    loadProjectEnvironments(projectId, true).catch(() => {}),
+  ]);
   renderCurrent();
 }
 
@@ -6168,18 +7181,21 @@ async function wizardGenerate(button) {
   const artifactSelect = $("[data-wizard-artifact]");
   const syncInput = $("[data-wizard-sync]");
   const aiSelect = $("[data-wizard-ai]");
+  const envSelect = $("[data-wizard-env]");
   const projectId = projectSelect ? projectSelect.value : wizard.projectId;
   const buildId = buildSelect ? buildSelect.value : wizard.buildId;
   const artifactId = artifactSelect ? artifactSelect.value : (wizard.artifactId || "");
   const syncCluster = syncInput ? syncInput.checked : wizard.syncCluster !== false;
   const aiProvider = aiSelect ? aiSelect.value : (wizard.aiProvider || "auto");
+  const environment = envSelect ? envSelect.value : (wizard.environment || "");
+  wizard.environment = environment;
   if (!projectId || (!buildId && !artifactId)) {
     toast("请选择项目与成功构建", "warn");
     return;
   }
   setBusy(button, true);
   try {
-    await generateWizardSpec(projectId, buildId, artifactId, { syncCluster, aiProvider });
+    await generateWizardSpec(projectId, buildId, artifactId, { syncCluster, aiProvider, environment });
     toast(`AppSpec 已生成（填充率 ${Math.round((state.wizard.flowFillRate || 0) * 100)}%）`, "ok");
     renderCurrent();
   } catch (err) {
@@ -6197,6 +7213,7 @@ async function generateWizardSpec(projectId, buildId, artifactId = "", options =
   if (artifactId) body.artifact_id = artifactId;
   if (options.syncCluster === false) body.sync_cluster = false;
   if (options.aiProvider && options.aiProvider !== "auto") body.ai_provider = options.aiProvider;
+  if (options.environment) body.environment = options.environment;
   const data = await api(`/spaces/${state.space.id}/projects/${projectId}/specs/generate`, {
     method: "POST",
     body,
@@ -6205,6 +7222,7 @@ async function generateWizardSpec(projectId, buildId, artifactId = "", options =
     projectId,
     buildId,
     artifactId,
+    environment: options.environment || "",
     step: 1,
     raw: data.spec.app_spec,
     recommended: JSON.parse(JSON.stringify(data.spec.app_spec)),
@@ -6341,6 +7359,13 @@ async function wizardDeploy(button) {
   setBusy(button, true);
   try {
     const data = await api(`/plans/${wizard.plan.plan_hash}/deploy`, { method: "POST", body: {} });
+    if (data.status === "pending_approval" || (data.approval && !data.deployment)) {
+      bumpFlowClicks();
+      toast(`已提交环境审批，需要 ${data.approval?.required_approvals || 1} 位审批人同意`, "ok");
+      state.loadedAt.deps = {};
+      navigate(`#/projects/${wizard.projectId}/deployments`);
+      return;
+    }
     bumpFlowClicks();
     toast("部署已提交，正在执行", "ok");
     state.loadedAt.deps = {};
@@ -6375,10 +7400,16 @@ async function wizardChangeProject(projectId) {
     secPairExtras: {},
   });
   try {
-    await Promise.all([loadProjectDetail(projectId, true), loadProjectImages(projectId, true)]);
+    await Promise.all([
+      loadProjectDetail(projectId, true),
+      loadProjectImages(projectId, true),
+      loadProjectEnvironments(projectId, true).catch(() => {}),
+    ]);
   } catch (err) {
     toast(err.message, "err");
   }
+  const envNames = projectEnvironmentsOf(projectId).map((env) => env.name);
+  wizard.environment = envNames.includes(wizard.environment) ? wizard.environment : (envNames[0] || "");
   const detail = detailOf(projectId);
   const builds = ((detail && detail.builds) || []).filter((build) => build.status === "SUCCEEDED");
   if (builds.length) wizard.buildId = builds[0].id;
@@ -6466,16 +7497,152 @@ async function applyRollback(id) {
   }
 }
 
+async function previewPromote(id, projectId, env) {
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/${projectId}/environments/${encodeURIComponent(env)}/promote`, {
+      method: "POST",
+      body: { apply: false, from_deployment_id: id },
+    });
+    const needsApproval = !!data.approval_required;
+    openModal(`晋级到 ${env}`, `
+      <p>从 <b>${esc(data.from_environment || "上一环境")}</b> 的成功部署晋级到 <b>${esc(env)}</b>，复用镜像 digest，不重新构建：</p>
+      <p class="mono">${esc(shortDigest(data.source_deployment && data.source_deployment.image_digest, 34))}</p>
+      ${needsApproval
+        ? notice("warn", `目标环境开启了审批保护：需要 <b>${esc(String(data.required_approvals || 1))}</b> 位不同审批人同意（发起人不能审批自己的请求）；确认后只提交审批，审批通过后才会部署。`)
+        : notice("warn", "将为目标环境重新生成 AppSpec、创建 DeployPlan 并部署到该环境 target；确认后立即执行。")}
+      <details class="advanced" ${data.diff ? "open" : ""}><summary>目标环境清单差异</summary><div class="advanced-body"><pre class="log">${esc(data.diff || data.manifest || "")}</pre></div></details>
+    `, `<button class="btn" type="button" data-action="close-modal">取消</button>
+      <button class="btn primary" type="button" data-action="do-promote" data-id="${esc(id)}" data-project="${esc(projectId)}" data-env="${esc(env)}">${needsApproval ? "提交审批" : "确认晋级并部署"}</button>`);
+  } catch (err) {
+    showApiError(err);
+  }
+}
+
+async function applyPromote(id, projectId, env) {
+  const button = $('[data-action="do-promote"]');
+  setBusy(button, true);
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/${projectId}/environments/${encodeURIComponent(env)}/promote`, {
+      method: "POST",
+      body: { apply: true, from_deployment_id: id },
+    });
+    closeModal();
+    if (data.status === "pending_approval" || (data.approval && !data.deployment)) {
+      toast(`已提交晋级审批，需要 ${data.approval?.required_approvals || 1} 位审批人同意`, "ok");
+      state.loadedAt.deps = {};
+      navigate(`#/projects/${projectId}/deployments`);
+      return;
+    }
+    toast(`已晋级到 ${env}`, "ok");
+    state.loadedAt.deps = {};
+    navigate(`#/deployments/${data.deployment.id}`);
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
+}
+
+function openApprovalDecisionModal(projectId, approvalId, decision) {
+  const entry = state.projectApprovals[projectId];
+  const item = ((entry && entry.items) || []).find((approval) => approval.id === approvalId);
+  const isApprove = decision === "APPROVE";
+  openModal(isApprove ? "同意环境审批" : "拒绝环境审批", `
+    <p>${isApprove ? "同意后计入该请求的审批人数；达到要求人数时平台会立即创建并执行部署。" : "拒绝会立即结束该审批请求，不会执行部署。"}</p>
+    ${item ? `<p class="hint">目标环境 <b>${esc(item.target_environment)}</b> · 同意 ${(item.votes || []).filter((vote) => vote.decision === "APPROVE").length}/${esc(String(item.required_approvals || 1))} · digest <span class="mono">${esc(shortDigest(item.image_digest, 19))}</span></p>` : ""}
+    <label class="field">审批意见（可选）<textarea id="approval-comment" maxlength="500" rows="3" placeholder="填写审批说明"></textarea></label>
+  `, `<button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn ${isApprove ? "primary" : "danger"}" type="button" data-action="do-approval-decision" data-decision="${esc(decision)}" data-id="${esc(approvalId)}" data-project="${esc(projectId)}">${isApprove ? "确认同意" : "确认拒绝"}</button>`);
+}
+
+async function applyApprovalDecision(projectId, approvalId, decision, button) {
+  setBusy(button, true);
+  try {
+    const commentNode = $("#approval-comment");
+    const comment = commentNode ? commentNode.value.trim() : "";
+    const path = decision === "APPROVE" ? "approve" : "reject";
+    const data = await api(`/spaces/${state.space.id}/projects/${projectId}/approvals/${approvalId}/${path}`, {
+      method: "POST",
+      body: { comment },
+    });
+    closeModal();
+    if (data.deployment) {
+      toast(decision === "APPROVE" ? "审批通过，部署已执行" : "已拒绝", "ok");
+      state.loadedAt.deps = {};
+      navigate(`#/deployments/${data.deployment.id}`);
+      return;
+    }
+    if (decision === "REJECT") toast("已拒绝该审批请求", "ok");
+    else if (data.status === "APPROVED") toast("审批已通过，正在执行部署", "ok");
+    else toast("已同意，等待其他审批人处理", "ok");
+    await loadProjectApprovals(projectId, true).catch(() => {});
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
+}
+
+async function remindApproval(projectId, approvalId, button) {
+  setBusy(button, true);
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/${projectId}/approvals/${approvalId}/remind`, {
+      method: "POST",
+      body: {},
+    });
+    toast(`已催办审批（第 ${data.approval?.reminder_count || 1} 次）`, "ok");
+    await loadProjectApprovals(projectId, true).catch(() => {});
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
+}
+
+async function cancelApproval(projectId, approvalId, button) {
+  setBusy(button, true);
+  try {
+    await api(`/spaces/${state.space.id}/projects/${projectId}/approvals/${approvalId}/cancel`, {
+      method: "POST",
+      body: { comment: "" },
+    });
+    toast("审批请求已取消", "ok");
+    await loadProjectApprovals(projectId, true).catch(() => {});
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
+}
+
+async function executeApproval(projectId, approvalId, button) {
+  setBusy(button, true);
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/${projectId}/approvals/${approvalId}/execute`, {
+      method: "POST",
+      body: {},
+    });
+    toast("已重新执行审批通过的部署", "ok");
+    state.loadedAt.deps = {};
+    if (data.deployment) navigate(`#/deployments/${data.deployment.id}`);
+    else renderCurrent();
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
+}
+
 async function previewRetry(id) {
   try {
     const data = await api(`/deployments/${id}/retry`, { method: "POST", body: { apply: false } });
     openModal("重试部署", `
       <p>沿用该部署的同一 spec 重新生成 plan（不修改 spec、不新增 spec revision）：</p>
       <p class="mono">plan ${esc(shortDigest(data.plan.plan_hash, 20))}</p>
-      ${notice("warn", "确认后立即执行，会创建新的 deployment revision。")}
+      ${data.approval_required
+        ? notice("warn", `目标环境开启了审批保护：需要 <b>${esc(String(data.required_approvals || 1))}</b> 位不同审批人同意；确认后只提交审批，审批通过后才会部署。`)
+        : notice("warn", "确认后立即执行，会创建新的 deployment revision。")}
       <details class="advanced" ${data.plan.diff_yaml ? "open" : ""}><summary>与原清单的差异</summary><div class="advanced-body"><pre class="log">${esc(data.plan.diff_yaml || "无变更")}</pre></div></details>
     `, `<button class="btn" type="button" data-action="close-modal">取消</button>
-      <button class="btn primary" type="button" data-action="do-retry" data-id="${esc(id)}">确认重试</button>`);
+      <button class="btn primary" type="button" data-action="do-retry" data-id="${esc(id)}">${data.approval_required ? "提交审批" : "确认重试"}</button>`);
   } catch (err) {
     showApiError(err);
   }
@@ -6487,6 +7654,14 @@ async function applyRetry(id) {
   try {
     const data = await api(`/deployments/${id}/retry`, { method: "POST", body: { apply: true } });
     closeModal();
+    if (data.status === "pending_approval" || (data.approval && !data.deployment)) {
+      toast(`已提交环境审批，需要 ${data.approval?.required_approvals || 1} 位审批人同意`, "ok");
+      const projectId = state.deployment && state.deployment.data && state.deployment.data.deployment.project_id;
+      state.loadedAt.deps = {};
+      if (projectId) navigate(`#/projects/${projectId}/deployments`);
+      else renderCurrent();
+      return;
+    }
     toast("重试已提交", "ok");
     state.loadedAt.deps = {};
     navigate(`#/deployments/${data.deployment.id}`);
@@ -6498,8 +7673,9 @@ async function applyRetry(id) {
 
 async function probeTarget(id) {
   try {
-    await api(`/spaces/${state.space.id}/targets/${id}/probe`, { method: "POST", body: {} });
-    toast("目标权限自检通过", "ok");
+    const data = await api(`/spaces/${state.space.id}/targets/${id}/probe`, { method: "POST", body: {} });
+    const warnings = (data && data.probe && data.probe.warnings) || [];
+    toast(warnings.length ? `自检通过，配额快照已刷新（${warnings.length} 条提示）` : "目标权限自检通过，配额快照已刷新", "ok");
   } catch (err) {
     showApiError(err);
   }
@@ -6530,26 +7706,73 @@ async function deleteTarget(id) {
   }
 }
 
-function confirmRevoke(id) {
+async function confirmRevoke(id) {
+  const cred = (state.creds || []).find((item) => item.id === id);
+  let data = null;
+  try {
+    data = await api(`/spaces/${state.space.id}/credentials/${id}/references`);
+  } catch {
+    data = null;
+  }
+  const refs = (data && data.references) || {};
+  const targets = refs.targets || [];
+  const sourceProjects = refs.source_projects || [];
+  const registryProjects = refs.registry_projects || [];
+  const total = data ? Number(data.total || 0) : Number((cred && cred.usage_count) || 0);
+  const listItem = (label, name) => `<li>${esc(label)}：${esc(name)}</li>`;
+  const refList = total
+    ? `<div class="notice warn"><b>该凭证仍被 ${total} 处引用：</b><ul style="margin:6px 0 0 18px">${targets.slice(0, 8).map((item) => listItem("Target", `${item.name}（${item.namespace}）`)).join("")}${sourceProjects.slice(0, 8).map((item) => listItem("项目源码", item.name)).join("")}${registryProjects.slice(0, 8).map((item) => listItem("项目镜像仓库", item.name)).join("")}${total > 16 ? `<li>… 另有 ${total - 16} 处</li>` : ""}</ul><p style="margin:8px 0 0">强制撤销后，这些引用将在下次构建或部署时失败；请确认已准备替代凭证或即将同步解除引用。</p></div>`
+    : notice("info", "该凭证当前未被 target 或项目引用。");
   openModal("撤销凭证", `
     <p>撤销后使用该凭证的项目与目标将无法继续构建或部署，操作不可恢复。</p>
-    ${notice("warn", "凭证明文不会展示；请确认已有替代凭证。")}
+    ${refList}
   `, `<button class="btn" type="button" data-action="close-modal">取消</button>
-    <button class="btn danger" type="button" data-action="do-revoke" data-id="${esc(id)}">确认撤销</button>`);
+    <button class="btn danger" type="button" data-action="do-revoke" data-id="${esc(id)}" data-force="${total > 0 ? "1" : "0"}">${total > 0 ? "仍然强制撤销" : "确认撤销"}</button>`);
 }
 
-async function revokeCredential(id) {
+async function revokeCredential(id, force = false) {
   const button = $('[data-action="do-revoke"]');
   setBusy(button, true);
   try {
-    await api(`/spaces/${state.space.id}/credentials/${id}`, { method: "DELETE", body: {} });
+    await api(`/spaces/${state.space.id}/credentials/${id}${force ? "?force=true" : ""}`, { method: "DELETE", body: {} });
     closeModal();
-    toast("凭证已撤销", "ok");
+    toast(force ? "凭证已强制撤销" : "凭证已撤销", "ok");
     await loadBase();
     renderCurrent();
   } catch (err) {
     showApiError(err);
     setBusy(button, false);
+  }
+}
+
+async function openCredentialReferences(id) {
+  const cred = (state.creds || []).find((item) => item.id === id);
+  try {
+    const data = await api(`/spaces/${state.space.id}/credentials/${id}/references`);
+    const refs = data.references || {};
+    const targetRows = (refs.targets || []).map((item) => [
+      td(esc(item.name)),
+      td(`<span class="mono">${esc(item.namespace || "—")}</span>`),
+      td(badge(item.status || "—")),
+    ]);
+    const projectRows = [
+      ...(refs.source_projects || []).map((item) => [td(`<a href="#/projects/${esc(item.id)}">${esc(item.name)}</a>`), td("项目源码")]),
+      ...(refs.registry_projects || []).map((item) => [td(`<a href="#/projects/${esc(item.id)}">${esc(item.name)}</a>`), td("项目镜像仓库")]),
+    ];
+    openModal(`引用关系 · ${cred ? credentialProviderLabel(cred) : "凭证"}`, `<div class="stack">
+      <div class="summary-list">
+        <div class="summary-row"><b>凭证 ID</b><span class="mono">${esc(id)}</span></div>
+        <div class="summary-row"><b>状态</b><span>${data.revoked ? `<span class="badge err">已撤销</span>` : `<span class="badge ok">有效</span>`}</span></div>
+        <div class="summary-row"><b>引用总数</b><span>${esc(String(data.total || 0))} 处</span></div>
+      </div>
+      ${notice("info", "引用关系来自当前空间的 target 与项目配置；历史构建/部署记录不阻止撤销，但下次使用该凭证的操作会失败。")}
+      <div class="card"><div class="card-head"><div><div class="card-title">K8s Target</div><div class="card-sub">引用该凭证进行集群部署与自检</div></div></div>
+        <div class="card-body tight">${table([th("Target"), th("Namespace"), th("状态")], targetRows, "没有 target 引用该凭证。")}</div></div>
+      <div class="card"><div class="card-head"><div><div class="card-title">项目</div><div class="card-sub">源码凭证 / 镜像仓库凭证引用</div></div></div>
+        <div class="card-body tight">${table([th("项目"), th("引用位置")], projectRows, "没有项目引用该凭证。")}</div></div>
+    </div>`, `<button class="btn primary" type="button" data-action="close-modal">关闭</button>`);
+  } catch (err) {
+    showApiError(err);
   }
 }
 
@@ -6600,6 +7823,10 @@ async function refreshCurrent() {
       await loadProjectDeps(current.id, true);
       await loadProjectImages(current.id, true);
       if (current.tab === "builds" || current.tab === "settings") await loadProjectRefs(current.id, true);
+      if (current.tab === "settings" && can("project.read")) await loadProjectWebhook(current.id, true).catch(() => {});
+      if (current.tab === "settings" && can("project.read")) await loadProjectEnvironments(current.id, true).catch(() => {});
+      if (can("project.read")) await loadProjectPreviews(current.id, true).catch(() => {});
+      if (can("deployment.read")) await loadProjectApprovals(current.id, true).catch(() => {});
     } else if (current.name === "builds") {
       await loadAllBuilds(true);
     } else if (current.name === "build") {
@@ -6614,6 +7841,10 @@ async function refreshCurrent() {
       await loadSelf();
     } else if (current.name === "settings" && current.tab === "system") {
       await loadSystemSettings();
+    } else if (current.name === "settings" && current.tab === "users") {
+      await loadAdminUsers();
+    } else if (current.name === "settings" && current.tab === "runners" && can("runner.read")) {
+      await loadRunners();
     }
     renderCurrent();
     toast("已刷新", "ok");
@@ -6669,6 +7900,7 @@ async function handleAction(action, element) {
     case "do-delete-demo": await deleteDemo(element.dataset.id); break;
     case "credential-wizard": state.credentialTest = null; state.generatedSSH = null; openCredentialWizard(element.dataset.provider || "github"); break;
     case "credential-test": await testProviderConnection(element, element.dataset.provider || "github"); break;
+    case "credential-references": await openCredentialReferences(element.dataset.id); break;
     case "test-credential": await testSavedCredential(element, element.dataset.id); break;
     case "ssh-generate": await generateSSHKey(element); break;
     case "gitlab-token-link": openGitLabTokenPage(); break;
@@ -6689,6 +7921,10 @@ async function handleAction(action, element) {
       break;
     }
     case "project-drawer": openProjectDrawer(); break;
+    case "env-add": envAdd(element.dataset.project); break;
+    case "env-remove": envRemove(element.dataset.project, Number(element.dataset.index)); break;
+    case "env-move-up": envMove(element.dataset.project, Number(element.dataset.index), -1); break;
+    case "env-move-down": envMove(element.dataset.project, Number(element.dataset.index), 1); break;
     case "project-detect": await detectProject(element); break;
     case "validate-project": await validateProject(element); break;
     case "project-recommend": recommendProjectForm(); break;
@@ -6727,14 +7963,34 @@ async function handleAction(action, element) {
     case "rebuild": await rebuild(element.dataset.project, element.dataset.ref, element.dataset.build || ""); break;
     case "rollback": await previewRollback(element.dataset.id); break;
     case "retry": await previewRetry(element.dataset.id); break;
+    case "promote": await previewPromote(element.dataset.id, element.dataset.project, element.dataset.env); break;
+    case "do-promote": await applyPromote(element.dataset.id, element.dataset.project, element.dataset.env); break;
+    case "approval-decide": openApprovalDecisionModal(element.dataset.project, element.dataset.id, element.dataset.decision); break;
+    case "do-approval-decision": await applyApprovalDecision(element.dataset.project, element.dataset.id, element.dataset.decision, element); break;
+    case "preview-close": confirmClosePreview(element.dataset.project, element.dataset.id, element.dataset.pr); break;
+    case "do-close-preview": await closeProjectPreview(element.dataset.project, element.dataset.id, element); break;
+    case "approval-remind": await remindApproval(element.dataset.project, element.dataset.id, element); break;
+    case "approval-cancel": await cancelApproval(element.dataset.project, element.dataset.id, element); break;
+    case "approval-execute": await executeApproval(element.dataset.project, element.dataset.id, element); break;
+    case "admin-reset-password": openAdminResetPassword(element.dataset.id); break;
+    case "do-admin-reset-password": await applyAdminResetPassword(element.dataset.id, element); break;
+    case "admin-toggle-status": confirmAdminToggleStatus(element.dataset.id, element.dataset.status); break;
+    case "do-admin-status": await applyAdminToggleStatus(element.dataset.id, element.dataset.status, element); break;
+    case "open-forgot-password": openForgotPasswordModal(); break;
+    case "do-forgot-password": await applyForgotPassword(element); break;
+    case "reset-back":
+      if (location.hash.startsWith("#/reset-password/")) history.replaceState(null, "", "#/overview");
+      showLogin();
+      break;
     case "dep-status": await refreshDeploymentStatus(element.dataset.id); break;
     case "pod-logs": await showPodLogs(element.dataset.id, element.dataset.pod, element.dataset.container, element.dataset.previous === "1"); break;
     case "pod-logs-close": state.podLog = null; renderCurrent(); break;
     case "do-retry": await applyRetry(element.dataset.id); break;
     case "do-rollback": await applyRollback(element.dataset.id); break;
-    case "revoke-credential": confirmRevoke(element.dataset.id); break;
-    case "do-revoke": await revokeCredential(element.dataset.id); break;
+    case "revoke-credential": await confirmRevoke(element.dataset.id); break;
+    case "do-revoke": await revokeCredential(element.dataset.id, element.dataset.force === "1"); break;
     case "probe-target": await probeTarget(element.dataset.id); break;
+    case "target-quota": openTargetQuotaModal(element.dataset.id); break;
     case "delete-target": confirmDeleteTarget(element.dataset.id); break;
     case "do-delete-target": await deleteTarget(element.dataset.id); break;
     case "self-abort": await abortSelfUpgrade(element.dataset.id); break;
@@ -6742,6 +7998,23 @@ async function handleAction(action, element) {
     case "do-system-clear": await clearSystemSetting(element.dataset.key); break;
     case "system-test-ai": await submitSystemTestAI(element); break;
     case "member-drawer": openMemberModal(); break;
+    case "webhook-rotate": confirmRotateWebhook(element.dataset.project); break;
+    case "do-webhook-rotate": await rotateProjectWebhook(element.dataset.project, element); break;
+    case "webhook-delete": confirmDeleteWebhook(element.dataset.project); break;
+    case "do-webhook-delete": await deleteProjectWebhook(element.dataset.project); break;
+    case "copy-webhook-secret":
+      if (state.webhookSecret) await copyText(state.webhookSecret.secret, "Webhook 密钥");
+      break;
+    case "copy-webhook-url": await copyText(element.dataset.url || "", "Webhook 地址"); break;
+    case "runner-drain-toggle": await toggleRunnerDraining(element); break;
+    case "runner-token-create": openRunnerTokenCreate(); break;
+    case "runner-token-issue": openRunnerTokenCreate(element.dataset.id || ""); break;
+    case "do-runner-token-create": await applyRunnerTokenCreate(element); break;
+    case "do-runner-token-rotate": await issueRunnerToken(element.dataset.id, element); break;
+    case "runner-token-rotate": confirmRunnerTokenRotate(element.dataset.id); break;
+    case "runner-token-revoke": confirmRunnerTokenRevoke(element.dataset.id); break;
+    case "do-runner-token-revoke": await revokeRunnerToken(element.dataset.id, element); break;
+    case "copy-runner-token": await copyText(state.runnerTokenSecret || "", "Runner Token"); break;
     case "notify-create": openNotificationDrawer(null, element.dataset.project || ""); break;
     case "notify-edit": openNotificationDrawer(findNotificationChannel(element.dataset.id), element.dataset.project || ""); break;
     case "notify-test": await testNotificationChannel(element.dataset.id, element); break;
@@ -6807,6 +8080,9 @@ async function onSubmit(event) {
   try {
     if (kind === "project") await submitProject(form);
     else if (kind === "project-edit") await submitProjectEdit(form);
+    else if (kind === "project-webhook") await submitProjectWebhook(form);
+    else if (kind === "project-environments") await submitProjectEnvironments(form);
+    else if (kind === "change-password") await submitChangePassword(form);
     else if (kind === "credential") await submitCredential(form);
     else if (kind === "credential-rotate") await submitCredentialRotate(form);
     else if (kind === "target") await submitTarget(form);
@@ -6822,6 +8098,7 @@ async function onSubmit(event) {
     else if (kind === "notification") await submitNotification(form);
     else if (kind === "invite-login") await submitInviteLogin(form);
     else if (kind === "invite-register") await submitInviteRegister(form);
+    else if (kind === "reset-password") await submitResetPassword(form);
   } catch (err) {
     showApiError(err);
   } finally {
@@ -6887,12 +8164,34 @@ async function onChange(event) {
     renderCurrent();
     return;
   }
+  if (element.matches("[data-env-approval]")) {
+    const projectId = element.closest("[data-form='project-environments']")?.dataset.project;
+    if (projectId) {
+      syncEnvironmentDraft(projectId);
+      renderCurrent();
+    }
+    return;
+  }
   if (element.matches("[data-wizard-project]")) {
     await wizardChangeProject(element.value);
     return;
   }
   if (element.matches("[data-wizard-sync]")) {
     if (state.wizard) state.wizard.syncCluster = element.checked;
+    return;
+  }
+  if (element.matches("[data-wizard-env]")) {
+    const wizard = state.wizard;
+    if (!wizard) return;
+    wizard.environment = element.value;
+    if (wizard.specId || wizard.raw || wizard.plan) {
+      Object.assign(wizard, {
+        raw: null, recommended: null, specId: null, validation: null, evidence: null, plan: null, planState: null,
+        dirty: false, step: 1,
+      });
+      toast("已切换部署环境，请重新生成 AppSpec", "warn");
+      renderCurrent();
+    }
     return;
   }
   if (element.matches("[data-wizard-ai]")) {
@@ -7078,6 +8377,7 @@ async function openInvite(token) {
   state.invite = { token, data: null, error: null, user: null, acceptError: null };
   $("#login-panel").hidden = true;
   $("#app-panel").hidden = true;
+  $("#reset-panel").hidden = true;
   $("#invite-panel").hidden = false;
   renderInvite();
   try {
@@ -7203,6 +8503,119 @@ async function submitLogin(event) {
   }
 }
 
+function openForgotPasswordModal() {
+  openModal("找回密码", `
+    <p>输入账号邮箱，平台会发送一次性重置链接（30 分钟内有效，只能使用一次）。</p>
+    ${notice("info", "仅启用中的账号会收到邮件；若邮件服务未启用，请联系平台管理员在「设置与审计 → 用户」重置密码。")}
+    <label class="field">邮箱<span class="req-badge">必填</span><input id="forgot-email" type="email" autocomplete="email" placeholder="you@example.com"></label>
+  `, `<button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn primary" type="button" data-action="do-forgot-password">发送重置邮件</button>`);
+}
+
+async function applyForgotPassword(button) {
+  const input = $("#forgot-email");
+  const email = input ? input.value.trim() : "";
+  if (!email) {
+    toast("请填写邮箱", "warn");
+    if (input) input.focus();
+    return;
+  }
+  setBusy(button, true);
+  try {
+    const data = await api("/auth/forgot-password", { method: "POST", body: { email } });
+    closeModal();
+    toast((data && data.message) || "如果该邮箱存在，重置邮件已发送，请检查收件箱", "ok");
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
+}
+
+function openResetPassword(token) {
+  cleanupView();
+  state.reset = { token: token || "", error: "" };
+  $("#login-panel").hidden = true;
+  $("#invite-panel").hidden = true;
+  $("#app-panel").hidden = true;
+  $("#reset-panel").hidden = false;
+  renderResetPassword();
+}
+
+function renderResetPassword() {
+  const card = $("#reset-card");
+  if (!card) return;
+  const reset = state.reset || { token: "", error: "" };
+  card.innerHTML = `<span class="badge ai">重置密码</span>
+    <h2>设置新密码</h2>
+    <p class="sub">提交后该账号此前签发的所有旧会话立即失效，需要用新密码重新登录。</p>
+    <form id="reset-password-form" data-form="reset-password" class="login-form">
+      <label class="field"><span class="label">新密码</span>
+        <input class="input" name="new_password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required placeholder="至少 8 个字符">
+      </label>
+      <label class="field"><span class="label">确认新密码</span>
+        <input class="input" name="confirm_password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required placeholder="再次输入新密码">
+      </label>
+      <button class="btn primary lg block" type="submit">保存新密码</button>
+    </form>
+    <p id="reset-error" class="form-error" role="alert">${esc(reset.error || "")}</p>
+    <p class="login-note">链接无效或已过期？<button class="help-inline-link" type="button" data-action="reset-back">返回登录重新申请</button></p>`;
+}
+
+async function submitResetPassword(form) {
+  if (!state.reset) return;
+  const next = field(form, "new_password").value;
+  const confirmValue = field(form, "confirm_password").value;
+  const errorNode = $("#reset-error");
+  if (errorNode) errorNode.textContent = "";
+  if (next !== confirmValue) {
+    setFieldError(field(form, "confirm_password"), "两次输入的新密码不一致");
+    if (errorNode) errorNode.textContent = "两次输入的新密码不一致";
+    return;
+  }
+  try {
+    await api("/auth/reset-password", {
+      method: "POST",
+      body: { token: state.reset.token, new_password: next },
+      silentAuth: true,
+    });
+    toast("密码已重置，请使用新密码登录", "ok");
+    if (location.hash.startsWith("#/reset-password/")) history.replaceState(null, "", "#/overview");
+    showLogin();
+  } catch (err) {
+    if (errorNode) errorNode.textContent = err.message || "重置失败，请重新申请";
+  }
+}
+
+function openChangePasswordModal() {
+  openModal("修改密码", `<form id="change-password-form" data-form="change-password" class="stack-form">
+      <p class="hint">修改后其他设备上已登录的旧会话会立即失效；当前浏览器会保持登录。</p>
+      <label class="field">当前密码<input name="current_password" type="password" autocomplete="current-password" required></label>
+      <label class="field">新密码<input name="new_password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required><span class="hint">至少 8 个字符；建议使用密码管理器生成</span></label>
+      <label class="field">确认新密码<input name="confirm_password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required></label>
+    </form>`, `
+    <button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn primary" type="submit" form="change-password-form">保存新密码</button>`);
+}
+
+async function submitChangePassword(form) {
+  const current = field(form, "current_password").value;
+  const next = field(form, "new_password").value;
+  const confirmValue = field(form, "confirm_password").value;
+  const confirmInput = field(form, "confirm_password");
+  if (next !== confirmValue) {
+    setFieldError(confirmInput, "两次输入的新密码不一致");
+    throw new Error("两次输入的新密码不一致");
+  }
+  const data = await api("/me/password", {
+    method: "POST",
+    body: { current_password: current, new_password: next },
+  });
+  if (data.user) state.user = data.user;
+  closeModal();
+  toast("密码已修改，其他设备上的旧会话已失效", "ok");
+  showApp();
+}
+
 async function logout() {
   try {
     await api("/auth/logout", { method: "POST", body: {} });
@@ -7218,6 +8631,13 @@ async function logout() {
   state.invitations = [];
   state.audit = [];
   state.invite = null;
+  state.projectWebhooks = {};
+  state.webhookSecret = null;
+  state.projectEnvironments = {};
+  state.projectApprovals = {};
+  state.projectPreviews = {};
+  state.adminUsers = null;
+  state.runners = null;
   state.details = {};
   state.deps = {};
   state.projectImages = {};
@@ -7250,6 +8670,7 @@ async function checkHealth() {
 async function boot() {
   $("#login-form").addEventListener("submit", submitLogin);
   $("#logout").addEventListener("click", logout);
+  $("#change-password").addEventListener("click", openChangePasswordModal);
   document.addEventListener("click", onClick);
   document.addEventListener("submit", onSubmit);
   document.addEventListener("input", onInput);
@@ -7259,6 +8680,10 @@ async function boot() {
     const parsed = parseRoute();
     if (parsed.name === "invite") {
       openInvite(parsed.token);
+      return;
+    }
+    if (parsed.name === "reset-password") {
+      openResetPassword(parsed.token);
       return;
     }
     if (state.user) route();
@@ -7271,6 +8696,10 @@ async function boot() {
   const initial = parseRoute();
   if (initial.name === "invite") {
     await openInvite(initial.token);
+    return;
+  }
+  if (initial.name === "reset-password") {
+    openResetPassword(initial.token);
     return;
   }
   try {

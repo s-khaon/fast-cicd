@@ -16,8 +16,10 @@ func TestRetentionDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	for key, want := range map[string]string{
-		KeyRetentionAuditDays:    "365",
-		KeyRetentionBuildLogDays: "30",
+		KeyRetentionAuditDays:      "365",
+		KeyRetentionBuildLogDays:   "30",
+		KeyRetentionApprovalDays:   "0",
+		KeyRetentionAutoDeployDays: "0",
 	} {
 		item := itemByKey(t, view, key)
 		if item.Source != SourceDefault || item.Value != want {
@@ -51,16 +53,30 @@ func TestRetentionUpdateAndZeroMeansDisabled(t *testing.T) {
 	if store.rows[KeyRetentionAuditDays].IsSecret {
 		t.Fatal("retention settings must not be stored as secret")
 	}
+	if _, err := svc.Update(ctx, map[string]*string{
+		KeyRetentionApprovalDays:   strPtr("180"),
+		KeyRetentionAutoDeployDays: strPtr("14"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if days, err := svc.Int(ctx, KeyRetentionApprovalDays); err != nil || days != 180 {
+		t.Fatalf("approval days = %d, %v", days, err)
+	}
+	if days, err := svc.Int(ctx, KeyRetentionAutoDeployDays); err != nil || days != 14 {
+		t.Fatalf("auto deploy days = %d, %v", days, err)
+	}
 }
 
 func TestRetentionValidation(t *testing.T) {
 	ctx := context.Background()
 	svc, _, _ := newService(t, nil)
-	for _, raw := range []string{"-1", "3651", "abc"} {
-		_, err := svc.Update(ctx, map[string]*string{KeyRetentionAuditDays: strPtr(raw)}, nil, nil)
-		var verr *ValidationError
-		if !errors.As(err, &verr) {
-			t.Fatalf("Update(%q) err = %v, want ValidationError", raw, err)
+	for _, key := range []string{KeyRetentionAuditDays, KeyRetentionBuildLogDays, KeyRetentionApprovalDays, KeyRetentionAutoDeployDays} {
+		for _, raw := range []string{"-1", "3651", "abc"} {
+			_, err := svc.Update(ctx, map[string]*string{key: strPtr(raw)}, nil, nil)
+			var verr *ValidationError
+			if !errors.As(err, &verr) {
+				t.Fatalf("Update(%s=%q) err = %v, want ValidationError", key, raw, err)
+			}
 		}
 	}
 }
