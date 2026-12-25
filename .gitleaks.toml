@@ -12,5 +12,10 @@ regexes = [
   '''<CHANGE_ME[^>]*>''',
   '''postgres://fastcicd:<CHANGE_ME[^>]*>@''',
 ]
-# 仅该提交内的测试夹具假私钥（openssh 头尾 + "abc"）被忽略；历史不可改写，故按 commit 精确放行。
-commits = ["1b5b10bb0df0478a51ab01b027450f7e71b56e8a"]
+# 仅以下历史提交内的测试夹具假值被忽略（历史不可改写，故按 commit 精确放行）：
+# - 1b5b10b：测试夹具假私钥（openssh 头尾 + "abc"）
+# - 69184ea：UI 回归脚本中的占位 attestation key_id（后续提交已替换为低熵占位符）
+commits = [
+  "1b5b10bb0df0478a51ab01b027450f7e71b56e8a",
+  "69184eaf36b125b7596f01e9a9b46b88d9008d7a",
+]
