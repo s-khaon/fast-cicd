@@ -178,7 +178,7 @@ type Store interface {
 	GetProject(ctx context.Context, spaceID, projectID uuid.UUID) (model.Project, error)
 	ListProjects(ctx context.Context, spaceID uuid.UUID) ([]model.Project, error)
 	UpdateProjectValidated(ctx context.Context, projectID uuid.UUID, status string, validatedAt time.Time) (model.Project, error)
-	UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, autoDeployEnabled bool, autoDeployRefs []string, defaultBranch string, status string, validatedAt *time.Time, window model.ProjectDeployWindow) (model.Project, error)
+	UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, maxConcurrentBuilds int, autoDeployEnabled bool, autoDeployRefs []string, defaultBranch string, status string, validatedAt *time.Time, window model.ProjectDeployWindow) (model.Project, error)
 	// ListDeployWindowProjects 返回所有启用定时发布窗口的项目（跨空间，供调度器扫描）。
 	ListDeployWindowProjects(ctx context.Context) ([]model.Project, error)
 	// ClaimDeployWindowRun 原子抢占窗口触发权：last_run 为空或早于 windowStart 才成功。
@@ -283,6 +283,8 @@ type Store interface {
 	NextRevision(ctx context.Context, targetID uuid.UUID, namespace, appName string) (int, error)
 	UpdateDeploymentStatus(ctx context.Context, deploymentID uuid.UUID, from, to, errorCode, errorDetail string, health json.RawMessage, started, finished bool) (model.Deployment, error)
 	LatestSuccessfulDeployment(ctx context.Context, targetID uuid.UUID, namespace, appName string, beforeRevision int) (model.Deployment, error)
+	// ListSuccessfulDeploymentsBefore 返回同目标/namespace/应用下早于 beforeRevision 的成功 revision（降序），用于任意历史回滚与候选展示。
+	ListSuccessfulDeploymentsBefore(ctx context.Context, targetID uuid.UUID, namespace, appName string, beforeRevision, limit int) ([]model.Deployment, error)
 	// LatestSuccessfulDeploymentByEnvironment 返回项目指定环境最近一次成功部署；
 	// 旧部署 environment 为空时按 targetID 匹配。
 	LatestSuccessfulDeploymentByEnvironment(ctx context.Context, projectID uuid.UUID, environment string, targetID uuid.UUID) (model.Deployment, error)

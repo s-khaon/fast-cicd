@@ -188,6 +188,7 @@ const ERROR_HELP = {
   IMAGE_NOT_PUSHED: { title: "镜像尚未推送完成", what: "构建成功但镜像产物尚未写入仓库，无法部署。", steps: ["稍等后刷新构建详情，确认镜像产物 digest", "查看推送阶段日志是否被中断", "仍无产物时重新构建"] },
   BUILD_NOT_FOUND: { title: "构建记录不存在", what: "构建 ID 不存在、已被清理或不属于当前空间。", steps: ["回到构建列表重新选择", "确认没有使用过期链接", "必要时重新触发构建"] },
   BUILD_LEASE_LOST: { title: "Runner 租约丢失", what: "构建过程中 Runner 心跳中断，任务被回收。", steps: ["确认 Runner 进程与网络正常", "重新构建", "频繁出现请检查 Runner 副本与租约配置"] },
+  BUILD_LEASE_EXPIRED: { title: "构建租约连续过期", what: "构建多次被 Runner 领取后均未完成心跳，已回收为失败，不再无限重领。", steps: ["查看构建日志确认 Runner 是否在执行中退出", "检查 Runner 资源、磁盘与到控制面的网络", "确认 Runner 正常后重新构建"] },
   AI_UNAVAILABLE: { title: "AI 补全不可用", what: "配置的 AI 网关超时或不可达；平台会回退到规则生成。", steps: ["可直接使用内置规则生成的 AppSpec", "如需 AI 补全，请管理员检查网关与密钥", "重新生成 AppSpec"] },
   AI_INVALID_OUTPUT: { title: "AI 返回内容不合法", what: "AI 输出不符合 AppSpec Schema，已被丢弃。", steps: ["使用规则结果或手动填写关键字段", "重试生成；持续失败请管理员检查模型配置"] },
   // 部署失败（internal/deploy/types.go 与部署接口的稳定错误码）
@@ -2105,7 +2106,7 @@ function projectBuildsTab(projectId, builds, project, detail) {
       </div>
     </div>
     <div class="card">
-      <div class="card-head"><div><div class="card-title">构建历史</div><div class="card-sub">点击查看 SSE 日志与镜像产物</div></div><div class="right"><button class="btn sm" type="button" data-action="refresh">刷新</button></div></div>
+      <div class="card-head"><div><div class="card-title">构建历史</div><div class="card-sub">点击查看 SSE 日志与镜像产物${project && project.max_concurrent_builds > 0 ? ` · 并发上限 ${esc(project.max_concurrent_builds)}，超额构建保持 QUEUED 排队` : ""}</div></div><div class="right"><button class="btn sm" type="button" data-action="refresh">刷新</button></div></div>
       <div class="card-body tight">
         ${table([th("构建"), th("分支"), th("版本", "col-optional"), th("状态"), th("耗时", "col-optional"), th("时间", "col-optional"), th("", "right")], body, "暂无构建记录。", current.dense)}
         ${pager(`pbuilds:${projectId}`, total, current.page, current.size, builds.length)}
@@ -2366,6 +2367,7 @@ function projectSettingsTab(project, projectId, detail) {
               <label class="field">Dockerfile 路径<input name="dockerfile_path" value="${esc(project.dockerfile_path || "Dockerfile")}" placeholder="Dockerfile"></label>
               <label class="field">镜像仓库<input name="image_repository" value="${esc(project.image_repository || "")}" placeholder="namespace/app"></label>
               <label class="field">构建超时（秒）<input name="build_timeout_seconds" type="number" min="60" max="14400" step="60" value="${esc(project.build_timeout_seconds || "")}" placeholder="留空使用全局默认"><span class="hint">留空回退全局 runtime.build_timeout；范围 60-14400 秒</span></label>
+              <label class="field">构建并发上限<input name="max_concurrent_builds" type="number" min="0" max="20" step="1" value="${esc(project.max_concurrent_builds || 0)}"><span class="hint">同一项目同时 BUILDING/PUSHING 的构建数；0 表示不限制，超出后新构建保持 QUEUED 排队</span></label>
               ${targetField}
               ${registryField}
             </div>
@@ -3117,6 +3119,7 @@ function renderBuild(route) {
       ${project ? `<button class="btn" type="button" data-action="rebuild" data-project="${project.id}" data-build="${build.id}" data-ref="${esc(build.ref || "")}" ${project.status !== "READY" ? `disabled title="项目尚未通过校验，请先重新校验"` : ""}>重新构建</button>` : ""}
       ${build.status === "SUCCEEDED" && project ? `<a class="btn primary" href="#/deploy?project=${project.id}&build=${build.id}">基于此构建部署</a>` : ""}
     `)}
+    ${build.status === "QUEUED" ? notice("info", `构建排队中${project && project.max_concurrent_builds > 0 ? `：项目并发上限 ${esc(project.max_concurrent_builds)}，活动构建未释放时会保持 QUEUED` : "：等待可用 Runner 领取任务"}。`) : ""}
     ${build.error_code ? errorNotice(build.error_code, build.error_detail || "构建失败", `
       ${project ? `<button class="btn sm primary" type="button" data-action="rebuild" data-project="${project.id}" data-build="${build.id}" data-ref="${esc(build.ref || "")}" ${project.status !== "READY" ? `disabled title="项目尚未通过校验，请先重新校验"` : ""}>重新构建</button>` : ""}
       ${project ? `<a class="btn sm" href="#/projects/${project.id}">返回项目</a>` : `<a class="btn sm" href="#/builds">返回构建列表</a>`}
@@ -3342,6 +3345,13 @@ function renderDeployment(route) {
   const eventText = events.map((event) => `[${event.phase}] ${event.message}`).join("\n");
   const terminal = ["SUCCEEDED", "FAILED", "ROLLED_BACK"].includes(dep.status);
   const rollbackable = dep.revision >= 2;
+  const rollbackCandidates = data.rollback_candidates || [];
+  const rollbackCandidateRows = rollbackCandidates.map((item) => [
+    td(`<a class="cell-title" href="#/deployments/${item.id}">revision ${item.revision}</a>`),
+    td(`<span class="mono">${esc(shortDigest(item.image_digest))}</span>`),
+    td(esc(fmtTime(item.created_at)), "col-optional"),
+    td(`<div class="actions"><button class="btn sm" type="button" data-action="rollback" data-id="${dep.id}" data-revision="${item.revision}" ${can("deployment.rollback") ? "" : disabledAttr(false, "deployment.rollback")}>回滚到此版本</button></div>`, "right"),
+  ]);
   const nextEnv = data.next_environment || "";
   return `${pageHead(`部署 revision ${dep.revision}`, `${esc(project ? project.name : "—")} · <span class="mono">${esc(dep.app_name || "—")}</span>`, `
       <span id="dep-live" class="badge ${statusTone(dep.status)}">${esc(dep.status)}</span>
@@ -3377,6 +3387,11 @@ function renderDeployment(route) {
           </div>
         </div>
       </div>
+
+      ${rollbackCandidates.length ? `<div class="card">
+        <div class="card-head"><div><div class="card-title">可回滚的历史成功 revision</div><div class="card-sub">回滚复用历史 AppSpec 与镜像 digest，生成新的 revision，不重新构建；确认前可查看 AppSpec 与 digest 差异</div></div></div>
+        <div class="card-body tight">${table([th("Revision"), th("镜像 digest"), th("时间", "col-optional"), th("", "right")], rollbackCandidateRows, "暂无历史成功 revision。")}</div>
+      </div>` : ""}
 
       ${preflightHTML}
       <div class="card">
@@ -6816,6 +6831,11 @@ async function submitProjectEdit(form) {
     // 留空提交 0，后端据此清除项目级超时并回退全局默认。
     body.build_timeout_seconds = raw === "" ? 0 : Number(raw);
   }
+  const concurrencyInput = field(form, "max_concurrent_builds");
+  if (concurrencyInput) {
+    const raw = concurrencyInput.value.trim();
+    body.max_concurrent_builds = raw === "" ? 0 : Number(raw);
+  }
   const registrySelect = field(form, "registry_credential_id");
   if (registrySelect) body.registry_credential_id = registrySelect.value;
   const autoDeployToggle = field(form, "auto_deploy_enabled");
@@ -8620,26 +8640,43 @@ async function rebuild(projectId, ref, buildID = "") {
   }
 }
 
-async function previewRollback(id) {
+async function previewRollback(id, targetRevision = 0) {
   try {
-    const data = await api(`/deployments/${id}/rollback`, { method: "POST", body: { apply: false } });
+    const body = { apply: false };
+    if (Number(targetRevision) > 0) body.target_revision = Number(targetRevision);
+    const data = await api(`/deployments/${id}/rollback`, { method: "POST", body });
+    const targetRev = data.target_revision || data.previous_revision;
+    const diff = data.diff || {};
+    const diffText = diff.app_spec_diff || "";
+    const digestNotice = diff.digest_changed === undefined
+      ? ""
+      : diff.digest_changed
+        ? notice("info", `镜像 digest 将变更：<span class="mono">${esc(shortDigest(diff.current_image_digest, 24))}</span> → <span class="mono">${esc(shortDigest(diff.target_image_digest, 24))}</span>`)
+        : notice("ok", "镜像 digest 不变。");
+    const diffHTML = diffText
+      ? `<details class="advanced" open><summary>AppSpec 差异（当前 revision ${esc(diff.current_revision)} → 目标 revision ${esc(diff.target_revision)}）</summary><div class="advanced-body"><pre class="log">${esc(diffText)}</pre></div></details>`
+      : (diff.app_spec_changed === false ? notice("ok", "AppSpec 与当前 revision 无差异。") : "");
     openModal("确认回滚", `
-      <p>将回滚到上一成功 revision <b>${esc(data.previous_revision)}</b>，复用历史镜像 digest：</p>
-      <p class="mono">${esc(shortDigest(data.previous_digest, 34))}</p>
+      <p>将回滚到历史成功 revision <b>${esc(targetRev)}</b>，复用历史镜像 digest：</p>
+      <p class="mono">${esc(shortDigest(data.target_digest || data.previous_digest, 34))}</p>
+      ${digestNotice}
+      ${diffHTML}
       ${notice("warn", "回滚会创建新的 deployment revision，不重新构建；确认后立即执行。")}
       <details class="advanced"><summary>回滚将应用的清单</summary><div class="advanced-body"><pre class="log">${esc(data.manifest || "")}</pre></div></details>
     `, `<button class="btn" type="button" data-action="close-modal">取消</button>
-      <button class="btn danger" type="button" data-action="do-rollback" data-id="${esc(id)}">确认回滚</button>`);
+      <button class="btn danger" type="button" data-action="do-rollback" data-id="${esc(id)}" data-target-revision="${esc(targetRev)}">确认回滚</button>`);
   } catch (err) {
     showApiError(err);
   }
 }
 
-async function applyRollback(id) {
+async function applyRollback(id, targetRevision = 0) {
   const button = $('[data-action="do-rollback"]');
   setBusy(button, true);
   try {
-    const data = await api(`/deployments/${id}/rollback`, { method: "POST", body: { apply: true } });
+    const body = { apply: true };
+    if (Number(targetRevision) > 0) body.target_revision = Number(targetRevision);
+    const data = await api(`/deployments/${id}/rollback`, { method: "POST", body });
     closeModal();
     toast("回滚已提交", "ok");
     state.loadedAt.deps = {};
@@ -9133,7 +9170,7 @@ async function handleAction(action, element) {
     case "wizard-deploy": await wizardDeploy(element); break;
     case "cancel-build": await cancelBuild(element.dataset.id); break;
     case "rebuild": await rebuild(element.dataset.project, element.dataset.ref, element.dataset.build || ""); break;
-    case "rollback": await previewRollback(element.dataset.id); break;
+    case "rollback": await previewRollback(element.dataset.id, element.dataset.revision || 0); break;
     case "retry": await previewRetry(element.dataset.id); break;
     case "promote": await previewPromote(element.dataset.id, element.dataset.project, element.dataset.env); break;
     case "do-promote": await applyPromote(element.dataset.id, element.dataset.project, element.dataset.env); break;
@@ -9162,7 +9199,7 @@ async function handleAction(action, element) {
     case "pod-logs": await showPodLogs(element.dataset.id, element.dataset.pod, element.dataset.container, element.dataset.previous === "1"); break;
     case "pod-logs-close": state.podLog = null; renderCurrent(); break;
     case "do-retry": await applyRetry(element.dataset.id); break;
-    case "do-rollback": await applyRollback(element.dataset.id); break;
+    case "do-rollback": await applyRollback(element.dataset.id, element.dataset.targetRevision || 0); break;
     case "revoke-credential": await confirmRevoke(element.dataset.id); break;
     case "do-revoke": await revokeCredential(element.dataset.id, element.dataset.force === "1"); break;
     case "probe-target": await probeTarget(element.dataset.id); break;

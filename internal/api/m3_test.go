@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -145,6 +146,22 @@ func (m *m2Store) LatestSuccessfulDeployment(_ context.Context, targetID uuid.UU
 		return model.Deployment{}, store.ErrNotFound
 	}
 	return best, nil
+}
+
+func (m *m2Store) ListSuccessfulDeploymentsBefore(_ context.Context, targetID uuid.UUID, namespace, appName string, beforeRevision, limit int) ([]model.Deployment, error) {
+	out := []model.Deployment{}
+	for _, d := range m.deployments {
+		if d.TargetID != targetID || d.Namespace != namespace || d.AppName != appName ||
+			d.Status != model.DeploySucceeded || d.Revision >= beforeRevision {
+			continue
+		}
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Revision > out[j].Revision })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 func (m *m2Store) LatestSuccessfulDeploymentByEnvironment(_ context.Context, projectID uuid.UUID, environment string, targetID uuid.UUID) (model.Deployment, error) {

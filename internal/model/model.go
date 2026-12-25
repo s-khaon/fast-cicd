@@ -358,6 +358,8 @@ type Project struct {
 	ImageRepository      string     `json:"image_repository"`
 	// BuildTimeoutSeconds 是项目级构建超时；为空时回退全局 runtime.build_timeout。
 	BuildTimeoutSeconds *int `json:"build_timeout_seconds,omitempty"`
+	// MaxConcurrentBuilds 是项目级活动构建上限（BUILDING/PUSHING），0 表示不限制。
+	MaxConcurrentBuilds int `json:"max_concurrent_builds"`
 	// AutoDeployEnabled 是项目级「构建成功后自动发布」开关，默认关闭，不影响手动部署。
 	AutoDeployEnabled bool `json:"auto_deploy_enabled"`
 	// AutoDeployRefs 限定触发自动发布的分支或 tag；为空表示任意 ref 都触发。
@@ -548,6 +550,7 @@ type Build struct {
 	BuildArgs       json.RawMessage `json:"build_args"`
 	SnapshotBytes   int64           `json:"snapshot_bytes"`
 	RunnerID        string          `json:"runner_id,omitempty"`
+	ClaimCount      int             `json:"claim_count"`
 	CancelRequested bool            `json:"cancel_requested"`
 	LeaseExpiresAt  *time.Time      `json:"lease_expires_at,omitempty"`
 	StartedAt       *time.Time      `json:"started_at,omitempty"`

@@ -706,7 +706,7 @@ func (m *m1Store) ReplaceProjectEnvironments(_ context.Context, spaceID, project
 	return p, out, nil
 }
 
-func (m *m1Store) UpdateProjectConfig(_ context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, autoDeployEnabled bool, autoDeployRefs []string, defaultBranch, status string, validatedAt *time.Time, window model.ProjectDeployWindow) (model.Project, error) {
+func (m *m1Store) UpdateProjectConfig(_ context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, maxConcurrentBuilds int, autoDeployEnabled bool, autoDeployRefs []string, defaultBranch, status string, validatedAt *time.Time, window model.ProjectDeployWindow) (model.Project, error) {
 	p, ok := m.projects[projectID]
 	if !ok || p.SpaceID != spaceID {
 		return model.Project{}, store.ErrNotFound
@@ -723,6 +723,7 @@ func (m *m1Store) UpdateProjectConfig(_ context.Context, spaceID, projectID uuid
 	p.TargetID = targetID
 	p.RegistryCredentialID = registryCredentialID
 	p.BuildTimeoutSeconds = buildTimeoutSeconds
+	p.MaxConcurrentBuilds = maxConcurrentBuilds
 	p.AutoDeployEnabled = autoDeployEnabled
 	p.AutoDeployRefs = autoDeployRefs
 	p.DeployWindowEnabled = window.Enabled

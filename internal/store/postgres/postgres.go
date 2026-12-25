@@ -1373,7 +1373,7 @@ func (p *Postgres) ListStateTransitions(ctx context.Context, resourceType string
 
 const projectColumns = `id, space_id, name, app_name, source_kind, repo_ref, dockerfile_path, target_id,
 	source_credential_id, registry_credential_id, image_repository, build_timeout_seconds,
-	auto_deploy_enabled, auto_deploy_refs, webhook_enabled, webhook_refs, webhook_secret_enc,
+	max_concurrent_builds, auto_deploy_enabled, auto_deploy_refs, webhook_enabled, webhook_refs, webhook_secret_enc,
 	webhook_last_triggered_at, webhook_last_build_id, preview_enabled, preview_ttl_minutes,
 	preview_env, preview_replicas, preview_cpu_request, preview_cpu_limit,
 	preview_memory_request, preview_memory_limit, pr_gate_enabled, pr_gate_required_approvals,
@@ -1384,7 +1384,7 @@ func scanProject(row pgx.Row) (model.Project, error) {
 	var p model.Project
 	err := row.Scan(&p.ID, &p.SpaceID, &p.Name, &p.AppName, &p.SourceKind, &p.RepoRef, &p.DockerfilePath,
 		&p.TargetID, &p.SourceCredentialID, &p.RegistryCredentialID, &p.ImageRepository,
-		&p.BuildTimeoutSeconds, &p.AutoDeployEnabled, &p.AutoDeployRefs,
+		&p.BuildTimeoutSeconds, &p.MaxConcurrentBuilds, &p.AutoDeployEnabled, &p.AutoDeployRefs,
 		&p.WebhookEnabled, &p.WebhookRefs, &p.WebhookSecretEnc, &p.WebhookLastTriggeredAt, &p.WebhookLastBuildID,
 		&p.PreviewEnabled, &p.PreviewTTLMinutes,
 		&p.PreviewEnv, &p.PreviewReplicas, &p.PreviewCPURequest, &p.PreviewCPULimit,
@@ -1462,7 +1462,7 @@ func (p *Postgres) UpdateProjectValidated(ctx context.Context, projectID uuid.UU
 	return project, nil
 }
 
-func (p *Postgres) UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, autoDeployEnabled bool, autoDeployRefs []string, defaultBranch string, status string, validatedAt *time.Time, window model.ProjectDeployWindow) (model.Project, error) {
+func (p *Postgres) UpdateProjectConfig(ctx context.Context, spaceID, projectID uuid.UUID, name, dockerfilePath, imageRepo string, targetID, registryCredentialID *uuid.UUID, buildTimeoutSeconds *int, maxConcurrentBuilds int, autoDeployEnabled bool, autoDeployRefs []string, defaultBranch string, status string, validatedAt *time.Time, window model.ProjectDeployWindow) (model.Project, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return model.Project{}, err
@@ -1470,14 +1470,15 @@ func (p *Postgres) UpdateProjectConfig(ctx context.Context, spaceID, projectID u
 	defer func() { _ = tx.Rollback(ctx) }()
 	row := tx.QueryRow(ctx, `
 		UPDATE project SET name=$3, dockerfile_path=$4, image_repository=$5, target_id=$6,
-			registry_credential_id=$7, build_timeout_seconds=$8, auto_deploy_enabled=$9,
-			auto_deploy_refs=$10, status=$11, updated_at=now(),
-			deploy_window_enabled=$12, deploy_window_start=$13, deploy_window_end=$14,
-			deploy_window_days=$15, deploy_window_tz=$16
+			registry_credential_id=$7, build_timeout_seconds=$8, max_concurrent_builds=$9,
+			auto_deploy_enabled=$10, auto_deploy_refs=$11, status=$12, updated_at=now(),
+			deploy_window_enabled=$13, deploy_window_start=$14, deploy_window_end=$15,
+			deploy_window_days=$16, deploy_window_tz=$17
 		WHERE space_id=$1 AND id=$2
 		RETURNING `+projectColumns,
 		spaceID, projectID, name, dockerfilePath, imageRepo, targetID, registryCredentialID, buildTimeoutSeconds,
-		autoDeployEnabled, autoDeployRefs, status, window.Enabled, window.Start, window.End, window.Days, window.TZ)
+		maxConcurrentBuilds, autoDeployEnabled, autoDeployRefs, status,
+		window.Enabled, window.Start, window.End, window.Days, window.TZ)
 	project, err := scanProject(row)
 	if err != nil {
 		return model.Project{}, err
@@ -2404,7 +2405,7 @@ func (p *Postgres) DeleteDemoProject(ctx context.Context, spaceID, projectID uui
 }
 
 const buildColumns = `id, space_id, project_id, commit_sha, snapshot_hash, ref, ref_kind, idempotency_key,
-	status, error_code, error_detail, config_json, build_args, snapshot_bytes, runner_id,
+	status, error_code, error_detail, config_json, build_args, snapshot_bytes, runner_id, claim_count,
 	cancel_requested, lease_expires_at, started_at, finished_at, created_at, updated_at`
 
 func scanBuild(row pgx.Row) (model.Build, error) {
@@ -2412,7 +2413,7 @@ func scanBuild(row pgx.Row) (model.Build, error) {
 	var config, args []byte
 	err := row.Scan(&b.ID, &b.SpaceID, &b.ProjectID, &b.CommitSHA, &b.SnapshotHash, &b.Ref, &b.RefKind,
 		&b.IdempotencyKey, &b.Status, &b.ErrorCode, &b.ErrorDetail, &config, &args,
-		&b.SnapshotBytes, &b.RunnerID, &b.CancelRequested, &b.LeaseExpiresAt,
+		&b.SnapshotBytes, &b.RunnerID, &b.ClaimCount, &b.CancelRequested, &b.LeaseExpiresAt,
 		&b.StartedAt, &b.FinishedAt, &b.CreatedAt, &b.UpdatedAt)
 	if err != nil {
 		return model.Build{}, mapErr(err)
@@ -2486,17 +2487,10 @@ func (p *Postgres) ListBuildsByProject(ctx context.Context, projectID uuid.UUID,
 const maxBuildClaimAttempts = 3
 
 // ClaimBuild 领取 QUEUED，或重新领取租约已过期的 BUILDING/PUSHING（Runner 崩溃）。
-// 过期且超过重试上限的构建先收敛为 BUILD_LEASE_EXPIRED。
+// 过期且已取消/超过重试上限的构建先收敛为 FAILED；项目并发达到上限时跳过该项目的排队构建。
 func (p *Postgres) ClaimBuild(ctx context.Context, runnerID string, lease time.Duration) (model.Build, bool, error) {
-	if _, err := p.pool.Exec(ctx, `
-		UPDATE build
-		SET status='FAILED', error_code='BUILD_LEASE_EXPIRED',
-			error_detail='Runner 租约连续过期，构建已回收为失败，请重新触发',
-			finished_at=now(), lease_expires_at=NULL, updated_at=now()
-		WHERE status IN ('BUILDING', 'PUSHING')
-		  AND lease_expires_at IS NOT NULL AND lease_expires_at < now()
-		  AND claim_count >= $1`, maxBuildClaimAttempts); err != nil {
-		return model.Build{}, false, mapErr(err)
+	if err := p.failExpiredBuilds(ctx, maxBuildClaimAttempts); err != nil {
+		return model.Build{}, false, err
 	}
 
 	row := p.pool.QueryRow(ctx, `
@@ -2505,11 +2499,22 @@ func (p *Postgres) ClaimBuild(ctx context.Context, runnerID string, lease time.D
 			claim_count=claim_count + 1,
 			started_at=COALESCE(started_at, now()), updated_at=now()
 		WHERE id = (
-			SELECT id FROM build
-			WHERE status='QUEUED'
-			   OR (status IN ('BUILDING', 'PUSHING')
-			       AND lease_expires_at IS NOT NULL AND lease_expires_at < now())
-			ORDER BY (status <> 'QUEUED'), created_at
+			SELECT b.id FROM build b
+			WHERE (b.status='QUEUED'
+			       OR (b.status IN ('BUILDING', 'PUSHING')
+			           AND b.lease_expires_at IS NOT NULL AND b.lease_expires_at < now()))
+			  AND NOT b.cancel_requested
+			  AND (
+			      COALESCE((SELECT pr.max_concurrent_builds FROM project pr WHERE pr.id=b.project_id), 0) = 0
+			      OR (
+			          SELECT count(*) FROM build active
+			          WHERE active.project_id=b.project_id
+			            AND active.id <> b.id
+			            AND active.status IN ('BUILDING', 'PUSHING')
+			            AND (active.lease_expires_at IS NULL OR active.lease_expires_at >= now())
+			      ) < (SELECT pr.max_concurrent_builds FROM project pr WHERE pr.id=b.project_id)
+			  )
+			ORDER BY (b.status <> 'QUEUED'), b.created_at
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
 		)
@@ -2522,6 +2527,54 @@ func (p *Postgres) ClaimBuild(ctx context.Context, runnerID string, lease time.D
 		return model.Build{}, false, err
 	}
 	return b, true, nil
+}
+
+func (p *Postgres) failExpiredBuilds(ctx context.Context, maxAttempts int) error {
+	_, err := p.pool.Exec(ctx, `
+		UPDATE build
+		SET status='FAILED',
+			error_code=CASE WHEN cancel_requested THEN 'CANCELED' ELSE 'BUILD_LEASE_EXPIRED' END,
+			error_detail=CASE WHEN cancel_requested
+				THEN 'build canceled after runner lease expired'
+				ELSE 'Runner 租约连续过期，构建已回收为失败，请重新触发' END,
+			finished_at=now(), lease_expires_at=NULL, updated_at=now()
+		WHERE status IN ('BUILDING', 'PUSHING')
+		  AND lease_expires_at IS NOT NULL AND lease_expires_at < now()
+		  AND (cancel_requested OR claim_count >= $1)`, maxAttempts)
+	return mapErr(err)
+}
+
+// RecoverExpiredBuilds 由控制面后台定时调用：已取消或重试耗尽的过期构建收敛为 FAILED，
+// 其余过期构建放回 QUEUED 等待 Runner 重新领取。多副本并发执行安全。
+func (p *Postgres) RecoverExpiredBuilds(ctx context.Context) (failed int64, requeued int64, err error) {
+	row := p.pool.QueryRow(ctx, `
+		WITH recovered AS (
+			UPDATE build
+			SET status='FAILED',
+				error_code=CASE WHEN cancel_requested THEN 'CANCELED' ELSE 'BUILD_LEASE_EXPIRED' END,
+				error_detail=CASE WHEN cancel_requested
+					THEN 'build canceled after runner lease expired'
+					ELSE 'Runner 租约连续过期，构建已回收为失败，请重新触发' END,
+				finished_at=now(), lease_expires_at=NULL, updated_at=now()
+			WHERE status IN ('BUILDING', 'PUSHING')
+			  AND lease_expires_at IS NOT NULL AND lease_expires_at < now()
+			  AND (cancel_requested OR claim_count >= $1)
+			RETURNING 1
+		)
+		SELECT count(*) FROM recovered`, maxBuildClaimAttempts)
+	if err := row.Scan(&failed); err != nil {
+		return 0, 0, mapErr(err)
+	}
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE build
+		SET status='QUEUED', runner_id='', lease_expires_at=NULL, started_at=NULL, updated_at=now()
+		WHERE status IN ('BUILDING', 'PUSHING')
+		  AND lease_expires_at IS NOT NULL AND lease_expires_at < now()
+		  AND cancel_requested = false AND claim_count < $1`, maxBuildClaimAttempts)
+	if err != nil {
+		return failed, 0, mapErr(err)
+	}
+	return failed, tag.RowsAffected(), nil
 }
 
 func (p *Postgres) UpdateBuildStatus(ctx context.Context, buildID uuid.UUID, from, to, errorCode, errorDetail string, finished bool) (model.Build, error) {
@@ -3318,6 +3371,30 @@ func (p *Postgres) LatestSuccessfulDeployment(ctx context.Context, targetID uuid
 			AND status = 'SUCCEEDED' AND revision < $4
 		ORDER BY revision DESC LIMIT 1`, targetID, namespace, appName, beforeRevision)
 	return scanDeployment(row)
+}
+
+func (p *Postgres) ListSuccessfulDeploymentsBefore(ctx context.Context, targetID uuid.UUID, namespace, appName string, beforeRevision, limit int) ([]model.Deployment, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	rows, err := p.pool.Query(ctx, `SELECT `+deploymentColumns+`
+		FROM deployment
+		WHERE target_id = $1 AND namespace = $2 AND app_name = $3
+			AND status = 'SUCCEEDED' AND revision < $4
+		ORDER BY revision DESC LIMIT $5`, targetID, namespace, appName, beforeRevision, limit)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.Deployment{}
+	for rows.Next() {
+		item, err := scanDeployment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
 }
 
 func (p *Postgres) LatestSuccessfulDeploymentByEnvironment(ctx context.Context, projectID uuid.UUID, environment string, targetID uuid.UUID) (model.Deployment, error) {

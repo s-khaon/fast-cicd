@@ -30,6 +30,8 @@ type deployPlanRequest struct {
 
 type rollbackRequest struct {
 	Apply bool `json:"apply"`
+	// TargetRevision 指定回滚到的历史成功 revision；0 表示默认回退到上一成功 revision。
+	TargetRevision int `json:"target_revision"`
 }
 
 type deployHealth struct {
@@ -402,10 +404,22 @@ func (s *Server) handleRollbackDeployment(w http.ResponseWriter, r *http.Request
 		s.writeStoreError(w, r, err)
 		return
 	}
-	previous, err := s.store.LatestSuccessfulDeployment(r.Context(), deployment.TargetID, deployment.Namespace, deployment.AppName, deployment.Revision)
+	if req.TargetRevision < 0 {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "target_revision 必须是大于 0 的历史 revision")
+		return
+	}
+	if req.TargetRevision > 0 && req.TargetRevision >= deployment.Revision {
+		writeError(w, r, http.StatusBadRequest, CodeValidation, "target_revision 必须小于当前 revision")
+		return
+	}
+	previous, err := s.resolveRollbackDeployment(r.Context(), deployment, req.TargetRevision)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, r, http.StatusUnprocessableEntity, deploy.ErrNoPreviousRevision, "没有可回滚的上一成功 revision")
+			msg := "没有可回滚的上一成功 revision"
+			if req.TargetRevision > 0 {
+				msg = fmt.Sprintf("revision %d 不存在或未成功，无法回滚", req.TargetRevision)
+			}
+			writeError(w, r, http.StatusUnprocessableEntity, deploy.ErrNoPreviousRevision, msg)
 			return
 		}
 		s.writeStoreError(w, r, err)
@@ -424,12 +438,16 @@ func (s *Server) handleRollbackDeployment(w http.ResponseWriter, r *http.Request
 	if !req.Apply {
 		s.audit(r, &deployment.SpaceID, "deployment.rollback_plan", "deploy_plan", plan.PlanHash, "SUCCESS")
 		writeJSON(w, http.StatusCreated, map[string]any{
-			"plan":              plan,
-			"manifest":          plan.ManifestYAML,
-			"previous_revision": previous.Revision,
-			"previous_digest":   previous.ImageDigest,
-			"deployment":        deployment,
-			"require_confirm":   true,
+			"plan":                 plan,
+			"manifest":             plan.ManifestYAML,
+			"previous_revision":    previous.Revision,
+			"target_revision":      previous.Revision,
+			"previous_digest":      previous.ImageDigest,
+			"target_digest":        previous.ImageDigest,
+			"target_deployment_id": previous.ID,
+			"diff":                 buildRollbackDiff(deployment, previous),
+			"deployment":           deployment,
+			"require_confirm":      true,
 		})
 		return
 	}
@@ -439,16 +457,53 @@ func (s *Server) handleRollbackDeployment(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.audit(r, &deployment.SpaceID, "deployment.rollback", "deployment", rollbackDeployment.ID.String(), "SUCCESS")
+	response := map[string]any{
+		"deployment":        rollbackDeployment,
+		"plan":              plan,
+		"previous_revision": previous.Revision,
+		"target_revision":   previous.Revision,
+	}
 	if s.deployAsync {
 		go s.executeDeployment(context.Background(), rollbackDeployment, plan, previousSpec, project, target, &user.ID, false)
-		writeJSON(w, http.StatusAccepted, map[string]any{"deployment": rollbackDeployment, "plan": plan, "previous_revision": previous.Revision})
+		writeJSON(w, http.StatusAccepted, response)
 		return
 	}
 	s.executeDeployment(r.Context(), rollbackDeployment, plan, previousSpec, project, target, &user.ID, false)
 	if latest, err := s.store.GetDeployment(r.Context(), rollbackDeployment.ID); err == nil {
 		rollbackDeployment = latest
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"deployment": rollbackDeployment, "plan": plan, "previous_revision": previous.Revision})
+	response["deployment"] = rollbackDeployment
+	writeJSON(w, http.StatusOK, response)
+}
+
+// rollbackCandidates 返回当前 deployment 之前所有成功 revision（脱敏），用于选择任意历史版本回滚。
+func (s *Server) rollbackCandidates(ctx context.Context, deployment model.Deployment) []model.Deployment {
+	items, err := s.store.ListSuccessfulDeploymentsBefore(ctx, deployment.TargetID, deployment.Namespace, deployment.AppName, deployment.Revision, 20)
+	if err != nil {
+		return []model.Deployment{}
+	}
+	out := make([]model.Deployment, 0, len(items))
+	for _, item := range items {
+		out = append(out, maskDeployment(item))
+	}
+	return out
+}
+
+// resolveRollbackDeployment 按 targetRevision 取历史成功 revision；未指定时保持“上一成功 revision”语义。
+func (s *Server) resolveRollbackDeployment(ctx context.Context, deployment model.Deployment, targetRevision int) (model.Deployment, error) {
+	if targetRevision == 0 {
+		return s.store.LatestSuccessfulDeployment(ctx, deployment.TargetID, deployment.Namespace, deployment.AppName, deployment.Revision)
+	}
+	candidates, err := s.store.ListSuccessfulDeploymentsBefore(ctx, deployment.TargetID, deployment.Namespace, deployment.AppName, deployment.Revision, 100)
+	if err != nil {
+		return model.Deployment{}, err
+	}
+	for _, candidate := range candidates {
+		if candidate.Revision == targetRevision {
+			return candidate, nil
+		}
+	}
+	return model.Deployment{}, store.ErrNotFound
 }
 
 type retryDeploymentRequest struct {
@@ -618,15 +673,16 @@ func (s *Server) handleGetDeployment(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"deployment":       maskDeployment(deployment),
-		"project":          project,
-		"plan":             plan,
-		"spec":             maskDeploymentSpec(spec),
-		"target":           target,
-		"manifest":         deployment.ManifestYAML,
-		"events":           events,
-		"environments":     envs,
-		"next_environment": nextEnvironment,
+		"deployment":          maskDeployment(deployment),
+		"project":             project,
+		"plan":                plan,
+		"spec":                maskDeploymentSpec(spec),
+		"target":              target,
+		"manifest":            deployment.ManifestYAML,
+		"events":              events,
+		"environments":        envs,
+		"next_environment":    nextEnvironment,
+		"rollback_candidates": s.rollbackCandidates(r.Context(), deployment),
 	})
 }
 

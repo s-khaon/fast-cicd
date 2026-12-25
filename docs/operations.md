@@ -127,11 +127,13 @@ Runner 自带轻量探针端口（默认 `:8081`，`FAST_CICD_RUNNER_HEALTH_ADDR
 - `GET /readyz`：readiness，启动完成为 200；**超过 2 分钟没有成功接触控制面**转为 503，提示网络/控制面异常。
 - Helm/kustomize 已配置对应 liveness/readiness。readiness 不会阻止 Runner 主动 claim（拉模型），但能让异常 Pod 在 Service/监控中可见，便于告警与重启。
 
-构建租约：
+构建租约与回收：
 
 - `ClaimBuild` 领取 `QUEUED`，或重新领取 `lease_expires_at < now()` 的 `BUILDING/PUSHING`。
 - `claim_count` 记录领取次数；连续过期达到 3 次后收敛为 `FAILED`，`error_code=BUILD_LEASE_EXPIRED`，避免毒化任务无限重领。
-- 心跳返回 `cancel_requested=true` 时 Runner 取消当前构建；构建结果携带 `runner_id`，租约丢失后的旧 Runner 结果返回 409 `BUILD_LEASE_LOST`，不会覆盖新执行。
+- 控制面后台每 30 秒（启动时立即执行一次）调用 `RecoverExpiredBuilds`：已取消或重试耗尽的过期构建收敛为 `FAILED`（`CANCELED`/`BUILD_LEASE_EXPIRED`），其余过期构建放回 `QUEUED` 等待重新领取，避免没有 Runner 领取时构建长期停留在 `BUILDING`。
+- 心跳返回 `cancel_requested=true` 时 Runner 取消当前构建；构建结果携带 `runner_id`，租约丢失或构建已回到 `QUEUED` 时旧 Runner 结果返回 409 `BUILD_LEASE_LOST`，不会覆盖新执行。
+- 项目级并发限制：`project.max_concurrent_builds`（0-20，0 表示不限制，默认 0）。`ClaimBuild` 会跳过已达到并发上限的项目，其排队构建保持 `QUEUED`，释放活动构建后由后续 claim 按 `created_at` 顺序领取；活动构建按未过期的 `BUILDING/PUSHING` 计数。控制台「项目 → 设置 → 构建并发上限」与构建历史标题会展示该配置。
 
 Runner 注册与排空：
 

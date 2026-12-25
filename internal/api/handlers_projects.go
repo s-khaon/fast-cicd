@@ -365,6 +365,8 @@ type updateProjectRequest struct {
 	DefaultBranch        *string `json:"default_branch"`
 	// BuildTimeoutSeconds 项目级构建超时；0 表示清除（回退全局 runtime.build_timeout）。
 	BuildTimeoutSeconds *int `json:"build_timeout_seconds"`
+	// MaxConcurrentBuilds 项目级活动构建上限；0 表示不限制。
+	MaxConcurrentBuilds *int `json:"max_concurrent_builds"`
 	// AutoDeployEnabled 构建成功后自动发布；默认关闭，不改变手动部署行为。
 	AutoDeployEnabled *bool `json:"auto_deploy_enabled"`
 	// AutoDeployRefs 限定触发自动发布的分支或 tag；空数组表示所有 ref 都触发。
@@ -445,6 +447,15 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 			}
 			buildTimeout = &value
 		}
+	}
+	maxConcurrentBuilds := project.MaxConcurrentBuilds
+	if req.MaxConcurrentBuilds != nil {
+		value := *req.MaxConcurrentBuilds
+		if value < 0 || value > 20 {
+			writeError(w, r, http.StatusBadRequest, CodeValidation, "max_concurrent_builds 必须在 0 到 20 之间（0 表示不限制）")
+			return
+		}
+		maxConcurrentBuilds = value
 	}
 	targetID := project.TargetID
 	if req.TargetID != nil {
@@ -567,7 +578,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		validatedAt = &now
 	}
 	updated, err := s.store.UpdateProjectConfig(r.Context(), sid, pid, name, dockerfilePath, imageRepo,
-		targetID, registryCredID, buildTimeout, autoDeployEnabled, autoDeployRefs, defaultBranch, status, validatedAt, window)
+		targetID, registryCredID, buildTimeout, maxConcurrentBuilds, autoDeployEnabled, autoDeployRefs, defaultBranch, status, validatedAt, window)
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return

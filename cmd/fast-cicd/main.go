@@ -540,6 +540,7 @@ func runServe() error {
 	}
 	server.StartSelfReconciler(ctx)
 	server.StartDeploymentReconciler(ctx)
+	server.StartBuildReconciler(ctx)
 	server.StartDeployWindowScheduler(ctx)
 	server.StartApprovalExpiryScheduler(ctx)
 	server.StartRateLimitCleanupScheduler(ctx)

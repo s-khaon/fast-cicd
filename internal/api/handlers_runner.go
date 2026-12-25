@@ -528,6 +528,11 @@ func (s *Server) handleRunnerResult(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, build)
 		return
 	}
+	// 租约过期后构建可能已回到队列等待重领（claim_count>0）；旧 Runner 的迟到结果必须忽略。
+	if build.Status == model.BuildQueued && build.ClaimCount > 0 && strings.TrimSpace(req.RunnerID) != "" {
+		writeError(w, r, http.StatusConflict, "BUILD_LEASE_LOST", "构建已回到队列，旧 Runner 结果被忽略")
+		return
+	}
 	// 租约过期后构建可能已被其他 Runner 重领；旧 Runner 的结果不能覆盖新执行。
 	if req.RunnerID != "" && build.RunnerID != "" && req.RunnerID != build.RunnerID {
 		writeError(w, r, http.StatusConflict, "BUILD_LEASE_LOST", "构建租约已失效，结果被忽略")

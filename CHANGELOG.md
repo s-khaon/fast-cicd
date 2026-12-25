@@ -5,6 +5,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- **部署可靠性（v1.7 延续）**：手动回滚支持指定任意历史成功 revision（`target_revision`，必须小于当前 revision 且状态为 `SUCCEEDED`，未指定保持上一成功 revision 语义）；回滚预览返回目标 revision、digest 变化与 AppSpec unified diff（脱敏后比较，`diff` 字段含 `digest_changed`、`app_spec_changed`、`app_spec_diff`）；部署详情返回历史成功 `rollback_candidates`；控制台展示可回滚历史 revision 列表，并在确认弹窗显示 AppSpec 与镜像 digest 差异。`POST /deployments/{did}/rollback` 响应在保留 `previous_revision` 的同时补充 `target_revision`、`target_deployment_id`、`target_digest`。
+- **构建可靠性（v1.7 起点）**：控制面新增构建租约后台回收（`RecoverExpiredBuilds`，启动时及每 30 秒执行）：已取消或连续过期 3 次的构建收敛为 `FAILED`（`CANCELED`/`BUILD_LEASE_EXPIRED`），其余过期构建回到 `QUEUED` 等待重新领取；旧 Runner 迟到的结果在构建已回到队列时返回 409 `BUILD_LEASE_LOST`。新增项目级 `max_concurrent_builds`（0-20，0 表示不限制），`ClaimBuild` 按项目并发上限跳过繁忙项目的排队构建，项目设置与构建页面展示并发上限与排队状态。新增迁移 `0035_build_reliability.sql`。
+
 ## [0.1.41] - 2026-12-25
 
 ### Added
