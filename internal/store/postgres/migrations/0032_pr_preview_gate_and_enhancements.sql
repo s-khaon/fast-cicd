@@ -1,4 +1,3 @@
--- SPDX-License-Identifier: Apache-2.0
 -- 阶段 2：PR 预览环境增强（环境变量、资源覆盖、TTL 提醒/续期）与 PR 审批门禁。
 
 ALTER TABLE project ADD COLUMN IF NOT EXISTS preview_env text NOT NULL DEFAULT '';

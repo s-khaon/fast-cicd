@@ -8,6 +8,8 @@ missing=0
 while IFS= read -r -d '' file; do
   case "${file}" in
     ./go.sum|./LICENSE|./dist/*|./node_modules/*|./bin/*|./.git/*|./.devdb/*) continue ;;
+    # 已发布迁移不可改写（修改会改变校验和，导致已升级实例迁移失败），保留原样
+    ./internal/store/postgres/migrations/0032_pr_preview_gate_and_enhancements.sql) continue ;;
   esac
   if ! head -n 5 "${file}" | grep -q "SPDX-License-Identifier: Apache-2.0"; then
     echo "缺少 SPDX 头: ${file}" >&2
