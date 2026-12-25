@@ -21,7 +21,7 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 
 ```bash
 helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
-  --version 0.1.41 -n fast-cicd --create-namespace \
+  --version 0.1.42 -n fast-cicd --create-namespace \
   --set ingress.host=fast-cicd.example.com
 ```
 
@@ -29,10 +29,10 @@ helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
 
 ```bash
 # 构建并推送控制面与 Runner 镜像（仅构建镜像需要 Docker/BuildKit）
-docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.41 .
-docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:v0.1.41 .
-docker push registry.example.com/fast-cicd/fast-cicd:v0.1.41
-docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.41
+docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.42 .
+docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:v0.1.42 .
+docker push registry.example.com/fast-cicd/fast-cicd:v0.1.42
+docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.42
 
 helm install fast-cicd ./deploy/helm/fast-cicd -n fast-cicd --create-namespace \
   -f examples/helm/values-quickstart.yaml \
@@ -89,7 +89,7 @@ curl -s http://127.0.0.1:3000/healthz
 
 ## 5. 回滚（约 2 分钟）
 
-1. 修改 `examples/demo-node/.env.example` 的 `APP_VERSION`（如 `0.1.41`）并推送，重新构建、生成并确认新的 AppSpec。
+1. 修改 `examples/demo-node/.env.example` 的 `APP_VERSION`（如 `0.1.42`）并推送，重新构建、生成并确认新的 AppSpec。
 2. 再部署一次，得到 revision 2。
 3. 在部署详情点击「回滚到上一成功 revision」，确认回滚。
 4. 预期：新增 revision 3，`image_digest` 等于 revision 1 的 digest，且**没有新的构建记录**；Pod 恢复上一版本。
