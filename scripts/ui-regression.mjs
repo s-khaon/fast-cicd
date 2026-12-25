@@ -448,7 +448,7 @@ try {
     sbom_digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     sbom_component_count: 3,
     attestation_algorithm: "Ed25519",
-    attestation_key_id: "abcdef0123456789",
+    attestation_key_id: "demo-key-placeholder",
     signed_at: "2026-12-24T10:00:00Z",
     attestation_status: "VERIFIED",
     created_at: "2026-12-24T10:00:00Z",
@@ -484,7 +484,7 @@ try {
         artifact: scArtifact,
         attestation: {
           algorithm: "Ed25519",
-          key_id: "abcdef0123456789",
+          key_id: "demo-key-placeholder",
           public_key: "dWktcmVncmVzc2lvbi1wdWJsaWMta2V5",
           fingerprint: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
           signed_at: "2026-12-24T10:00:00Z",

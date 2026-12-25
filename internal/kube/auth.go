@@ -254,7 +254,7 @@ func parseServerOverrides(raw string) ([]ServerOverride, error) {
 		}
 		fromRaw, toRaw, ok := strings.Cut(entry, "=")
 		if !ok {
-			return nil, NewError("INVALID_SERVER_OVERRIDE", "FAST_CICD_KUBE_SERVER_OVERRIDES 格式应为 from=to，例如 10.0.12.10:6443=VM-12-10-ubuntu:6443")
+			return nil, NewError("INVALID_SERVER_OVERRIDE", "FAST_CICD_KUBE_SERVER_OVERRIDES 格式应为 from=to，例如 198.51.100.10:6443=k3s-api.example.com:6443")
 		}
 		fromURL, err := parseServerEndpoint(fromRaw)
 		if err != nil {

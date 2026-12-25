@@ -184,35 +184,35 @@ func TestAuthPayloadRequiresFields(t *testing.T) {
 }
 
 func TestRestConfigAppliesServerOverride(t *testing.T) {
-	t.Setenv(envKubeServerOverrides, " 10.12.0.1:6443=host-a:6443 , 10.0.12.10:6443=VM-12-10-ubuntu:6443 ")
-	payload := saPayload("https://10.0.12.10:6443", "token-1", "")
+	t.Setenv(envKubeServerOverrides, " 198.51.100.11:6443=host-a:6443 , 198.51.100.10:6443=k3s-api.example.com:6443 ")
+	payload := saPayload("https://198.51.100.10:6443", "token-1", "")
 	cfg, err := payload.RestConfig()
 	if err != nil {
 		t.Fatalf("RestConfig: %v", err)
 	}
-	if cfg.Host != "https://VM-12-10-ubuntu:6443" {
-		t.Fatalf("Host = %q, want https://VM-12-10-ubuntu:6443", cfg.Host)
+	if cfg.Host != "https://k3s-api.example.com:6443" {
+		t.Fatalf("Host = %q, want https://k3s-api.example.com:6443", cfg.Host)
 	}
 	if cfg.BearerToken != "token-1" {
 		t.Fatalf("BearerToken = %q, want token-1", cfg.BearerToken)
 	}
-	if server, err := payload.ServerURL(); err != nil || server != "https://10.0.12.10:6443" {
+	if server, err := payload.ServerURL(); err != nil || server != "https://198.51.100.10:6443" {
 		t.Fatalf("ServerURL = %q, %v; stored address must stay unchanged", server, err)
 	}
 }
 
 func TestRestConfigServerOverrideCaseInsensitiveAndUnmatched(t *testing.T) {
 	t.Setenv(envKubeServerOverrides, "other:6443=unused:6443")
-	cfg, err := saPayload("https://10.0.12.10:6443", "token-1", "").RestConfig()
+	cfg, err := saPayload("https://198.51.100.10:6443", "token-1", "").RestConfig()
 	if err != nil {
 		t.Fatalf("RestConfig: %v", err)
 	}
-	if cfg.Host != "https://10.0.12.10:6443" {
+	if cfg.Host != "https://198.51.100.10:6443" {
 		t.Fatalf("Host = %q, want unchanged", cfg.Host)
 	}
 
-	t.Setenv(envKubeServerOverrides, "VM-12-10-Ubuntu:6443=127.0.0.1:16443")
-	cfg, err = saPayload("https://vm-12-10-ubuntu:6443", "token-1", "").RestConfig()
+	t.Setenv(envKubeServerOverrides, "K3S-API.Example.COM:6443=127.0.0.1:16443")
+	cfg, err = saPayload("https://k3s-api.example.com:6443", "token-1", "").RestConfig()
 	if err != nil {
 		t.Fatalf("RestConfig: %v", err)
 	}
@@ -222,16 +222,16 @@ func TestRestConfigServerOverrideCaseInsensitiveAndUnmatched(t *testing.T) {
 }
 
 func TestConfiguredServerOverridesAndEffectiveServerURL(t *testing.T) {
-	t.Setenv(envKubeServerOverrides, "10.0.12.10:6443=VM-12-10-ubuntu:6443")
+	t.Setenv(envKubeServerOverrides, "198.51.100.10:6443=k3s-api.example.com:6443")
 	overrides, err := ConfiguredServerOverrides()
 	if err != nil {
 		t.Fatalf("ConfiguredServerOverrides: %v", err)
 	}
-	if len(overrides) != 1 || overrides[0].From != "10.0.12.10:6443" || overrides[0].To != "https://VM-12-10-ubuntu:6443" {
+	if len(overrides) != 1 || overrides[0].From != "198.51.100.10:6443" || overrides[0].To != "https://k3s-api.example.com:6443" {
 		t.Fatalf("overrides = %+v", overrides)
 	}
-	effective, err := EffectiveServerURL("https://10.0.12.10:6443")
-	if err != nil || effective != "https://VM-12-10-ubuntu:6443" {
+	effective, err := EffectiveServerURL("https://198.51.100.10:6443")
+	if err != nil || effective != "https://k3s-api.example.com:6443" {
 		t.Fatalf("EffectiveServerURL = %q, %v", effective, err)
 	}
 	unchanged, err := EffectiveServerURL("https://other.example.com:6443")
@@ -241,9 +241,9 @@ func TestConfiguredServerOverridesAndEffectiveServerURL(t *testing.T) {
 }
 
 func TestRestConfigRejectsInvalidServerOverride(t *testing.T) {
-	for _, raw := range []string{"10.0.12.10:6443", "10.0.12.10:6443=http://VM-12-10-ubuntu:6443", "=VM-12-10-ubuntu:6443"} {
+	for _, raw := range []string{"198.51.100.10:6443", "198.51.100.10:6443=http://k3s-api.example.com:6443", "=k3s-api.example.com:6443"} {
 		t.Setenv(envKubeServerOverrides, raw)
-		_, err := saPayload("https://10.0.12.10:6443", "token-1", "").RestConfig()
+		_, err := saPayload("https://198.51.100.10:6443", "token-1", "").RestConfig()
 		assertKubeCode(t, err, "INVALID_SERVER_OVERRIDE")
 		if _, err := ConfiguredServerOverrides(); err == nil {
 			t.Errorf("ConfiguredServerOverrides should reject %q", raw)

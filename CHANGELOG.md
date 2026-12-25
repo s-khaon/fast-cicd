@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.1.41] - 2026-12-25
+
 ### Added
 
 - **数据任务编排与回滚（v1.6）**：新增项目级数据任务 CRUD 与执行/回滚 API（`data_task.read` / `data_task.run` / `data_task.manage` 权限，迁移为系统角色补齐默认授权），命令在目标环境 namespace 中以一次性 Kubernetes Job 执行：禁止重试（`backoffLimit: 0`）、超时终止（`activeDeadlineSeconds`）、`/bin/sh -c` 执行、`secret_name` 以 envFrom 引用已有 Secret、镜像留空复用最近一次成功构建产物、执行日志最多保留 64 KiB；支持对成功正向执行使用 `rollback_command` 回滚并沿用来源执行的镜像/环境/namespace，同一任务并发执行与删除互斥（`409 DATA_TASK_IN_PROGRESS`），审计 `data_task.create/update/delete/run.start/run.finish`。控制台项目页新增「数据任务」标签页，支持配置、执行、回滚与日志查看。target 的 ServiceAccount 需额外具备 `batch/jobs` 的 create/get/delete 与 `pods` 的 list、`pods/log` 的 get。新增迁移 `0034_data_tasks.sql`。

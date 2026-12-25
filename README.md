@@ -3,7 +3,7 @@
 给「已经有 Dockerfile 和 Kubernetes、发布还在手写 YAML」的小团队，一条 15 分钟跑通的路径：
 **接仓库 → 构建镜像 → AI 补全 AppSpec → 人工确认 → 部署到指定 namespace → 一键回滚。**
 
-当前版本 **0.1.40**（MVP + 运维增强）· Apache-2.0 · Go 1.25 · Kubernetes ≥ v1.27（默认验证 K3s）
+当前版本 **0.1.41**（MVP + 运维增强）· Apache-2.0 · Go 1.25 · Kubernetes ≥ v1.27（默认验证 K3s）
 
 ![架构](docs/assets/architecture.svg)
 
@@ -76,7 +76,7 @@ fast-cicd 把这条链路收进一个自托管平台：**平台不安装/不升�
 ```bash
 # 1. 安装（首次安装会生成主密钥、会话密钥、数据库密码、Runner 令牌与管理员初始密码）
 helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
-  --version 0.1.40 \
+  --version 0.1.41 \
   --namespace fast-cicd --create-namespace \
   --set ingress.host=fast-cicd.example.com
 
@@ -100,32 +100,32 @@ EMAIL=admin@example.com PASSWORD='<初始密码>' \
   浏览器不会回传会话 Cookie，表现为“登录后仍是未认证”。
 
 ```bash
-helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd --version 0.1.40 \
+helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd --version 0.1.41 \
   -n fast-cicd --create-namespace --set ingress.host=fast-cicd.example.com \
   --set config.cookieSecure=false   # 仅本地 HTTP 调试
 kubectl -n fast-cicd port-forward svc/fast-cicd 8080:80
 # 浏览器打开 http://127.0.0.1:8080
 ```
 
-默认镜像 tag 为 `v0.1.40`：`image.tag` / `runner.image.tag` 留空时 chart 取 `v<appVersion>`，与 release 流水线推送的 `vX.Y.Z` 一致（不会回退到 `latest`）。使用自建仓库（如腾讯云 CCR）或自定义版本时显式覆盖：
+默认镜像 tag 为 `v0.1.41`：`image.tag` / `runner.image.tag` 留空时 chart 取 `v<appVersion>`，与 release 流水线推送的 `vX.Y.Z` 一致（不会回退到 `latest`）。使用自建仓库（如腾讯云 CCR）或自定义版本时显式覆盖：
 
 ```bash
 helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
-  --version 0.1.40 -n fast-cicd --create-namespace \
+  --version 0.1.41 -n fast-cicd --create-namespace \
   --set image.repository=ccr.ccs.tencentyun.com/<namespace>/fast-cicd \
-  --set image.tag=v0.1.40 \
+  --set image.tag=v0.1.41 \
   --set runner.image.repository=ccr.ccs.tencentyun.com/<namespace>/fast-cicd-runner \
-  --set runner.image.tag=v0.1.40
+  --set runner.image.tag=v0.1.41
 ```
 
 ### 方式 B：本地 Helm chart（当前仓库）
 
 ```bash
 # 1. 构建并推送两个镜像（只有这一步需要 Docker/BuildKit）
-docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.40 .
-docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:v0.1.40 .
-docker push registry.example.com/fast-cicd/fast-cicd:v0.1.40
-docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.40
+docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.41 .
+docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:v0.1.41 .
+docker push registry.example.com/fast-cicd/fast-cicd:v0.1.41
+docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.41
 
 # 2. 安装（示例 values 只使用保留域名，按需替换）
 helm install fast-cicd ./deploy/helm/fast-cicd \
@@ -134,7 +134,7 @@ helm install fast-cicd ./deploy/helm/fast-cicd \
   --set ingress.host=fast-cicd.example.com
 ```
 
-本地 chart 同样默认取 `v0.1.40`；自建仓库构建的镜像需与默认 tag 一致，或用 `--set image.repository=... --set image.tag=v0.1.40 --set runner.image.repository=... --set runner.image.tag=v0.1.40` 覆盖。
+本地 chart 同样默认取 `v0.1.41`；自建仓库构建的镜像需与默认 tag 一致，或用 `--set image.repository=... --set image.tag=v0.1.41 --set runner.image.repository=... --set runner.image.tag=v0.1.41` 覆盖。
 
 ### 方式 C：kustomize 离线
 
@@ -156,7 +156,7 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 
 ```bash
 helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
-  --version 0.1.40 -n fast-cicd --reuse-values
+  --version 0.1.41 -n fast-cicd --reuse-values
 # 或：helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd -f <values> --reuse-values
 ```
 
@@ -174,7 +174,7 @@ P1-lite 只替换控制面 Deployment 中 `migrate` 与 `control-plane` 两个 i
 
 ```bash
 helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
-  --version 0.1.40 -n fast-cicd --reuse-values \
+  --version 0.1.41 -n fast-cicd --reuse-values \
   --set selfManagement.lite.enabled=true
   # 可选：--set selfManagement.lite.repository=<registry>/<repo>
 ```
@@ -183,7 +183,7 @@ helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
 - 私有仓库请配置 `imagePullSecrets`；chart 会把 `.Values.imagePullSecrets` 同时挂到控制面与 upgrader SA，Job 也会复制当前 Deployment 的 pull secrets。
 - 启用后控制面使用 dispatcher SA 创建 Job；Job 内 upgrader SA 只能 patch 指定 Deployment 的两个 image。
 - 平台管理员在控制台“设置与审计 → 平台升级”输入 `repo@sha256:<64hex>`，确认后 Job 执行并轮询 rollout/`readyz`；失败自动把镜像换回旧值。
-- **0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.40。0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。
+- **0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.41。0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。
 - **Helm 升级会覆盖镜像**：每次 `helm upgrade` 都会把 image 重置为 chart values；升级后需在页面重新应用期望 digest，或直接把 chart `image.tag` 设为期望版本。
 - 关闭 `selfManagement.lite.enabled` 时渲染结果与 v0.1.2 字节级一致，API 返回 `SELF_UPGRADE_DISABLED`。
 
@@ -225,7 +225,7 @@ kubectl -n fast-cicd delete pvc -l app.kubernetes.io/name=fast-cicd
 | `FAST_CICD_DEPLOY_TIMEOUT` | 否 | `5m` | 部署 rollout/readiness 等待上限（30s–15m） |
 | `FAST_CICD_DEPLOY_POLL` | 否 | `2s` | rollout 轮询间隔（500ms–30s） |
 | `FAST_CICD_DEPLOY_DRY_RUN` | 否 | `false` | 为 `true` 时不访问集群，直接标记部署成功（仅演示/无集群环境） |
-| `FAST_CICD_KUBE_SERVER_OVERRIDES` | 否 | - | 仅当前进程生效的集群 API Server 地址覆盖，逗号分隔 `from=to`（如 `10.0.12.10:6443=VM-12-10-ubuntu:6443`）；不改写已存储凭证，用于本地网络与线上不同路径 |
+| `FAST_CICD_KUBE_SERVER_OVERRIDES` | 否 | - | 仅当前进程生效的集群 API Server 地址覆盖，逗号分隔 `from=to`（如 `198.51.100.10:6443=k3s-api.example.com:6443`）；不改写已存储凭证，用于本地网络与线上不同路径 |
 | `FAST_CICD_PUBLIC_URL` | 否 | - | 对外访问地址，用于生成邀请链接；页面值优先，留空按请求 Host/协议推导 |
 | `FAST_CICD_SMTP_ENABLED` | 否 | `true` | 邮件总开关（页面值优先） |
 | `FAST_CICD_SMTP_HOST` | 否 | - | SMTP 主机；与 `FAST_CICD_SMTP_FROM` 同时配置才启用邀请邮件 |

@@ -1,11 +1,11 @@
 # 发布前检查清单
 
-适用版本：v0.1.40。自动检查：`bash scripts/release-check.sh`；人工检查按下表逐项确认。
+适用版本：v0.1.41。自动检查：`bash scripts/release-check.sh`；人工检查按下表逐项确认。
 
 ## 1. 版本与产物
 
-- [ ] `VERSION`、`Makefile`、`deploy/helm/fast-cicd/Chart.yaml`、`cmd/*/main.go`、`Dockerfile*`、`deploy/kustomize/kustomization.yaml` 均为 `0.1.40`
-- [ ] `CHANGELOG.md` 的 `0.1.40` 段落完整，日期正确
+- [ ] `VERSION`、`Makefile`、`deploy/helm/fast-cicd/Chart.yaml`、`cmd/*/main.go`、`Dockerfile*`、`deploy/kustomize/kustomization.yaml` 均为 `0.1.41`
+- [ ] `CHANGELOG.md` 的 `0.1.41` 段落完整，日期正确
 - [ ] `README.md`、`docs/*.md` 中的版本号、镜像 tag、chart 版本一致
 - [ ] `helm lint`、`helm template`、`kubectl kustomize` 通过
 - [ ] `go test ./...` 与 PostgreSQL 集成测试通过；CI 的 race 任务通过
@@ -52,15 +52,15 @@
 ## 6. 供应链与发布流水线
 
 - [ ] `.goreleaser.yaml` 可生成 linux/darwin/windows × amd64/arm64 二进制、`checksums.txt` 与 SBOM
-- [ ] `.github/workflows/release.yml` 在测试 tag 上跑通（建议先 `v0.1.40-rc.1`）
+- [ ] `.github/workflows/release.yml` 在测试 tag 上跑通（建议先 `v0.1.41-rc.1`）
 - [ ] `release.yml` 的 `verify` job（gofmt/vet/build/test、gitleaks、helm lint/template、`node --check`、`release-check.sh`）通过，且 `binaries` / `images` / `chart` 均 `needs: verify`
 - [ ] 流水线同时构建 `Dockerfile` 与 `Dockerfile.runner`，Runner 二进制版本随 `VERSION` 注入（无需以旧镜像为基底手工追加层）
-- [ ] Release 附件包含 `checksums.txt`、各平台二进制、`fast-cicd-0.1.40.tgz`
-- [ ] 镜像 `ghcr.io/s-khaon/fast-cicd:v0.1.40` 与 `ghcr.io/s-khaon/fast-cicd-runner:v0.1.40` 为多架构，带 SBOM/Provenance
+- [ ] Release 附件包含 `checksums.txt`、各平台二进制、`fast-cicd-0.1.41.tgz`
+- [ ] 镜像 `ghcr.io/s-khaon/fast-cicd:v0.1.41` 与 `ghcr.io/s-khaon/fast-cicd-runner:v0.1.41` 为多架构，带 SBOM/Provenance
 - [ ] 同版本镜像仍推送到腾讯云 CCR（`IMAGE_REPO` / `RUNNER_IMAGE_REPO`），自建仓库覆盖方式未被移除
 - [ ] Helm chart 推送 `oci://ghcr.io/s-khaon/charts/fast-cicd`（即 `oci://ghcr.io/<owner>/charts/fast-cicd`，`<owner>` 为 `s-khaon`）
 - [ ] **首次发布后**在 GitHub Packages / 组织设置把 `fast-cicd`、`fast-cicd-runner`、`charts` 三个 package 设为 **public**
-- [ ] 匿名拉取验证（不登录 ghcr.io）：`helm pull oci://ghcr.io/s-khaon/charts/fast-cicd --version 0.1.40 -d /tmp` 成功；`docker manifest inspect ghcr.io/s-khaon/fast-cicd:v0.1.40` 无需凭证即可读取
+- [ ] 匿名拉取验证（不登录 ghcr.io）：`helm pull oci://ghcr.io/s-khaon/charts/fast-cicd --version 0.1.41 -d /tmp` 成功；`docker manifest inspect ghcr.io/s-khaon/fast-cicd:v0.1.41` 无需凭证即可读取
 - [ ] `sha256sum -c checksums.txt` 校验通过
 - [ ] （建议，后续版本）cosign 签名与 attestation
 
@@ -83,12 +83,12 @@
 bash scripts/release-check.sh
 
 # 2. 打标签（DCO 不适用于 tag；确保 main 已合并）
-git tag -a v0.1.40 -m "fast-cicd v0.1.40"
-git push origin v0.1.40
+git tag -a v0.1.41 -m "fast-cicd v0.1.41"
+git push origin v0.1.41
 
 # 3. 等待 release workflow 完成，检查 draft release 附件与镜像
-gh release view v0.1.40 --json assets
-docker buildx imagetools inspect ghcr.io/s-khaon/fast-cicd:v0.1.40
+gh release view v0.1.41 --json assets
+docker buildx imagetools inspect ghcr.io/s-khaon/fast-cicd:v0.1.41
 
 # 4. 发布 draft release，更新 CHANGELOG 链接与公告
 ```
@@ -97,7 +97,7 @@ docker buildx imagetools inspect ghcr.io/s-khaon/fast-cicd:v0.1.40
 
 - [ ] 在干净 K3s 上按 README 重新安装一次（使用 OCI chart 与发布镜像）
 - [ ] 验证升级与卸载流程（`docs/quickstart.md`）
-- [ ] 记录已知问题；必要时发布 `0.1.40`
+- [ ] 记录已知问题；必要时发布 `0.1.41`
 - [ ] 观察 issue/security 渠道，按 `SECURITY.md` 响应
 
 ## 待用户提供/确认

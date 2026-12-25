@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 missing=0
 while IFS= read -r -d '' file; do
   case "${file}" in
-    ./go.sum|./LICENSE|./dist/*|./bin/*|./.git/*|./.devdb/*) continue ;;
+    ./go.sum|./LICENSE|./dist/*|./node_modules/*|./bin/*|./.git/*|./.devdb/*) continue ;;
   esac
   if ! head -n 5 "${file}" | grep -q "SPDX-License-Identifier: Apache-2.0"; then
     echo "缺少 SPDX 头: ${file}" >&2

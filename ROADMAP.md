@@ -2,9 +2,9 @@
 
 本文件描述 fast-cicd 的公开路线图。范围与顺序来自 MVP 方案，**不是交付承诺**；优先级会根据真实使用反馈调整。
 
-## 当前：v0.1.40（MVP + 运维增强）
+## 当前：v0.1.41（MVP + 运维增强）
 
-已完成：接入（GitHub / GitLab / SSH 路径）、rootless BuildKit 构建、Harbor 推送、AI AppSpec 与确认闸门、K3s 部署、revision、Pod 日志、手动/自动回滚、Helm/kustomize 安装、通知订阅（构建/发布/环境审批）、定时发布窗口、构建成功后自动发布、GitHub / GitLab Webhook push/tag 自动构建（精确 ref 白名单）、Runner 注册/心跳/排空管理、修改密码与旧会话失效、自助找回密码（SMTP 一次性令牌）、平台管理员用户治理（列表/重置密码/禁用启用）、多环境部署、人工/自动晋级链、可配置环境审批与超时过期通知、审批人工催办与过期前自动提醒、审批/自动发布记录保留期清理、单 Runner 独立 Token 签发/轮换/吊销、多副本共享登录锁定与限流、target 配额与 LimitRange 展示及部署预检配额告警修复、跨集群凭证引用关系与撤销保护、GitHub PR / GitLab MR 预览环境（独立 app/域名、关闭/合并与 TTL 自动清理）。
+已完成：接入（GitHub / GitLab / SSH 路径）、rootless BuildKit 构建、Harbor 推送、AI AppSpec 与确认闸门、K3s 部署、revision、Pod 日志、手动/自动回滚、Helm/kustomize 安装、通知订阅（构建/发布/环境审批）、定时发布窗口、构建成功后自动发布、GitHub / GitLab Webhook push/tag 自动构建（精确 ref 白名单）、Runner 注册/心跳/排空管理、修改密码与旧会话失效、自助找回密码（SMTP 一次性令牌）、平台管理员用户治理（列表/重置密码/禁用启用）、多环境部署、人工/自动晋级链、可配置环境审批与超时过期通知、审批人工催办与过期前自动提醒、审批/自动发布记录保留期清理、单 Runner 独立 Token 签发/轮换/吊销、多副本共享登录锁定与限流、target 配额与 LimitRange 展示及部署预检配额告警修复、跨集群凭证引用关系与撤销保护、GitHub PR / GitLab MR 预览环境（独立 app/域名、关闭/合并与 TTL 自动清理）、部署故障诊断（实时状态/事件/日志聚合、根因与建议）、供应链安全（CycloneDX SBOM、Ed25519 产物证明与验签公钥）、数据任务编排与回滚（一次性 Job 执行、日志、回滚、并发互斥）。
 
 ## 下一步
 
@@ -18,7 +18,7 @@
 
 ## 明确不做（MVP 边界）
 
-数据迁移与回滚、SSH 作为部署通道、其他 K8s 发行版的官方支持、SSO、计费、break-glass、Tag 规则引擎、自动晋级审批、集群安装与升级。
+与发布耦合的自动数据迁移与回滚、SSH 作为部署通道、其他 K8s 发行版的官方支持、SSO、计费、break-glass、自动晋级审批、集群安装与升级。
 
 ## 参与
 
