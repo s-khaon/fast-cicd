@@ -17,6 +17,7 @@
 | `fast_cicd_deployments{status}` | gauge | `QUEUED/DEPLOYING` 当前数量 |
 | `fast_cicd_deployment_results_total{status}` | counter | `SUCCEEDED/FAILED/ROLLED_BACK` 累计数量 |
 | `fast_cicd_deployment_failures_total{error_code}` | counter | 最近 24 小时部署失败数（按错误码） |
+| `fast_cicd_deployment_diagnostics_total{overall}` | counter | 故障诊断次数（按总体结论 `CRITICAL/WARNING/HEALTHY/UNKNOWN/OTHER`，进程内计数） |
 | `fast_cicd_db_up` | gauge | PostgreSQL 可用性（1/0） |
 | `fast_cicd_http_requests_total{route,method,status}` | counter | HTTP 请求数 |
 | `fast_cicd_http_request_duration_seconds{route,method,status,le}` | histogram | HTTP 延迟 |
@@ -25,7 +26,7 @@
 
 - `route` 只使用 chi 路由模板（如 `/api/v1/spaces/{sid}/credentials`），未知路径统一为 `unmatched`；**不会**把项目 ID、邀请 token、邮箱写进标签。
 - 错误码只允许 `[A-Z0-9_-]`，历史脏数据统一归入 `OTHER`。
-- 业务计数从数据库聚合，多副本可直接 `sum`；HTTP 指标是每副本进程内计数，多副本请按 `sum by (...)` 聚合。
+- 业务计数从数据库聚合，多副本可直接 `sum`；HTTP 指标与 `fast_cicd_deployment_diagnostics_total` 是每副本进程内计数，多副本请按 `sum by (...)` 聚合。
 - `/metrics` 不排除在安全响应头之外，但不经过登录鉴权；请只通过集群内 Service/NetworkPolicy 暴露给 Prometheus，不要直接暴露到公网。
 
 ### Helm 开关
@@ -167,7 +168,15 @@ localhost,127.0.0.1,.svc,.cluster.local,kubernetes.default.svc,<release>,<releas
 
 SMTP 使用 HTTP CONNECT 隧道（`HTTPS_PROXY` 优先，`NO_PROXY` 命中时直连）；不支持 SOCKS 代理。
 
-## 5. 构建时源码 netguard
+## 5. 数据任务 Job 运维
+
+- 每次数据任务执行会在目标 namespace 创建名为 `fc-data-<runID前12位>` 的一次性 Job（Pod 容器名 `task`，`/bin/sh -c <command>`），禁止重试；超时由 `activeDeadlineSeconds` 与 API 侧执行上下文共同约束，进入终态或超时后控制面删除 Job 并级联清理 Pod。
+- 执行记录保存在 `data_task_run`，失败/超时错误码包括 `JOB_FAILED`、`JOB_TIMEOUT`、`JOB_CREATE_FAILED`、`RBAC_DENIED`；日志采集最多保留 64 KiB，可在控制台「数据任务」页查看。
+- 同一数据任务同时只允许一个 `QUEUED`/`RUNNING` 执行（数据库部分唯一索引兜底），重复执行或删除进行中的任务返回 `409 DATA_TASK_IN_PROGRESS`。
+- 若执行记录为 `RBAC_DENIED`，请在 target 对应 SA 的 Role 中补充 `batch/jobs` 的 `create/get/delete` 以及 `pods` 的 `list`、`pods/log` 的 `get`；其余权限要求与部署链路相同。
+- 清理残留手动创建的 Job 时可执行 `kubectl -n <namespace> delete job -l app.kubernetes.io/managed-by=fast-cicd`，注意确认没有正在执行的数据任务。
+
+## 6. 构建时源码 netguard
 
 源码地址的所有控制面访问（项目创建校验、凭证测试、分支读取、构建快照）统一经过 `internal/netguard`：
 

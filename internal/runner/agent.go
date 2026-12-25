@@ -100,12 +100,14 @@ func (t *Task) buildTargets() []TaskTarget {
 }
 
 type resultArtifact struct {
-	Digest         string   `json:"digest"`
-	Size           int64    `json:"size,omitempty"`
-	Tags           []string `json:"tags,omitempty"`
-	Registry       string   `json:"registry,omitempty"`
-	Repository     string   `json:"repository,omitempty"`
-	DockerfilePath string   `json:"dockerfile_path,omitempty"`
+	Digest         string          `json:"digest"`
+	Size           int64           `json:"size,omitempty"`
+	Tags           []string        `json:"tags,omitempty"`
+	Registry       string          `json:"registry,omitempty"`
+	Repository     string          `json:"repository,omitempty"`
+	DockerfilePath string          `json:"dockerfile_path,omitempty"`
+	SBOMFormat     string          `json:"sbom_format,omitempty"`
+	SBOM           json.RawMessage `json:"sbom,omitempty"`
 }
 
 type resultPayload struct {
@@ -295,6 +297,12 @@ func (a *Agent) runTask(parent context.Context, task *Task) {
 			return
 		}
 	}
+	// 从构建上下文清单生成 CycloneDX SBOM；失败不阻断构建，平台仍会记录产物签名。
+	sbomJSON, sbomErr := GenerateSBOM(ws)
+	if sbomErr != nil {
+		a.log.Warn("sbom generation failed", "build_id", task.BuildID, "error", sbomErr)
+		sbomJSON = nil
+	}
 
 	buildkit, socket, err := a.startBuildkit(ctx, ws, task, sink)
 	if err != nil {
@@ -364,13 +372,18 @@ func (a *Agent) runTask(parent context.Context, task *Task) {
 			}
 			digest = got
 		}
-		results = append(results, resultArtifact{
+		artifact := resultArtifact{
 			Digest:         digest,
 			Tags:           target.Tags,
 			Registry:       task.Registry,
 			Repository:     target.Repository,
 			DockerfilePath: target.DockerfilePath,
-		})
+		}
+		if len(sbomJSON) > 0 {
+			artifact.SBOMFormat = "cyclonedx-json"
+			artifact.SBOM = json.RawMessage(sbomJSON)
+		}
+		results = append(results, artifact)
 	}
 	a.reportSuccess(task, results)
 }

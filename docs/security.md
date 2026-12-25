@@ -171,6 +171,9 @@ helm upgrade fast-cicd deploy/helm/fast-cicd -n fast-cicd --reuse-values \
 | 创建/测试/撤销自己的 private 凭证 | - | ✓ | ✓ | ✓ |
 | 创建/测试/撤销 shared 凭证 | - | - | ✓ | ✓ |
 | 创建项目、构建、部署、回滚、权限自检 | - | ✓ | ✓ | ✓ |
+| 查看数据任务配置与执行日志 | ✓ | ✓ | ✓ | ✓ |
+| 执行/回滚数据任务 | - | ✓ | ✓ | ✓ |
+| 创建/编辑/删除数据任务配置 | - | - | ✓ | ✓ |
 | 创建/删除 target | - | - | ✓ | ✓ |
 | 添加/移除成员、修改成员角色、管理角色、空间设置 | - | - | - | ✓ |
 | 空间转让/删除 | - | - | - | ✓ |
@@ -182,6 +185,14 @@ helm upgrade fast-cicd deploy/helm/fast-cicd -n fast-cicd --reuse-values \
 `credential.visibility=private` 的凭证仅创建者可见、可引用；其他成员在列表中看不到，引用时按 404 处理。
 
 > 数据模型说明：方案第 5 章 credential.type 列出 `git/gitlab/ssh/kubeconfig/registry`。M0 为实现「优先 SA token」增加了 `sa_token` 子类型（与 `kubeconfig` 同属集群凭证）；`state_transition` 为方案 2.1 要求的补充表，因此 M0 共 15 张表；后续版本新增 `invitation` 表用于成员邀请。
+
+## 数据任务安全
+
+- 数据任务与工作负载发布解耦：命令在任务所选环境对应 target 的 namespace 内以一次性 Kubernetes Job 执行，`restartPolicy: Never`、`backoffLimit: 0`、`activeDeadlineSeconds` 与超时配置一致；进入终态或超时后由控制面删除 Job（后台级联清理 Pod）。
+- 任务配置**不保存明文密钥**：`secret_name` 只引用目标 namespace 中已存在的 Secret，以 `envFrom` 注入执行容器；项目绑定镜像仓库凭证时复用 `fast-cicd-registry` imagePullSecret。
+- 执行日志最多保留 64 KiB（超出截断），日志按原样回显命令输出；请避免在任务命令中打印敏感信息。
+- 创建 Job 等价于在 namespace 内运行任意镜像并引用该 namespace 的 Secret，属于高权限操作：`data_task.manage` 与 `data_task.run` 只应授予可信角色。
+- target 的 ServiceAccount 在执行数据任务时还需要 `batch/jobs` 的 `create`/`get`/`delete` 以及 `pods` 的 `list`、`pods/log` 的 `get`；当前权限自检快照未覆盖这些 verb，缺少时执行记录会写入 `RBAC_DENIED` 及所需权限提示。
 
 ## Kubernetes 权限自检
 
@@ -251,6 +262,10 @@ rules:
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
+  # 数据任务一次性 Job（不使用数据任务时可省略）
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "create", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -295,6 +310,15 @@ namespace 列表通常被拒绝，此时接口返回 `limited=true` 且只显示
 - CI 使用 gitleaks 全历史扫描；发布前 `scripts/release-check.sh` 额外检查私有网段与内部路径。
 - `.env`、`*.log`、`.devdb/` 不进入版本库。
 - 发布包排除 `bin/`、`dist/`、`.devdb/`、`.uploads/`、日志与本地 kubeconfig。
+
+## 构建产物供应链（SBOM 与证明）
+
+- **SBOM**：Runner 在构建上下文中读取依赖清单/锁文件（`package-lock.json`、`go.mod`、`requirements.txt`、`Cargo.lock`、`composer.lock`），生成 CycloneDX 1.5 JSON（最多 500 个组件），随构建结果上报；不做镜像层文件系统扫描，因此 Runner 镜像无需额外工具。未识别到清单时返回空组件列表，旧 Runner 未上报时不影响构建成功但界面显示「无 SBOM」。
+- **平台限制**：控制面校验 SBOM 大小（≤300KiB）、格式（仅 `cyclonedx-json`）、`bomFormat=CycloneDX` 与组件数（≤1000），压缩后计算 `sha256` 摘要落库；非法 SBOM 的构建结果会被拒绝（400）。
+- **产物证明签名**：每个 `image_artifact` 由控制面生成规范化证明载荷（产物 ID、构建 ID、空间/项目、registry/repository、digest、tags、Dockerfile、提交/ref/Runner、SBOM 摘要与组件数、签名时间），使用 Ed25519 签名并随产物存储。签名密钥由部署的 `SESSION_SECRET` 通过固定域分离（`fast-cicd-artifact-attestation-ed25519-v1`）派生，同一部署多副本一致；**轮换 `SESSION_SECRET` 会使旧产物签名验签失败**，需重新构建或保留旧密钥。
+- **验签**：`GET /api/v1/builds/{bid}/artifacts/{aid}/attestation` 返回证明载荷、签名、公钥/指纹、SBOM 完整内容与验签结果；校验时重新根据当前产物元数据生成载荷并比对，可发现 digest/标签/SBOM 摘要等被篡改。`GET /api/v1/supply-chain/public-key` 公开当前公钥用于外部离线验签。
+- 构建详情页展示每个产物的「已签名/未签名/验签失败」与 SBOM 组件数，并可打开证明弹窗查看载荷、签名与 SBOM。
+- 当前实现的是平台内置 Ed25519 证明，不推送 OCI 签名/attestation 到镜像仓库；cosign 兼容的 OCI 签名与镜像层 SBOM/扫描为后续增强项。
 
 ## 发布与供应链（M4）
 

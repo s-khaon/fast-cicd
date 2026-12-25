@@ -354,6 +354,11 @@ details.advanced .advanced-body { padding: 2px 0 12px; }
 
 /* ---------- 日志 / 代码 ---------- */
 .log { margin: 0; padding: 12px 14px; min-height: 160px; max-height: 420px; overflow: auto; color: #c6d2e6; background: var(--log-bg); border: 1px solid #16233c; border-radius: 10px; font-family: var(--mono); font-size: 11.5px; line-height: 1.75; white-space: pre-wrap; word-break: break-word; }
+.diag-log { border: 1px solid var(--line); border-radius: 10px; background: #fbfcff; padding: 0 12px; margin-top: 8px; }
+.diag-log > summary { cursor: pointer; padding: 10px 0; font-size: 12px; font-weight: 600; color: #475569; }
+.diag-log .log { margin: 0 0 10px; min-height: 80px; max-height: 260px; }
+.chain-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.chain-badges { display: flex; flex-wrap: wrap; gap: 4px; }
 .log:empty::before { content: "等待日志输出…"; color: #5b6c88; font-style: italic; }
 .log.tall { min-height: 320px; max-height: 520px; }
 .code { margin: 0; padding: 11px 13px; min-height: 160px; max-height: 360px; overflow: auto; color: #334155; background: #fbfcfe; border: 1px solid var(--line); border-radius: 9px; font-family: var(--mono); font-size: 11.5px; line-height: 1.8; white-space: pre-wrap; word-break: break-word; }

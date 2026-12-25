@@ -630,16 +630,28 @@ type BuildConfig struct {
 
 // ImageArtifact 对应 image_artifact 表。
 type ImageArtifact struct {
-	ID             uuid.UUID `json:"id"`
-	BuildID        uuid.UUID `json:"build_id"`
-	Registry       string    `json:"registry"`
-	Repository     string    `json:"repository"`
-	Tag            string    `json:"tag"`
-	Tags           []string  `json:"tags"`
-	DockerfilePath string    `json:"dockerfile_path"`
-	Digest         string    `json:"digest"`
-	Size           int64     `json:"size"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID                   uuid.UUID  `json:"id"`
+	BuildID              uuid.UUID  `json:"build_id"`
+	Registry             string     `json:"registry"`
+	Repository           string     `json:"repository"`
+	Tag                  string     `json:"tag"`
+	Tags                 []string   `json:"tags"`
+	DockerfilePath       string     `json:"dockerfile_path"`
+	Digest               string     `json:"digest"`
+	Size                 int64      `json:"size"`
+	SBOMFormat           string     `json:"sbom_format,omitempty"`
+	SBOMDigest           string     `json:"sbom_digest,omitempty"`
+	SBOMComponentCount   int        `json:"sbom_component_count,omitempty"`
+	AttestationAlgorithm string     `json:"attestation_algorithm,omitempty"`
+	AttestationKeyID     string     `json:"attestation_key_id,omitempty"`
+	SignedAt             *time.Time `json:"signed_at,omitempty"`
+	// SBOMJSON 与 AttestationPayload 仅在证明接口返回，列表接口不携带大字段。
+	SBOMJSON             json.RawMessage `json:"-"`
+	AttestationPayload   json.RawMessage `json:"-"`
+	AttestationSignature string          `json:"-"`
+	// AttestationStatus 是读取时校验得到的瞬态状态：VERIFIED/INVALID/UNSIGNED。
+	AttestationStatus string    `json:"attestation_status,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
 }
 
 // ProjectImage 是项目镜像列表项：每个 Dockerfile/仓库组合下最近一次成功构建的镜像。
@@ -911,4 +923,65 @@ type DeployPlan struct {
 	InvalidatedReason string     `json:"invalidated_reason,omitempty"`
 	ConfirmedBy       uuid.UUID  `json:"confirmed_by"`
 	CreatedAt         time.Time  `json:"created_at"`
+}
+
+// 数据任务（路线图 v1.6）：与工作负载发布解耦的一次性运维/数据任务编排与回滚。
+const (
+	DataTaskRunQueued    = "QUEUED"
+	DataTaskRunRunning   = "RUNNING"
+	DataTaskRunSucceeded = "SUCCEEDED"
+	DataTaskRunFailed    = "FAILED"
+	DataTaskRunTimedOut  = "TIMED_OUT"
+)
+
+// 数据任务执行类型：正向执行与回滚执行（回滚使用任务配置的 rollback_command）。
+const (
+	DataTaskKindForward  = "FORWARD"
+	DataTaskKindRollback = "ROLLBACK"
+)
+
+// DataTask 是项目级数据任务配置。Image 为空时使用项目最近一次成功构建的镜像产物。
+type DataTask struct {
+	ID              uuid.UUID    `json:"id"`
+	SpaceID         uuid.UUID    `json:"space_id"`
+	ProjectID       uuid.UUID    `json:"project_id"`
+	Name            string       `json:"name"`
+	Description     string       `json:"description"`
+	Environment     string       `json:"environment,omitempty"`
+	Image           string       `json:"image"`
+	SecretName      string       `json:"secret_name,omitempty"`
+	Command         string       `json:"command"`
+	RollbackCommand string       `json:"rollback_command,omitempty"`
+	TimeoutSeconds  int          `json:"timeout_seconds"`
+	LastRun         *DataTaskRun `json:"last_run,omitempty"`
+	CreatedAt       time.Time    `json:"created_at"`
+	UpdatedAt       time.Time    `json:"updated_at"`
+}
+
+// DataTaskRun 记录一次数据任务执行；融合正向执行与回滚执行。
+type DataTaskRun struct {
+	ID             uuid.UUID  `json:"id"`
+	SpaceID        uuid.UUID  `json:"space_id"`
+	ProjectID      uuid.UUID  `json:"project_id"`
+	TaskID         uuid.UUID  `json:"task_id"`
+	TaskName       string     `json:"task_name,omitempty"`
+	Kind           string     `json:"kind"`
+	RollbackOf     *uuid.UUID `json:"rollback_of,omitempty"`
+	Environment    string     `json:"environment,omitempty"`
+	TargetID       uuid.UUID  `json:"target_id"`
+	Namespace      string     `json:"namespace"`
+	Image          string     `json:"image"`
+	SecretName     string     `json:"secret_name,omitempty"`
+	Command        string     `json:"command"`
+	TimeoutSeconds int        `json:"timeout_seconds"`
+	Status         string     `json:"status"`
+	JobName        string     `json:"job_name,omitempty"`
+	ErrorCode      string     `json:"error_code,omitempty"`
+	ErrorDetail    string     `json:"error_detail,omitempty"`
+	LogText        string     `json:"log_text,omitempty"`
+	RequestedBy    *uuid.UUID `json:"requested_by,omitempty"`
+	StartedAt      *time.Time `json:"started_at,omitempty"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
 }

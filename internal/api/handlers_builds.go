@@ -468,6 +468,7 @@ func (s *Server) handleGetBuild(w http.ResponseWriter, r *http.Request) {
 	} else if !errors.Is(err, store.ErrNotFound) {
 		s.log.Warn("load auto deploy attempt failed", "build_id", build.ID, "error", err)
 	}
+	artifacts = s.enrichArtifactAttestationStatus(artifacts, build)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"build":       build,
 		"project":     project,

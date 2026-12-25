@@ -38,6 +38,7 @@
 | project | `project.read` / `project.create` / `project.update` / `project.delete` / `project.build` | `project.build` 用于生成部署信息 |
 | build | `build.read` / `build.trigger` / `build.cancel` | |
 | deployment | `deployment.read` / `deployment.create` / `deployment.confirm` / `deployment.rollback` / `deployment.approve` | `deployment.approve` 用于审批受保护环境的部署/晋级请求（不能审批自己发起的请求） |
+| data_task | `data_task.read` / `data_task.run` / `data_task.manage` | `data_task.read` 查看配置与日志；`data_task.run` 执行与回滚；`data_task.manage` 创建/修改/删除配置（admin+） |
 | runner | `runner.read` / `runner.manage` | 查看 Runner 心跳/当前构建；排空/恢复领取（`GET/PATCH /spaces/{sid}/runners`） |
 | audit | `audit.read` | 审计事件只读 |
 
@@ -114,6 +115,10 @@ owner 系统角色始终 bypass 权限集合（但仍不能绕过私有凭证“
 | POST | `/spaces/{sid}/projects/{pid}/approvals/{aid}/cancel` | `deployment.create` |
 | POST | `/spaces/{sid}/projects/{pid}/approvals/{aid}/execute` | `deployment.confirm` |
 | GET/POST | `/deployments/{id}`、`/rollback` | `deployment.read` / `deployment.rollback` |
+| GET/POST/PATCH/DELETE | `/spaces/{sid}/projects/{pid}/data-tasks[/{tid}]` | `data_task.read` / `data_task.manage` |
+| POST | `/spaces/{sid}/projects/{pid}/data-tasks/{tid}/run` | `data_task.run` |
+| POST | `/spaces/{sid}/projects/{pid}/data-tasks/{tid}/runs/{rid}/rollback` | `data_task.run` |
+| GET | `/spaces/{sid}/projects/{pid}/data-tasks/{tid}/runs/{rid}` | `data_task.read` |
 | GET | `/self/*`、`/system/settings*` | `is_platform_admin`（与空间角色无关） |
 
 ## 6. 403 契约
@@ -187,7 +192,7 @@ owner 系统角色始终 bypass 权限集合（但仍不能绕过私有凭证“
 原则：**隐藏改善体验，禁用解释原因，服务端 403 才是安全边界**。不要声称隐藏等于安全。
 
 - 导航：侧栏入口按 `*.read` 渲染；无权限直接 `hidden`；分组内全部子项无权限时整组隐藏。`系统配置`、`平台升级` 只对 `is_platform_admin` 显示。
-- 项目详情二级 Tab：构建需 `build.read`，部署需 `deployment.read`，无权限不渲染。
+- 项目详情二级 Tab：构建需 `build.read`，部署需 `deployment.read`，数据任务需 `data_task.read`，无权限不渲染。
 - 深层链接：手输 hash 到无权限页面先渲染 403 说明页（所需权限、找谁），**不发起该页 API 请求**；服务端仍会拒绝直接 API 调用。
 - 页面内操作：
   - 主入口（新建项目、邀请/添加成员、新建角色、创建凭证、接入 K3s）无权限时隐藏或替换为说明。

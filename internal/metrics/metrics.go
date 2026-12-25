@@ -34,17 +34,37 @@ type histogram struct {
 
 // Registry 是并发安全的进程内指标注册表。
 type Registry struct {
-	mu        sync.Mutex
-	requests  map[httpKey]uint64
-	durations map[httpKey]*histogram
+	mu          sync.Mutex
+	requests    map[httpKey]uint64
+	durations   map[httpKey]*histogram
+	diagnostics map[string]uint64
 }
 
 // New 构造注册表。
 func New() *Registry {
 	return &Registry{
-		requests:  map[httpKey]uint64{},
-		durations: map[httpKey]*histogram{},
+		requests:    map[httpKey]uint64{},
+		durations:   map[httpKey]*histogram{},
+		diagnostics: map[string]uint64{},
 	}
+}
+
+// ObserveDiagnostic 记录一次故障诊断的总体结论；未知结论统一归一为 OTHER。
+func (r *Registry) ObserveDiagnostic(overall string) {
+	if r == nil {
+		return
+	}
+	switch overall {
+	case "HEALTHY", "WARNING", "CRITICAL", "UNKNOWN":
+	default:
+		overall = "OTHER"
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.diagnostics == nil {
+		r.diagnostics = map[string]uint64{}
+	}
+	r.diagnostics[overall]++
 }
 
 // ObserveHTTP 记录一次 HTTP 请求；route 必须是路由模板。
@@ -75,6 +95,12 @@ func (r *Registry) ObserveHTTP(route, method string, status int, elapsed time.Du
 // build.status.QUEUED / deployment.status.DEPLOYING / build.error.BUILD_FAILED。
 func (r *Registry) Render(dbUp bool, counts map[string]int64) string {
 	var b strings.Builder
+	r.mu.Lock()
+	diagCounts := make(map[string]uint64, len(r.diagnostics))
+	for k, v := range r.diagnostics {
+		diagCounts[k] = v
+	}
+	r.mu.Unlock()
 	writeHeader(&b, "fast_cicd_build_queue_depth", "gauge", "当前排队等待 Runner 的构建数")
 	fmt.Fprintf(&b, "fast_cicd_build_queue_depth %d\n", countOf(counts, "build.status.QUEUED"))
 
@@ -106,6 +132,13 @@ func (r *Registry) Render(dbUp bool, counts map[string]int64) string {
 	writeHeader(&b, "fast_cicd_deployment_failures_total", "counter", "最近 24 小时部署失败数（按错误码）")
 	for _, code := range sortedSuffixes(counts, "deployment.error.") {
 		fmt.Fprintf(&b, "fast_cicd_deployment_failures_total{error_code=%q} %d\n", code, counts["deployment.error."+code])
+	}
+
+	writeHeader(&b, "fast_cicd_deployment_diagnostics_total", "counter", "故障诊断次数（按总体结论）")
+	for _, overall := range []string{"CRITICAL", "WARNING", "HEALTHY", "UNKNOWN", "OTHER"} {
+		if n := diagCounts[overall]; n > 0 {
+			fmt.Fprintf(&b, "fast_cicd_deployment_diagnostics_total{overall=%q} %d\n", overall, n)
+		}
 	}
 
 	writeHeader(&b, "fast_cicd_db_up", "gauge", "控制面数据库可用性（1=可用，0=不可用）")

@@ -53,7 +53,7 @@ function statusTone(status) {
     FAILED: "err", TIMEOUT: "err", INVALID: "err",
     ROLLED_BACK: "warn", CANCELED: "warn", NEEDS_INPUT: "warn", PENDING: "warn",
     BUILDING: "info", PUSHING: "info", QUEUED: "info", DEPLOYING: "info", PENDING_CONFIRM: "info",
-    APPROVED: "info", RUNNING: "info", FAILED_PREFLIGHT: "err", FAILED_ROLLED_BACK: "warn",
+    APPROVED: "info", RUNNING: "info", TIMED_OUT: "err", FAILED_PREFLIGHT: "err", FAILED_ROLLED_BACK: "warn",
     FAILED_ROLLBACK_REQUIRED: "err", ABORTED: "muted", STALE: "muted",
     SUPERSEDED: "muted", DRAFT: "muted", ONLINE: "ok", OFFLINE: "muted", DISABLED: "muted",
   };
@@ -100,6 +100,7 @@ const PERMISSION_GROUPS = [
   { key: "project", label: "项目", items: [["project.read", "查看"], ["project.create", "创建"], ["project.update", "修改"], ["project.delete", "删除"], ["project.build", "构建"]] },
   { key: "build", label: "构建", items: [["build.read", "查看"], ["build.trigger", "触发"], ["build.cancel", "取消"]] },
   { key: "deployment", label: "部署", items: [["deployment.read", "查看"], ["deployment.create", "创建"], ["deployment.confirm", "确认"], ["deployment.rollback", "回滚"], ["deployment.approve", "审批"]] },
+  { key: "data_task", label: "数据任务", items: [["data_task.read", "查看任务与日志"], ["data_task.run", "执行与回滚"], ["data_task.manage", "创建 / 修改 / 删除"]] },
   { key: "runner", label: "Runner", items: [["runner.read", "查看"], ["runner.manage", "管理"]] },
   { key: "audit", label: "审计", items: [["audit.read", "查看"]] },
 ];
@@ -383,6 +384,7 @@ const state = {
   buildData: null,
   deployment: null,
   depStatus: null,
+  depDiagnostics: null,
   podLog: null,
   depTimer: null,
   depPolling: false,
@@ -413,6 +415,7 @@ const state = {
   runnerTokenSecret: null,
   projectEnvironments: {},
   projectAutoDeployRules: {},
+  dataTasks: {},
   projectApprovals: {},
   projectPreviews: {},
   adminUsers: null,
@@ -1003,6 +1006,7 @@ function requiredPermission(route) {
   if (route.name === "project") {
     if (route.tab === "builds") return "build.read";
     if (route.tab === "deployments") return "deployment.read";
+    if (route.tab === "data_tasks") return "data_task.read";
     return "project.read";
   }
   return ROUTE_PERMISSIONS[route.name] || null;
@@ -1062,7 +1066,7 @@ function setCrumbs(route) {
   if (route.name === "projects") parts = ["工作台", "项目"];
   if (route.name === "project") {
     const project = projectOf(route.id);
-    parts = ["项目", project ? project.name : "项目", { overview: "概览", builds: "构建", deployments: "部署", settings: "设置" }[route.tab] || route.tab];
+    parts = ["项目", project ? project.name : "项目", { overview: "概览", builds: "构建", deployments: "部署", data_tasks: "数据任务", settings: "设置" }[route.tab] || route.tab];
   }
   if (route.name === "builds") parts = ["工作台", "构建"];
   if (route.name === "build") parts = ["构建", route.id.slice(0, 8)];
@@ -1142,6 +1146,7 @@ async function loadRouteData(route) {
     if (route.tab === "settings" && can("project.read")) tasks.push(loadProjectAutoDeployRules(route.id).catch(() => {}));
     if (route.tab === "settings" && can("notification.read")) tasks.push(loadProjectNotifications(route.id).catch(() => {}));
     if (can("project.read")) tasks.push(loadProjectPreviews(route.id).catch(() => {}));
+    if (route.tab === "data_tasks" && can("data_task.read")) tasks.push(loadProjectDataTasks(route.id).catch(() => {}));
     if (can("deployment.read")) tasks.push(loadProjectApprovals(route.id).catch(() => {}));
     await Promise.all(tasks);
     return;
@@ -1150,8 +1155,11 @@ async function loadRouteData(route) {
   if (route.name === "build") { await loadBuild(route.id); return; }
   if (route.name === "deployments") { await loadAllDeps(); return; }
   if (route.name === "deployment") {
-    await loadDeployment(route.id);
+    const loaded = await loadDeployment(route.id);
     // 实时状态读集群可能较慢或失败；详情先渲染，状态由 afterRender 异步补全。
+    if (loaded && loaded.deployment && loaded.deployment.status === "FAILED") {
+      loadDeploymentDiagnostics(route.id, false).catch(() => {});
+    }
     return;
   }
   if (route.name === "deploy") {
@@ -1357,6 +1365,29 @@ function ensureDeploymentStatus(id) {
   loadDeploymentStatus(id, false).catch(() => {});
 }
 
+// 故障诊断：实时状态 + 事件 + 问题 Pod 日志与启发式建议。
+function depDiagnosticsFor(id) {
+  return state.depDiagnostics && state.depDiagnostics.id === id ? state.depDiagnostics : null;
+}
+
+async function loadDeploymentDiagnostics(id, force = false) {
+  const cur = depDiagnosticsFor(id);
+  if (!force && cur && cur.pending) return cur.data;
+  if (!force && cur && cur.at && Date.now() - cur.at < 15000) return cur.data;
+  state.depDiagnostics = { id, data: cur ? cur.data : null, error: "", pending: true, at: cur ? cur.at : 0 };
+  renderCurrent();
+  try {
+    const data = await api(`/deployments/${id}/diagnostics`);
+    if (depDiagnosticsFor(id)) state.depDiagnostics = { id, data, error: "", pending: false, at: Date.now() };
+    return data;
+  } catch (err) {
+    if (depDiagnosticsFor(id)) state.depDiagnostics = { id, data: cur ? cur.data : null, error: err.message || "生成诊断失败", pending: false, at: Date.now() };
+    throw err;
+  } finally {
+    if (state.route && state.route.name === "deployment" && state.route.id === id) renderCurrent();
+  }
+}
+
 // 单个 Pod 的日志是纯文本，走独立的 fetch（api() 只解析 JSON）。
 async function fetchPodLogs(id, pod, container, previous) {
   const query = new URLSearchParams();
@@ -1374,6 +1405,34 @@ async function fetchPodLogs(id, pod, container, previous) {
     throw new Error(message);
   }
   return text;
+}
+
+// showArtifactAttestation 展示镜像产物的平台签名证明、验签结果与 SBOM。
+// 证明可用于审计追溯与外部离线验签（公钥由 /api/v1/supply-chain/public-key 提供）。
+async function showArtifactAttestation(buildId, artifactId) {
+  const data = await api(`/builds/${buildId}/artifacts/${artifactId}/attestation`);
+  const att = data.attestation || {};
+  const sbom = data.sbom;
+  const statusLabel = att.status === "VERIFIED" ? "验签通过" : att.status === "INVALID" ? "验签失败" : "尚未签名";
+  const status = att.status === "VERIFIED" ? "ok" : att.status === "INVALID" ? "err" : "warn";
+  const payloadText = att.payload ? JSON.stringify(att.payload, null, 2) : "—";
+  const sbomText = sbom && sbom.content ? JSON.stringify(sbom.content, null, 2) : "";
+  openModal("供应链证明", `
+    <div class="stack">
+      ${notice(status, `${statusLabel}${att.reason ? `：${esc(att.reason)}` : ""}`)}
+      <div class="meta-grid">
+        <div class="meta-item"><div class="m-label">签名算法</div><div class="m-value">${esc(att.algorithm || "—")}</div></div>
+        <div class="meta-item"><div class="m-label">密钥 ID</div><div class="m-value mono-wrap">${esc(att.key_id || "—")}</div></div>
+        <div class="meta-item"><div class="m-label">签名时间</div><div class="m-value">${esc(fmtTime(att.signed_at))}</div></div>
+        <div class="meta-item"><div class="m-label">载荷摘要</div><div class="m-value mono-wrap">${esc(att.payload_digest || "—")}</div></div>
+        <div class="meta-item"><div class="m-label">公钥指纹</div><div class="m-value mono-wrap">${esc(att.fingerprint || "—")}</div></div>
+        <div class="meta-item"><div class="m-label">SBOM</div><div class="m-value">${sbom ? `${esc(sbom.format || "cyclonedx-json")} · ${esc(sbom.component_count || 0)} 个组件` : "未生成"}</div></div>
+      </div>
+      <details class="advanced" open><summary>签名载荷</summary><div class="advanced-body"><pre class="log">${esc(payloadText)}</pre></div></details>
+      ${att.signature ? `<details class="advanced"><summary>签名值（Base64）</summary><div class="advanced-body"><pre class="log">${esc(att.signature)}</pre></div></details>` : ""}
+      ${att.public_key ? `<details class="advanced"><summary>验证公钥（Ed25519 / Base64）</summary><div class="advanced-body"><pre class="log">${esc(att.public_key)}</pre></div></details>` : ""}
+      ${sbom ? `<details class="advanced"><summary>SBOM 内容（${esc(sbom.digest || "无摘要")}）</summary><div class="advanced-body"><pre class="log">${esc(sbomText)}</pre></div></details>` : ""}
+    </div>`, `<button class="btn" type="button" data-action="close-modal">关闭</button>`);
 }
 
 async function showPodLogs(id, pod, container, previous) {
@@ -1531,11 +1590,13 @@ function renderProject(route) {
     ${projectTab(route.id, "overview", "概览", tab)}
     ${can("build.read") ? projectTab(route.id, "builds", `构建 ${builds.length ? `(${builds.length})` : ""}`, tab) : ""}
     ${can("deployment.read") ? projectTab(route.id, "deployments", `部署 ${deps.length ? `(${deps.length})` : ""}`, tab) : ""}
+    ${can("data_task.read") ? projectTab(route.id, "data_tasks", "数据任务", tab) : ""}
     ${projectTab(route.id, "settings", "设置", tab)}
   </div>`;
   let body = "";
   if (tab === "builds") body = projectBuildsTab(route.id, builds, project, detail);
   else if (tab === "deployments") body = projectDepsTab(route.id, deps);
+  else if (tab === "data_tasks") body = projectDataTasksTab(route.id, project);
   else if (tab === "settings") body = projectSettingsTab(project, route.id, detail);
   else body = projectOverviewTab(project, detail, builds, deps);
 
@@ -2645,6 +2706,225 @@ async function submitAutoDeployRulePreview(form) {
     `<b>${data.would_auto_deploy ? "会触发自动发布" : "不会触发自动发布"}</b>（${modeLabel}）：${esc(data.reason || "")}${details}`);
 }
 
+// ---------- 数据任务：与工作负载发布解耦的一次性任务编排与回滚 ----------
+async function loadProjectDataTasks(projectId, force = false) {
+  const cached = state.dataTasks[projectId];
+  if (!force && cached && Date.now() - (cached.loadedAt || 0) < 8000) return cached;
+  const data = await api(`/spaces/${state.space.id}/projects/${projectId}/data-tasks`);
+  state.dataTasks[projectId] = {
+    items: data.items || [],
+    recent_runs: data.recent_runs || [],
+    environments: data.environments || [],
+    default_timeout_seconds: data.default_timeout_seconds || 600,
+    max_timeout_seconds: data.max_timeout_seconds || 3600,
+    loadedAt: Date.now(),
+  };
+  return state.dataTasks[projectId];
+}
+
+function projectDataTasksTab(projectId, project) {
+  const entry = state.dataTasks[projectId];
+  const manage = can("data_task.manage");
+  const canRun = can("data_task.run");
+  const manageDisabled = disabledAttr(manage, "data_task.manage");
+  const runDisabled = disabledAttr(canRun, "data_task.run");
+  if (!entry) {
+    return `<div class="card">
+      <div class="card-head"><div><div class="card-title">数据任务</div><div class="card-sub">与工作负载发布解耦的一次性运维 / 数据任务</div></div></div>
+      <div class="card-body"><div class="row between"><span class="hint">数据任务暂未加载或不可用。</span><button class="btn sm" type="button" data-action="refresh">重新加载</button></div></div>
+    </div>`;
+  }
+  const items = entry.items || [];
+  const runs = entry.recent_runs || [];
+  const envs = entry.environments || [];
+  const taskById = Object.fromEntries(items.map((task) => [task.id, task]));
+  const envLabel = (name) => name ? esc(name) : `主环境${envs[0] ? `（${esc(envs[0])}）` : ""}`;
+
+  const taskHeads = ["任务", "命令", "环境", "镜像", "最近执行", "操作"];
+  const taskRows = items.map((task) => {
+    const last = task.last_run;
+    const active = last && ["QUEUED", "RUNNING"].includes(last.status);
+    const lastCell = last
+      ? `${badge(last.status)}<div class="cell-sub">${esc(fmtTime(last.created_at))}</div>`
+      : `<span class="hint">尚未执行</span>`;
+    return [
+      td(`<span class="cell-title">${esc(task.name)}</span><div class="cell-sub">${esc(task.description || "")}</div>`),
+      td(`<span class="mono-wrap">${esc(task.command)}</span>${task.secret_name ? `<div class="cell-sub">Secret: ${esc(task.secret_name)}</div>` : ""}`),
+      td(envLabel(task.environment)),
+      td(task.image ? `<span class="mono-wrap">${esc(shortDigest(task.image, 36))}</span>` : `<span class="hint">最近成功构建镜像</span>`),
+      td(lastCell),
+      td(`<div class="actions">
+        <button class="btn sm primary" type="button" data-action="data-task-run" data-project="${projectId}" data-task="${task.id}" ${active ? "disabled" : runDisabled}>执行</button>
+        <button class="btn sm" type="button" data-action="data-task-edit" data-project="${projectId}" data-task="${task.id}" ${manageDisabled}>编辑</button>
+        <button class="btn sm danger" type="button" data-action="data-task-delete" data-project="${projectId}" data-task="${task.id}" ${manageDisabled}>删除</button>
+      </div>`),
+    ];
+  });
+
+  const runHeads = ["任务", "类型", "状态", "环境 / namespace", "时间", "操作"];
+  const runRows = runs.map((run) => {
+    const task = taskById[run.task_id];
+    const rollbackable = run.kind === "FORWARD" && run.status === "SUCCEEDED" && task && task.rollback_command;
+    return [
+      td(`<span class="cell-title">${esc(run.task_name || (task && task.name) || "—")}</span><div class="cell-sub">${esc(run.command || "")}</div>`),
+      td(run.kind === "ROLLBACK" ? `<span class="badge warn">回滚</span>` : `<span class="badge outline">正向执行</span>`),
+      td(`${badge(run.status)}${run.error_code ? `<div class="cell-sub mono">${esc(run.error_code)}</div>` : ""}`),
+      td(`${envLabel(run.environment)}<div class="cell-sub mono">${esc(run.namespace || "—")}</div>`),
+      td(esc(fmtTime(run.started_at || run.created_at))),
+      td(`<div class="actions">
+        <button class="btn sm" type="button" data-action="data-task-log" data-project="${projectId}" data-task="${run.task_id}" data-run="${run.id}">日志</button>
+        ${rollbackable ? `<button class="btn sm" type="button" data-action="data-task-rollback" data-project="${projectId}" data-task="${run.task_id}" data-run="${run.id}" ${runDisabled}>回滚</button>` : ""}
+      </div>`),
+    ];
+  });
+
+  return `<div class="card">
+      <div class="card-head"><div><div class="card-title">数据任务</div><div class="card-sub">在目标环境的 namespace 中以一次性 Kubernetes Job 执行命令；镜像留空时使用项目最近一次成功构建的镜像产物</div></div><div class="right"><span class="badge outline">${items.length} 个任务</span></div></div>
+      <div class="card-body">
+        ${manage ? "" : notice("warn", esc(permissionTip("data_task.manage")))}
+        ${notice("info", "任务不复存明文密钥：secret_name 引用目标 namespace 中已存在的 Secret，以 envFrom 注入执行容器；日志会做截断，请勿在命令中输出敏感信息。")}
+        ${table(taskHeads, taskRows, "还没有配置数据任务。点击「新建数据任务」编排迁移、初始化或清理命令。")}
+        <div class="form-actions">
+          <button class="btn primary" type="button" data-action="data-task-add" data-project="${projectId}" ${manageDisabled}>+ 新建数据任务</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div><div class="card-title">最近执行记录</div><div class="card-sub">最近 ${runs.length} 次执行；列表不返回内联日志，点击「日志」查看详情</div></div></div>
+      <div class="card-body">${table(runHeads, runRows, "还没有执行记录。点击任务行的「执行」创建一次一次性 Job。")}</div>
+    </div>`;
+}
+
+function openDataTaskModal(projectId, taskId = "") {
+  const entry = state.dataTasks[projectId] || {};
+  const task = ((entry.items) || []).find((item) => item.id === taskId) || {
+    name: "", description: "", environment: "", image: "", secret_name: "", command: "", rollback_command: "",
+    timeout_seconds: entry.default_timeout_seconds || 600,
+  };
+  const envs = entry.environments || [];
+  const envOptions = `<option value="">主环境${envs[0] ? `（${esc(envs[0])}）` : ""}</option>${envs.map((name) => `<option value="${esc(name)}" ${name === task.environment ? "selected" : ""}>${esc(name)}</option>`).join("")}`;
+  openModal(taskId ? "编辑数据任务" : "新建数据任务", `
+    <form id="data-task-form" data-form="data-task" data-project="${projectId}" data-task="${taskId}" class="stack-form">
+      <div class="form-grid">
+        <label class="field">任务名称<input name="name" required maxlength="64" value="${esc(task.name || "")}" placeholder="例如：数据库迁移"></label>
+        <label class="field">部署环境<select name="environment">${envOptions}</select></label>
+        <label class="field">镜像<input name="image" maxlength="512" value="${esc(task.image || "")}" placeholder="留空则使用最近一次成功构建的镜像"><span class="hint">仓库/镜像:tag 或 @digest；不能包含空白字符</span></label>
+        <label class="field">Secret 名称<input name="secret_name" maxlength="253" value="${esc(task.secret_name || "")}" placeholder="例如：db-migration-secret"><span class="hint">目标 namespace 中已存在的 Secret，以 envFrom 注入</span></label>
+        <label class="field">超时时间（秒）<input name="timeout_seconds" type="number" min="30" max="${entry.max_timeout_seconds || 3600}" value="${esc(String(task.timeout_seconds || 600))}"></label>
+      </div>
+      <label class="field">执行命令（/bin/sh -c）<textarea name="command" required maxlength="4000" rows="3" placeholder="npm run migrate">${esc(task.command || "")}</textarea></label>
+      <label class="field">回滚命令（/bin/sh -c，可选）<textarea name="rollback_command" maxlength="4000" rows="3" placeholder="npm run migrate:down">${esc(task.rollback_command || "")}</textarea></label>
+      <label class="field">描述<input name="description" maxlength="2000" value="${esc(task.description || "")}" placeholder="可选，说明任务用途"></label>
+      <p class="hint">命令仅在目标环境的 namespace 中以一次性 Job 执行；Job 禁止重试，超出超时时间后自动终止。</p>
+    </form>`, `<button class="btn" type="button" data-action="close-modal">取消</button><button class="btn primary" type="submit" form="data-task-form">${taskId ? "保存修改" : "创建任务"}</button>`);
+}
+
+async function submitDataTask(form) {
+  const projectId = form.dataset.project;
+  const taskId = form.dataset.task || "";
+  const fd = new FormData(form);
+  const body = {
+    name: String(fd.get("name") || "").trim(),
+    description: String(fd.get("description") || "").trim(),
+    environment: String(fd.get("environment") || ""),
+    image: String(fd.get("image") || "").trim(),
+    secret_name: String(fd.get("secret_name") || "").trim(),
+    command: String(fd.get("command") || "").trim(),
+    rollback_command: String(fd.get("rollback_command") || "").trim(),
+    timeout_seconds: Number(fd.get("timeout_seconds") || 0),
+  };
+  const base = `/spaces/${state.space.id}/projects/${projectId}/data-tasks`;
+  await api(taskId ? `${base}/${taskId}` : base, { method: taskId ? "PATCH" : "POST", body });
+  closeModal();
+  await loadProjectDataTasks(projectId, true);
+  renderCurrent();
+  toast(taskId ? "数据任务已更新" : "数据任务已创建", "ok");
+}
+
+function confirmDeleteDataTask(projectId, taskId) {
+  const entry = state.dataTasks[projectId];
+  const task = ((entry && entry.items) || []).find((item) => item.id === taskId);
+  if (!task) return;
+  openModal("删除数据任务", `<p>确认删除数据任务「${esc(task.name)}」？已有执行记录会一并删除，进行中的执行会阻止删除。</p>`,
+    `<button class="btn" type="button" data-action="close-modal">取消</button><button class="btn danger" type="button" data-action="data-task-delete-confirm" data-project="${projectId}" data-task="${taskId}">删除</button>`);
+}
+
+async function deleteDataTask(projectId, taskId) {
+  await api(`/spaces/${state.space.id}/projects/${projectId}/data-tasks/${taskId}`, { method: "DELETE", body: {} });
+  closeModal();
+  await loadProjectDataTasks(projectId, true);
+  renderCurrent();
+  toast("数据任务已删除", "ok");
+}
+
+async function runDataTask(projectId, taskId, button) {
+  if (button) setBusy(button, true);
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/${projectId}/data-tasks/${taskId}/run`, { method: "POST", body: {} });
+    await loadProjectDataTasks(projectId, true);
+    renderCurrent();
+    const status = data.run && data.run.status;
+    if (status === "SUCCEEDED") toast("数据任务执行成功", "ok");
+    else if (status === "FAILED") toast("数据任务执行失败，可查看日志", "err");
+    else if (status === "TIMED_OUT") toast("数据任务执行超时，可查看日志", "err");
+    else toast("数据任务已提交执行，请稍后刷新查看结果", "ok");
+  } finally {
+    if (button) setBusy(button, false);
+  }
+}
+
+function confirmRollbackDataTask(projectId, taskId, runId) {
+  const entry = state.dataTasks[projectId];
+  const task = ((entry && entry.items) || []).find((item) => item.id === taskId);
+  const run = ((entry && entry.recent_runs) || []).find((item) => item.id === runId);
+  if (!task) return;
+  openModal("回滚数据任务", `<p>确认回滚数据任务「${esc(task.name)}」？将沿用该次成功执行的镜像、环境与 namespace，在目标集群执行回滚命令：</p>
+    <pre class="code">${esc(task.rollback_command || "")}</pre>
+    ${run ? `<p class="hint">来源执行：${esc(fmtTime(run.finished_at || run.created_at))} · ${esc(run.namespace || "")}</p>` : ""}`,
+    `<button class="btn" type="button" data-action="close-modal">取消</button><button class="btn danger" type="button" data-action="data-task-rollback-confirm" data-project="${projectId}" data-task="${taskId}" data-run="${runId}">执行回滚</button>`);
+}
+
+async function rollbackDataTask(projectId, taskId, runId, button) {
+  if (button) setBusy(button, true);
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/${projectId}/data-tasks/${taskId}/runs/${runId}/rollback`, { method: "POST", body: {} });
+    closeModal();
+    await loadProjectDataTasks(projectId, true);
+    renderCurrent();
+    const status = data.run && data.run.status;
+    if (status === "SUCCEEDED") toast("回滚执行成功", "ok");
+    else if (status === "FAILED" || status === "TIMED_OUT") toast("回滚执行失败，可查看日志", "err");
+    else toast("回滚已提交执行，请稍后刷新查看结果", "ok");
+  } finally {
+    if (button) setBusy(button, false);
+  }
+}
+
+async function showDataTaskRunLog(projectId, taskId, runId) {
+  openModal("数据任务执行日志", `<div id="data-task-log-body">${notice("info", "加载执行日志…")}</div>`,
+    `<button class="btn" type="button" data-action="close-modal">关闭</button>`);
+  try {
+    const data = await api(`/spaces/${state.space.id}/projects/${projectId}/data-tasks/${taskId}/runs/${runId}`);
+    const run = data.run || {};
+    const slot = $("#data-task-log-body");
+    if (!slot) return;
+    slot.innerHTML = `<div class="meta-grid">
+        <div class="meta-item"><div class="m-label">状态</div><div class="m-value">${badge(run.status)}</div></div>
+        <div class="meta-item"><div class="m-label">类型</div><div class="m-value">${esc(run.kind === "ROLLBACK" ? "回滚" : "正向执行")}</div></div>
+        <div class="meta-item"><div class="m-label">Job</div><div class="m-value mono">${esc(run.job_name || "—")}</div></div>
+        <div class="meta-item"><div class="m-label">namespace</div><div class="m-value mono">${esc(run.namespace || "—")}</div></div>
+        <div class="meta-item"><div class="m-label">开始时间</div><div class="m-value">${esc(fmtTime(run.started_at))}</div></div>
+        <div class="meta-item"><div class="m-label">结束时间</div><div class="m-value">${esc(fmtTime(run.finished_at))}</div></div>
+      </div>
+      ${run.error_code ? notice("err", `<b>${esc(run.error_code)}</b>：${esc(run.error_detail || "")}`) : ""}
+      <div class="cell-sub mono-wrap">${esc(run.command || "")}</div>
+      <pre class="log">${esc(run.log_text || "（无日志输出）")}</pre>`;
+  } catch (err) {
+    const slot = $("#data-task-log-body");
+    if (slot) slot.innerHTML = notice("err", esc(err.message || "加载执行日志失败"));
+  }
+}
+
 // 项目设置里的 Webhook 自动构建区块：GitHub / GitLab push & tag 事件触发构建。
 function projectWebhookCard(project) {
   const provider = project.source_kind === "github" ? "github" : project.source_kind === "gitlab" ? "gitlab" : "";
@@ -2804,6 +3084,18 @@ function renderBuild(route) {
   const active = ["QUEUED", "BUILDING", "PUSHING"].includes(build.status);
   const buildArgsText = Object.entries(parseBuildArgsObject(build.build_args)).map(([key, value]) => `${key}=${value}`).join(" · ");
   const autoDeploy = data.auto_deploy;
+  const chainBadge = (artifact) => {
+    const status = artifact.attestation_status || (artifact.attestation_algorithm ? "VERIFIED" : "UNSIGNED");
+    const statusLabel = status === "VERIFIED" ? "已签名" : status === "INVALID" ? "验签失败" : "未签名";
+    const statusTone = status === "VERIFIED" ? "ok" : status === "INVALID" ? "err" : "warn";
+    const sbom = artifact.sbom_format
+      ? `<span class="badge ok">SBOM ${esc(artifact.sbom_component_count || 0)} 组件</span>`
+      : `<span class="badge warn">无 SBOM</span>`;
+    return `<div class="chain-cell">
+      <div class="chain-badges"><span class="badge ${statusTone}">${statusLabel}</span>${sbom}</div>
+      <button class="btn sm" type="button" data-action="artifact-attestation" data-build="${build.id}" data-id="${artifact.id}">查看证明</button>
+    </div>`;
+  };
   const artifactRows = artifacts.map((artifact) => [
     td(`<span class="mono">${esc(shortDigest(artifact.digest, 28))}</span>`),
     td(esc(artifact.registry || "—"), "col-optional"),
@@ -2811,6 +3103,7 @@ function renderBuild(route) {
     td(esc(artifact.dockerfile_path || "—"), "col-optional"),
     td(esc((artifact.tags || []).join(", ") || artifact.tag || "—"), "col-optional"),
     td(esc(fmtBytes(artifact.size)), "col-optional"),
+    td(chainBadge(artifact)),
   ]);
   const timelineRows = timeline.map((item) => [
     td(esc(item.from_state || "—")),
@@ -2856,7 +3149,7 @@ function renderBuild(route) {
 
       <div class="card">
         <div class="card-head"><div class="card-title">镜像产物</div><div class="right"><span class="badge outline">digest 为准</span></div></div>
-        <div class="card-body tight">${table([th("Digest"), th("Registry", "col-optional"), th("Repository", "col-optional"), th("Dockerfile", "col-optional"), th("Tags", "col-optional"), th("大小", "col-optional")], artifactRows, "暂无镜像产物。")}</div>
+        <div class="card-body tight">${table([th("Digest"), th("Registry", "col-optional"), th("Repository", "col-optional"), th("Dockerfile", "col-optional"), th("Tags", "col-optional"), th("大小", "col-optional"), th("供应链")], artifactRows, "暂无镜像产物。")}</div>
       </div>
 
       <div class="card">
@@ -2967,6 +3260,44 @@ function renderDeployment(route) {
   const statusError = statusState && statusState.error ? statusState.error : "";
   const livePods = live && live.pods && live.pods.length ? live.pods : pods;
   const clusterEvents = (live && live.events) || [];
+  const diagState = depDiagnosticsFor(dep.id);
+  const diagData = diagState && diagState.data ? diagState.data : null;
+  const diagPending = !!(diagState && diagState.pending);
+  const diagError = diagState && diagState.error ? diagState.error : "";
+  const diagTone = (value) => value === "CRITICAL" ? "err" : value === "WARNING" ? "warn" : value === "HEALTHY" ? "ok" : "muted";
+  const diagFindings = diagData && diagData.findings ? diagData.findings : [];
+  const diagFindingRows = diagFindings.map((item) => [
+    td(`<span class="badge ${diagTone(item.severity)}">${esc(item.severity || "INFO")}</span>`),
+    td(`<b>${esc(item.title || item.code || "—")}</b>${item.detail ? `<div class="hint">${esc(item.detail)}</div>` : ""}`),
+    td(esc(item.evidence || "—"), "mono"),
+    td(esc(item.suggestion || "—")),
+  ]);
+  const diagLogs = (diagData && diagData.logs) || [];
+  const diagLogsHTML = diagLogs.map((item, index) => `<details class="diag-log" ${index === 0 ? "open" : ""}>
+      <summary><span class="mono">${esc(item.pod)}</span>${item.container ? ` / ${esc(item.container)}` : ""}${item.previous ? " · 上一次容器实例" : ""}${item.error ? ` · <span class="hint">${esc(item.error)}</span>` : ""}</summary>
+      <pre class="log">${esc(item.text || item.error || "暂无日志")}</pre>
+    </details>`).join("");
+  const diagCard = `<div class="card">
+      <div class="card-head">
+        <div><div class="card-title">故障诊断</div><div class="card-sub">${diagData && diagData.generated_at ? `生成于 ${esc(fmtTime(diagData.generated_at))} · 聚合实时状态、集群事件与问题 Pod 日志` : "聚合实时状态、集群事件与问题 Pod 日志，给出排查建议"}</div></div>
+        <div class="right">
+          ${diagData ? `<span class="badge ${diagTone(diagData.overall)}">${esc(diagData.overall || "UNKNOWN")}</span>` : ""}
+          <button class="btn sm" type="button" data-action="dep-diagnostics" data-id="${dep.id}" ${can("deployment.read") ? (diagPending ? "disabled" : "") : disabledAttr(false, "deployment.read")}>${diagPending ? "诊断中…" : diagData ? "重新诊断" : "生成诊断"}</button>
+        </div>
+      </div>
+      <div class="card-body">
+        ${diagError ? notice("warn", `生成诊断失败：${esc(diagError)}。可稍后重试。`) : ""}
+        ${diagPending && !diagData ? `<p class="hint">正在读取实时状态、事件与问题 Pod 日志…</p>` : ""}
+        ${diagData ? `
+          ${notice(diagData.overall === "HEALTHY" ? "ok" : diagData.overall === "WARNING" ? "warn" : diagData.overall === "CRITICAL" ? "err" : "info", esc(diagData.summary || "—"))}
+          ${diagData.dry_run ? notice("info", "dry-run 模式未访问集群，仅基于部署记录给出诊断。") : ""}
+          ${diagData.live_error ? notice("warn", `读取实时状态失败：${esc(diagData.live_error)}`) : ""}
+          <div class="card-sub" style="margin:12px 0 6px">诊断结论</div>
+          ${table([th("级别"), th("结论"), th("证据"), th("建议")], diagFindingRows, "未发现异常项。")}
+          ${diagLogsHTML ? `<div class="card-sub" style="margin:14px 0 6px">问题 Pod 日志（最多 2 个 Pod / 2 个容器，最近 100 行）</div>${diagLogsHTML}` : ""}
+        ` : (!diagPending && !diagError ? `<p class="hint">点击「生成诊断」查看 Pod 容器状态、集群告警事件与日志摘要；部署失败时会自动生成。</p>` : "")}
+      </div>
+    </div>`;
   const podLog = state.podLog && state.podLog.deploymentId === dep.id ? state.podLog : null;
   const podLogButtons = (pod) => {
     const buttons = (pod.containers || []).map((c) => `<button class="btn sm" type="button" data-action="pod-logs" data-id="${dep.id}" data-pod="${esc(pod.name)}" data-container="${esc(c.name)}">日志 · ${esc(c.name)}</button>`);
@@ -3055,6 +3386,8 @@ function renderDeployment(route) {
         </div>
         <div class="card-body">${statusNotice}${liveNotFound}${replicas}</div>
       </div>
+
+      ${diagCard}
 
       <div class="card">
         <div class="card-head"><div><div class="card-title">Pod 与日志</div><div class="card-sub">readiness 未通过会阻塞 rollout；逐个 Pod 可查看当前与上次崩溃日志</div></div></div>
@@ -8646,6 +8979,7 @@ async function refreshCurrent() {
       if (current.tab === "settings" && can("project.read")) await loadProjectWebhook(current.id, true).catch(() => {});
       if (current.tab === "settings" && can("project.read")) await loadProjectEnvironments(current.id, true).catch(() => {});
       if (can("project.read")) await loadProjectPreviews(current.id, true).catch(() => {});
+      if (current.tab === "data_tasks" && can("data_task.read")) await loadProjectDataTasks(current.id, true).catch(() => {});
       if (can("deployment.read")) await loadProjectApprovals(current.id, true).catch(() => {});
     } else if (current.name === "builds") {
       await loadAllBuilds(true);
@@ -8748,6 +9082,14 @@ async function handleAction(action, element) {
     case "auto-deploy-rule-delete": confirmDeleteAutoDeployRule(element.dataset.project, element.dataset.rule); break;
     case "auto-deploy-rule-delete-confirm": await deleteAutoDeployRule(element.dataset.project, element.dataset.rule); break;
     case "auto-deploy-rule-preview": openAutoDeployRulePreviewModal(element.dataset.project); break;
+    case "data-task-add": openDataTaskModal(element.dataset.project); break;
+    case "data-task-edit": openDataTaskModal(element.dataset.project, element.dataset.task); break;
+    case "data-task-delete": confirmDeleteDataTask(element.dataset.project, element.dataset.task); break;
+    case "data-task-delete-confirm": await deleteDataTask(element.dataset.project, element.dataset.task); break;
+    case "data-task-run": await runDataTask(element.dataset.project, element.dataset.task, element); break;
+    case "data-task-rollback": confirmRollbackDataTask(element.dataset.project, element.dataset.task, element.dataset.run); break;
+    case "data-task-rollback-confirm": await rollbackDataTask(element.dataset.project, element.dataset.task, element.dataset.run, element); break;
+    case "data-task-log": await showDataTaskRunLog(element.dataset.project, element.dataset.task, element.dataset.run); break;
     case "env-move-up": envMove(element.dataset.project, Number(element.dataset.index), -1); break;
     case "env-move-down": envMove(element.dataset.project, Number(element.dataset.index), 1); break;
     case "project-detect": await detectProject(element); break;
@@ -8814,7 +9156,9 @@ async function handleAction(action, element) {
       if (location.hash.startsWith("#/reset-password/")) history.replaceState(null, "", "#/overview");
       showLogin();
       break;
+    case "artifact-attestation": await showArtifactAttestation(element.dataset.build, element.dataset.id); break;
     case "dep-status": await refreshDeploymentStatus(element.dataset.id); break;
+    case "dep-diagnostics": await loadDeploymentDiagnostics(element.dataset.id, true).catch(() => {}); break;
     case "pod-logs": await showPodLogs(element.dataset.id, element.dataset.pod, element.dataset.container, element.dataset.previous === "1"); break;
     case "pod-logs-close": state.podLog = null; renderCurrent(); break;
     case "do-retry": await applyRetry(element.dataset.id); break;
@@ -8925,6 +9269,7 @@ async function onSubmit(event) {
     else if (kind === "project-environments") await submitProjectEnvironments(form);
     else if (kind === "auto-deploy-rule") await submitAutoDeployRule(form);
     else if (kind === "auto-deploy-rule-preview") await submitAutoDeployRulePreview(form);
+    else if (kind === "data-task") await submitDataTask(form);
     else if (kind === "change-password") await submitChangePassword(form);
     else if (kind === "credential") await submitCredential(form);
     else if (kind === "credential-rotate") await submitCredentialRotate(form);
@@ -9539,6 +9884,7 @@ async function logout() {
   state.buildData = null;
   state.deployment = null;
   state.depStatus = null;
+  state.depDiagnostics = null;
   state.podLog = null;
   showLogin();
   if (location.hash !== "#/overview") history.replaceState(null, "", "#/overview");

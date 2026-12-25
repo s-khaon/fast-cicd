@@ -47,6 +47,11 @@ type FakeCluster struct {
 	// Live 是 ReadLive 返回的线上部署快照；ReadLiveErr 用于模拟集群读取失败。
 	Live        appspec.LiveState
 	ReadLiveErr error
+
+	// 数据任务 Job：记录调用参数，JobResult/JobErr 可配置为失败或超时场景。
+	JobCalls  []JobInput
+	JobResult JobResult
+	JobErr    error
 }
 
 // FakeRollout 是一次脚本化 rollout 结果。
@@ -202,4 +207,31 @@ func (f *FakeCluster) PodLogs(_ context.Context, namespace, pod, container strin
 		return f.PodLogsText, nil
 	}
 	return f.LogsText, nil
+}
+
+func (f *FakeCluster) RunJob(_ context.Context, _ string, in JobInput) (JobResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.JobCalls = append(f.JobCalls, in)
+	if f.JobErr != nil {
+		res := f.JobResult
+		if res.JobName == "" {
+			res.JobName = in.Name
+		}
+		if res.Logs == "" {
+			res.Logs = f.LogsText
+		}
+		return res, f.JobErr
+	}
+	res := f.JobResult
+	if res.JobName == "" {
+		res.JobName = in.Name
+	}
+	if res.Status == "" {
+		res.Status = JobStatusSucceeded
+	}
+	if res.Logs == "" {
+		res.Logs = f.LogsText
+	}
+	return res, nil
 }

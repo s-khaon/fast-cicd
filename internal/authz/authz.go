@@ -60,6 +60,10 @@ const (
 	DeploymentRollback = "deployment.rollback"
 	DeploymentApprove  = "deployment.approve"
 
+	DataTaskRead   = "data_task.read"
+	DataTaskRun    = "data_task.run"
+	DataTaskManage = "data_task.manage"
+
 	RunnerRead   = "runner.read"
 	RunnerManage = "runner.manage"
 
@@ -140,6 +144,11 @@ var Catalog = []Group{
 		{DeploymentRollback, "回滚部署", ""},
 		{DeploymentApprove, "审批晋级", "审批环境晋级/受保护环境部署请求，不能审批自己发起的请求"},
 	}},
+	{Key: "data_task", Label: "数据任务", Permissions: []PermissionDef{
+		{DataTaskRead, "查看数据任务", "查看数据任务配置与执行记录日志"},
+		{DataTaskRun, "执行数据任务", "在目标 namespace 执行数据任务与回滚"},
+		{DataTaskManage, "管理数据任务", "创建、修改、删除数据任务配置"},
+	}},
 	{Key: "runner", Label: "Runner", Permissions: []PermissionDef{
 		{RunnerRead, "查看 runner", ""},
 		{RunnerManage, "管理 runner", ""},
@@ -208,6 +217,7 @@ func SystemPermissions(name string) []string {
 			ProjectRead, ProjectCreate, ProjectUpdate, ProjectDelete, ProjectBuild,
 			BuildRead, BuildTrigger, BuildCancel,
 			DeploymentRead, DeploymentCreate, DeploymentConfirm, DeploymentRollback, DeploymentApprove,
+			DataTaskRead, DataTaskRun, DataTaskManage,
 			RunnerRead, RunnerManage, AuditRead,
 			NotificationRead, NotificationManage,
 		})
@@ -219,12 +229,13 @@ func SystemPermissions(name string) []string {
 			ProjectRead, ProjectCreate, ProjectUpdate, ProjectBuild,
 			BuildRead, BuildTrigger, BuildCancel,
 			DeploymentRead, DeploymentCreate, DeploymentConfirm, DeploymentRollback,
+			DataTaskRead, DataTaskRun,
 			NotificationRead,
 		})
 	case model.RoleViewer:
 		return Normalize([]string{
 			SpaceRead, MemberRead, RoleRead, CredentialRead,
-			TargetRead, ProjectRead, BuildRead, DeploymentRead, RunnerRead, AuditRead, NotificationRead,
+			TargetRead, ProjectRead, BuildRead, DeploymentRead, DataTaskRead, RunnerRead, AuditRead, NotificationRead,
 		})
 	default:
 		return nil

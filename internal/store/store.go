@@ -54,6 +54,9 @@ var (
 
 	// 自助找回密码令牌无效/过期/已使用。
 	ErrPasswordResetInvalid = errors.New("重置令牌无效、已过期或已使用")
+
+	// 数据任务：同一任务同时只允许一个 QUEUED/RUNNING 的执行。
+	ErrDataTaskInProgress = errors.New("数据任务已有进行中的执行")
 )
 
 // PurgeStats 描述一次保留期清理的范围与实际删除行数。
@@ -252,6 +255,7 @@ type Store interface {
 	AppendBuildLogs(ctx context.Context, buildID uuid.UUID, lines []string) error
 	ListBuildLogs(ctx context.Context, buildID uuid.UUID, afterID int64, limit int) ([]model.BuildLog, error)
 	InsertImageArtifact(ctx context.Context, a model.ImageArtifact) (model.ImageArtifact, error)
+	UpdateImageArtifactAttestation(ctx context.Context, a model.ImageArtifact) (model.ImageArtifact, error)
 	ListArtifactsByBuild(ctx context.Context, buildID uuid.UUID) ([]model.ImageArtifact, error)
 	GetImageArtifact(ctx context.Context, artifactID uuid.UUID) (model.ImageArtifact, error)
 	ListProjectImages(ctx context.Context, projectID uuid.UUID) ([]model.ProjectImage, error)
@@ -312,4 +316,18 @@ type Store interface {
 	ConfirmSystemUpgrade(ctx context.Context, id uuid.UUID, planHash, jobName, backupRef string, acknowledged bool, approvedBy uuid.UUID) (model.SystemUpgrade, error)
 	TransitionSystemUpgrade(ctx context.Context, id uuid.UUID, from, to, phase, errorCode, errorDetail string, started, finished bool) (model.SystemUpgrade, error)
 	AbortSystemUpgrade(ctx context.Context, id uuid.UUID) (model.SystemUpgrade, error)
+
+	// 数据任务：项目级一次性任务配置与执行记录。
+	ListDataTasks(ctx context.Context, spaceID, projectID uuid.UUID) ([]model.DataTask, error)
+	GetDataTask(ctx context.Context, spaceID, projectID, taskID uuid.UUID) (model.DataTask, error)
+	CreateDataTask(ctx context.Context, task model.DataTask) (model.DataTask, error)
+	UpdateDataTask(ctx context.Context, task model.DataTask) (model.DataTask, error)
+	// DeleteDataTask 删除任务配置；存在 QUEUED/RUNNING 的执行时返回 ErrDataTaskInProgress。
+	DeleteDataTask(ctx context.Context, spaceID, projectID, taskID uuid.UUID) error
+	// ListDataTaskRuns 返回项目最近执行记录（taskID 非空时仅该任务），按创建时间倒序。
+	ListDataTaskRuns(ctx context.Context, spaceID, projectID uuid.UUID, taskID *uuid.UUID, limit int) ([]model.DataTaskRun, error)
+	GetDataTaskRun(ctx context.Context, spaceID, projectID, taskID, runID uuid.UUID) (model.DataTaskRun, error)
+	// CreateDataTaskRun 创建执行记录；同一任务存在活动执行时返回 ErrDataTaskInProgress。
+	CreateDataTaskRun(ctx context.Context, run model.DataTaskRun) (model.DataTaskRun, error)
+	UpdateDataTaskRun(ctx context.Context, runID uuid.UUID, status, errorCode, errorDetail, logText string, started, finished bool) (model.DataTaskRun, error)
 }

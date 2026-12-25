@@ -453,12 +453,14 @@ func (s *Server) handleRunnerHeartbeat(w http.ResponseWriter, r *http.Request) {
 }
 
 type runnerArtifact struct {
-	Digest         string   `json:"digest"`
-	Size           int64    `json:"size"`
-	Tags           []string `json:"tags"`
-	Registry       string   `json:"registry"`
-	Repository     string   `json:"repository"`
-	DockerfilePath string   `json:"dockerfile_path"`
+	Digest         string          `json:"digest"`
+	Size           int64           `json:"size"`
+	Tags           []string        `json:"tags"`
+	Registry       string          `json:"registry"`
+	Repository     string          `json:"repository"`
+	DockerfilePath string          `json:"dockerfile_path"`
+	SBOMFormat     string          `json:"sbom_format,omitempty"`
+	SBOM           json.RawMessage `json:"sbom,omitempty"`
 }
 
 type runnerResult struct {
@@ -471,6 +473,8 @@ type runnerResult struct {
 	Tags        []string         `json:"tags"`
 	Registry    string           `json:"registry"`
 	Repository  string           `json:"repository"`
+	SBOMFormat  string           `json:"sbom_format,omitempty"`
+	SBOM        json.RawMessage  `json:"sbom,omitempty"`
 	Artifacts   []runnerArtifact `json:"artifacts,omitempty"`
 }
 
@@ -539,6 +543,8 @@ func (s *Server) handleRunnerResult(w http.ResponseWriter, r *http.Request) {
 				Tags:       req.Tags,
 				Registry:   req.Registry,
 				Repository: req.Repository,
+				SBOMFormat: req.SBOMFormat,
+				SBOM:       req.SBOM,
 			}}
 		}
 		var cfg model.BuildConfig
@@ -574,20 +580,39 @@ func (s *Server) handleRunnerResult(w http.ResponseWriter, r *http.Request) {
 			} else {
 				dockerfilePath = ""
 			}
+			sbomJSON, sbomFormat, sbomDigest, sbomCount, err := validateArtifactSBOM(item.SBOMFormat, item.SBOM)
+			if err != nil {
+				writeError(w, r, http.StatusBadRequest, CodeValidation, "SBOM 校验失败："+err.Error())
+				return
+			}
 			pending = append(pending, model.ImageArtifact{
-				BuildID:        build.ID,
-				Registry:       registry,
-				Repository:     repository,
-				Tag:            item.Tags[0],
-				Tags:           item.Tags,
-				DockerfilePath: dockerfilePath,
-				Digest:         item.Digest,
-				Size:           item.Size,
+				BuildID:            build.ID,
+				Registry:           registry,
+				Repository:         repository,
+				Tag:                item.Tags[0],
+				Tags:               item.Tags,
+				DockerfilePath:     dockerfilePath,
+				Digest:             item.Digest,
+				Size:               item.Size,
+				SBOMFormat:         sbomFormat,
+				SBOMDigest:         sbomDigest,
+				SBOMJSON:           json.RawMessage(sbomJSON),
+				SBOMComponentCount: sbomCount,
 			})
 		}
 		artifacts := make([]model.ImageArtifact, 0, len(pending))
 		for _, artifact := range pending {
 			out, err := s.store.InsertImageArtifact(r.Context(), artifact)
+			if err != nil {
+				s.writeStoreError(w, r, err)
+				return
+			}
+			if err := s.signArtifactAttestation(&out, build, s.now()); err != nil {
+				s.log.Error("sign artifact attestation failed", "build_id", build.ID, "artifact_id", out.ID, "error", err)
+				writeError(w, r, http.StatusInternalServerError, CodeInternal, "生成产物签名失败")
+				return
+			}
+			out, err = s.store.UpdateImageArtifactAttestation(r.Context(), out)
 			if err != nil {
 				s.writeStoreError(w, r, err)
 				return

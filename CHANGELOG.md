@@ -7,9 +7,12 @@
 
 ### Added
 
+- **数据任务编排与回滚（v1.6）**：新增项目级数据任务 CRUD 与执行/回滚 API（`data_task.read` / `data_task.run` / `data_task.manage` 权限，迁移为系统角色补齐默认授权），命令在目标环境 namespace 中以一次性 Kubernetes Job 执行：禁止重试（`backoffLimit: 0`）、超时终止（`activeDeadlineSeconds`）、`/bin/sh -c` 执行、`secret_name` 以 envFrom 引用已有 Secret、镜像留空复用最近一次成功构建产物、执行日志最多保留 64 KiB；支持对成功正向执行使用 `rollback_command` 回滚并沿用来源执行的镜像/环境/namespace，同一任务并发执行与删除互斥（`409 DATA_TASK_IN_PROGRESS`），审计 `data_task.create/update/delete/run.start/run.finish`。控制台项目页新增「数据任务」标签页，支持配置、执行、回滚与日志查看。target 的 ServiceAccount 需额外具备 `batch/jobs` 的 create/get/delete 与 `pods` 的 list、`pods/log` 的 get。新增迁移 `0034_data_tasks.sql`。
 - **集群 API Server 按进程覆盖连接地址**：新增 `FAST_CICD_KUBE_SERVER_OVERRIDES`（逗号分隔 `from=to`），只在当前进程构造集群连接时替换 API Server 主机名，不改写数据库中的凭证与目标地址，便于本地与线上通过不同网络路径访问同一套数据；控制面启动日志输出生效映射，K8s 目标页在覆盖生效时展示「当前实际连接」地址。
 - **项目级自动发布规则**：支持按分支/Tag 类型、通配符/精确/正则模式、优先级匹配构建 ref，并选择目标部署环境；新增规则 CRUD 与「测试匹配」API、项目设置配置界面、审计事件，命中的 ref 可放行 Webhook 精确白名单以触发构建，构建记录保存 `ref_kind` 以区分同名分支与 Tag。
 - **PR 审批门禁与预览环境增强**：预览支持环境变量注入、副本数与 CPU/内存覆盖、到期前 30 分钟提醒及手动续期；项目可配置启用 PR 审批门禁与必需审批人数，按 GitHub/GitLab 有效审批数与预览状态写入 `fast-cicd/preview` 提交状态，审批事件自动刷新并支持手动刷新，配合代码平台分支保护阻断未达标合并。新增迁移 `0032_pr_preview_gate_and_enhancements.sql`。
+- **故障诊断与可观测性**：新增 `GET /api/v1/deployments/{did}/diagnostics`，聚合部署记录、集群实时状态、namespace 事件与问题 Pod 日志（含上一次崩溃实例），输出总体结论、根因诊断项与排查建议；部署详情新增诊断卡片并在部署失败时自动生成；`/metrics` 新增 `fast_cicd_deployment_diagnostics_total{overall}`。
+- **供应链安全（SBOM 与产物证明）**：Runner 从构建上下文依赖清单生成 CycloneDX 1.5 SBOM 并随构建结果上报，控制面校验格式/大小/组件数并计算摘要；每个镜像产物写入 Ed25519 签名证明（绑定 digest、tag、提交、SBOM 摘要等），构建详情展示签名状态与 SBOM 组件数并可查看证明弹窗；新增产物证明接口与公开验签公钥接口，支持篡改检测。新增迁移 `0033_supply_chain_security.sql`。
 
 ## [0.1.40] - 2026-12-26
 

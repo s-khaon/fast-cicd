@@ -33,7 +33,35 @@ const (
 	ErrNoPreviousRevision  = "NO_PREVIOUS_REVISION"
 	ErrPVCNotFound         = "PVC_NOT_FOUND"
 	ErrPVCNotBound         = "PVC_NOT_BOUND"
+	ErrJobFailed           = "JOB_FAILED"
+	ErrJobCreateFailed     = "JOB_CREATE_FAILED"
+	ErrJobTimeout          = "JOB_TIMEOUT"
 )
+
+// 数据任务 Job 的终态。
+const (
+	JobStatusSucceeded = "SUCCEEDED"
+	JobStatusFailed    = "FAILED"
+	JobStatusTimedOut  = "TIMED_OUT"
+)
+
+// JobInput 是一次性数据任务 Job 的运行参数。
+type JobInput struct {
+	Name             string
+	Image            string
+	Command          string
+	SecretName       string
+	ImagePullSecrets string
+	Timeout          time.Duration
+}
+
+// JobResult 是 Job 执行完成后的结果与日志。
+type JobResult struct {
+	JobName string `json:"job_name"`
+	Status  string `json:"status"`
+	Message string `json:"message,omitempty"`
+	Logs    string `json:"logs,omitempty"`
+}
 
 // Error 是可分类的部署执行错误。
 type Error struct {
@@ -190,4 +218,6 @@ type Cluster interface {
 	ReadLive(ctx context.Context, namespace, appName string) (appspec.LiveState, error)
 	// PodLogs 读取单个 Pod（可选容器）的日志，供部署详情逐个 Pod 查看。
 	PodLogs(ctx context.Context, namespace, pod, container string, previous bool, tail int64) (string, error)
+	// RunJob 在目标 namespace 创建并等待一次性 Job 完成，收集 Pod 日志后清理 Job。
+	RunJob(ctx context.Context, namespace string, in JobInput) (JobResult, error)
 }

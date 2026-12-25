@@ -2737,22 +2737,75 @@ func (p *Postgres) ListBuildLogs(ctx context.Context, buildID uuid.UUID, afterID
 	return out, rows.Err()
 }
 
+const imageArtifactColumns = `id, build_id, registry, repository, tag, tags, dockerfile_path, digest, size,
+	sbom_format, sbom_digest, sbom_json, sbom_component_count,
+	attestation_payload, attestation_signature, attestation_key_id, attestation_algorithm, signed_at, created_at`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanImageArtifact(row rowScanner) (model.ImageArtifact, error) {
+	var a model.ImageArtifact
+	var sbom, payload []byte
+	err := row.Scan(&a.ID, &a.BuildID, &a.Registry, &a.Repository, &a.Tag, &a.Tags, &a.DockerfilePath, &a.Digest, &a.Size,
+		&a.SBOMFormat, &a.SBOMDigest, &sbom, &a.SBOMComponentCount,
+		&payload, &a.AttestationSignature, &a.AttestationKeyID, &a.AttestationAlgorithm, &a.SignedAt, &a.CreatedAt)
+	if len(sbom) > 0 {
+		a.SBOMJSON = sbom
+	}
+	if len(payload) > 0 {
+		a.AttestationPayload = payload
+	}
+	return a, mapErr(err)
+}
+
+func nullableJSON(raw json.RawMessage) any {
+	if len(raw) == 0 {
+		return nil
+	}
+	return []byte(raw)
+}
+
 func (p *Postgres) InsertImageArtifact(ctx context.Context, a model.ImageArtifact) (model.ImageArtifact, error) {
 	if len(a.Tags) == 0 && a.Tag != "" {
 		a.Tags = []string{a.Tag}
 	}
+	var created time.Time
 	err := p.pool.QueryRow(ctx, `
-		INSERT INTO image_artifact (build_id, registry, repository, tag, tags, dockerfile_path, digest, size)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+		INSERT INTO image_artifact (build_id, registry, repository, tag, tags, dockerfile_path, digest, size,
+			sbom_format, sbom_digest, sbom_json, sbom_component_count)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 		RETURNING id, created_at`,
-		a.BuildID, a.Registry, a.Repository, a.Tag, a.Tags, a.DockerfilePath, a.Digest, a.Size).
-		Scan(&a.ID, &a.CreatedAt)
+		a.BuildID, a.Registry, a.Repository, a.Tag, a.Tags, a.DockerfilePath, a.Digest, a.Size,
+		a.SBOMFormat, a.SBOMDigest, nullableJSON(a.SBOMJSON), a.SBOMComponentCount).
+		Scan(&a.ID, &created)
+	a.CreatedAt = created
 	return a, mapErr(err)
 }
 
+// UpdateImageArtifactAttestation 持久化平台签名证明与最新 SBOM 元数据。
+func (p *Postgres) UpdateImageArtifactAttestation(ctx context.Context, a model.ImageArtifact) (model.ImageArtifact, error) {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE image_artifact SET
+			sbom_format=$2, sbom_digest=$3, sbom_json=$4, sbom_component_count=$5,
+			attestation_payload=$6, attestation_signature=$7, attestation_key_id=$8,
+			attestation_algorithm=$9, signed_at=$10
+		WHERE id=$1`,
+		a.ID, a.SBOMFormat, a.SBOMDigest, nullableJSON(a.SBOMJSON), a.SBOMComponentCount,
+		nullableJSON(a.AttestationPayload), a.AttestationSignature, a.AttestationKeyID,
+		a.AttestationAlgorithm, a.SignedAt)
+	if err != nil {
+		return model.ImageArtifact{}, mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return model.ImageArtifact{}, store.ErrNotFound
+	}
+	return a, nil
+}
+
 func (p *Postgres) ListArtifactsByBuild(ctx context.Context, buildID uuid.UUID) ([]model.ImageArtifact, error) {
-	rows, err := p.pool.Query(ctx, `
-		SELECT id, build_id, registry, repository, tag, tags, dockerfile_path, digest, size, created_at
+	rows, err := p.pool.Query(ctx, `SELECT `+imageArtifactColumns+`
 		FROM image_artifact WHERE build_id=$1 ORDER BY created_at DESC`, buildID)
 	if err != nil {
 		return nil, mapErr(err)
@@ -2760,8 +2813,8 @@ func (p *Postgres) ListArtifactsByBuild(ctx context.Context, buildID uuid.UUID) 
 	defer rows.Close()
 	out := []model.ImageArtifact{}
 	for rows.Next() {
-		var a model.ImageArtifact
-		if err := rows.Scan(&a.ID, &a.BuildID, &a.Registry, &a.Repository, &a.Tag, &a.Tags, &a.DockerfilePath, &a.Digest, &a.Size, &a.CreatedAt); err != nil {
+		a, err := scanImageArtifact(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, a)
@@ -2773,7 +2826,10 @@ func (p *Postgres) ListArtifactsByBuild(ctx context.Context, buildID uuid.UUID) 
 func (p *Postgres) ListProjectImages(ctx context.Context, projectID uuid.UUID) ([]model.ProjectImage, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT DISTINCT ON (a.repository, a.dockerfile_path)
-			a.id, a.build_id, a.registry, a.repository, a.tag, a.tags, a.dockerfile_path, a.digest, a.size, a.created_at,
+			a.id, a.build_id, a.registry, a.repository, a.tag, a.tags, a.dockerfile_path, a.digest, a.size,
+			a.sbom_format, a.sbom_digest, a.sbom_json, a.sbom_component_count,
+			a.attestation_payload, a.attestation_signature, a.attestation_key_id, a.attestation_algorithm,
+			a.signed_at, a.created_at,
 			b.commit_sha, b.ref, b.created_at
 		FROM image_artifact a
 		JOIN build b ON b.id = a.build_id
@@ -2786,10 +2842,20 @@ func (p *Postgres) ListProjectImages(ctx context.Context, projectID uuid.UUID) (
 	out := []model.ProjectImage{}
 	for rows.Next() {
 		var img model.ProjectImage
+		var sbom, payload []byte
 		if err := rows.Scan(&img.ID, &img.BuildID, &img.Registry, &img.Repository, &img.Tag, &img.Tags,
-			&img.DockerfilePath, &img.Digest, &img.Size, &img.CreatedAt,
+			&img.DockerfilePath, &img.Digest, &img.Size,
+			&img.SBOMFormat, &img.SBOMDigest, &sbom, &img.SBOMComponentCount,
+			&payload, &img.AttestationSignature, &img.AttestationKeyID, &img.AttestationAlgorithm,
+			&img.SignedAt, &img.CreatedAt,
 			&img.CommitSHA, &img.Ref, &img.BuildCreatedAt); err != nil {
 			return nil, err
+		}
+		if len(sbom) > 0 {
+			img.SBOMJSON = sbom
+		}
+		if len(payload) > 0 {
+			img.AttestationPayload = payload
 		}
 		out = append(out, img)
 	}
@@ -2994,12 +3060,8 @@ func (p *Postgres) ListPlanHosts(ctx context.Context, spaceID, targetID uuid.UUI
 }
 
 func (p *Postgres) GetImageArtifact(ctx context.Context, artifactID uuid.UUID) (model.ImageArtifact, error) {
-	var a model.ImageArtifact
-	err := p.pool.QueryRow(ctx, `
-		SELECT id, build_id, registry, repository, tag, tags, dockerfile_path, digest, size, created_at
-		FROM image_artifact WHERE id=$1`, artifactID).
-		Scan(&a.ID, &a.BuildID, &a.Registry, &a.Repository, &a.Tag, &a.Tags, &a.DockerfilePath, &a.Digest, &a.Size, &a.CreatedAt)
-	return a, mapErr(err)
+	row := p.pool.QueryRow(ctx, `SELECT `+imageArtifactColumns+` FROM image_artifact WHERE id=$1`, artifactID)
+	return scanImageArtifact(row)
 }
 
 func (p *Postgres) LatestSucceededBuild(ctx context.Context, projectID uuid.UUID) (model.Build, error) {

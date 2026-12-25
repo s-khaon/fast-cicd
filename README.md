@@ -25,15 +25,16 @@ fast-cicd 把这条链路收进一个自托管平台：**平台不安装/不升�
 |---|---|
 | 接入 | GitHub（PAT / App）、自建 GitLab（PAT）、SSH 服务器路径；分支与 Dockerfile 在线校验；只读快照流式转发，源码不落控制面磁盘 |
 | 触发 | 手动构建；GitHub / 自建 GitLab Webhook push/tag 自动触发构建，精确分支/tag 白名单；项目级自动发布规则（分支/Tag、通配符/精确/正则、优先级、目标环境）；GitHub HMAC-SHA256 签名与 GitLab Token 校验，事件幂等去重 |
-| 构建 | rootless BuildKit Runner（pull 模型），无 `docker.sock`、无 `privileged`/`hostPath`；构建参数与 `--secret`；代理与镜像源；Harbor digest 回读；SSE 日志与失败分类；幂等构建 |
+| 构建 | rootless BuildKit Runner（pull 模型），无 `docker.sock`、无 `privileged`/`hostPath`；构建参数与 `--secret`；代理与镜像源；Harbor digest 回读；SSE 日志与失败分类；幂等构建；构建上下文依赖清单生成 CycloneDX SBOM、产物 Ed25519 证明与验签 |
 | AI AppSpec | 从 Dockerfile、已有 K8s 清单、`.env.example` 抽取证据（文件 + 行号）；固定 Schema；逐字段置信度；内置规则 Provider 离线可用，可接 OpenAI 兼容网关 |
 | 确认闸门 | 语义校验拦截端口、digest、privileged、hostPath、hostNetwork、Ingress host 冲突；确定性渲染；清单预览与 diff；不可变 DeployPlan（默认 30 分钟过期） |
-| 部署 | 预检（namespace/RBAC、ResourceQuota、host 冲突、仓库可达、imagePullSecret）→ server-side apply → rollout/readiness；Pod 状态与日志；revision 与部署详情 |
+| 部署 | 预检（namespace/RBAC、ResourceQuota、host 冲突、仓库可达、imagePullSecret）→ server-side apply → rollout/readiness；Pod 状态与日志；revision、部署详情与故障诊断（实时状态/事件/日志聚合、根因与排查建议） |
 | 环境晋级 | 项目可配置多个有序部署环境（各绑定 target/namespace）；向导选择环境；成功部署一键晋级到下一环境，可 opt-in 自动晋级；按环境可配置审批开关、人数（1-5 人）与有效期（5-10080 分钟，默认 24h，默认关闭，发起人不可审批自己的请求）；审批请求/通过/拒绝/过期/催办推送通知、人工催办与过期前自动提醒；复用镜像 digest 重新生成目标环境 spec/plan 并部署，不重新构建 |
 | 回滚 | 失败自动回滚（CrashLoop、readiness/rollout 超时）；手动回滚重新渲染上一成功 revision 并 apply，**不重新构建**、不依赖 `kubectl rollout undo` |
+| 数据任务 | 与工作负载发布解耦的项目级一次性运维/数据任务：显式镜像或复用最近成功构建产物、环境/Secret/超时配置、目标 namespace 一次性 Job 执行（禁止重试、超时终止）与日志查看；对成功正向执行按回滚命令回滚，同一任务并发互斥；需 target SA 具备 `batch/jobs` create/get/delete 与 `pods` list、`pods/log` get |
 | 平台 | 空间与三角色、AES-256-GCM 凭证加密、kubeconfig/SA token 权限自检、append-only 审计、Helm chart 与 kustomize 离线清单；修改密码后旧会话失效；自助找回密码（SMTP 一次性令牌）；平台管理员用户治理（重置密码/禁用启用）；Runner 注册/心跳/排空管理、单 Runner 独立 Token 签发/轮换/吊销（兼容共享 Token）；多副本共享登录锁定与限流；target 配额与 LimitRange 展示、部署向导/预检配额告警；跨集群凭证引用关系展示与撤销保护 |
 
-**MVP 不做**：数据迁移与回滚、其他 K8s 发行版的官方支持、SSO、计费、break-glass、双人审批、Tag 规则引擎、自动晋级审批、集群安装与升级。顺序见 [ROADMAP.md](ROADMAP.md)。
+**MVP 不做**：与发布耦合的自动数据迁移与回滚、其他 K8s 发行版的官方支持、SSO、计费、break-glass、双人审批、Tag 规则引擎、自动晋级审批、集群安装与升级。顺序见 [ROADMAP.md](ROADMAP.md)。
 
 ## 15 分钟演示
 
@@ -305,7 +306,7 @@ helm upgrade fast-cicd deploy/helm/fast-cicd \
 ### 部署与回滚
 
 1. 确认 AppSpec 生成 DeployPlan 后，「部署当前 DeployPlan」按钮变为可用；同一个 plan 只能使用一次。
-2. 点击部署：控制面按 `QUEUED → DEPLOYING → SUCCEEDED/FAILED/ROLLED_BACK` 推进，依次执行预检、确保 imagePullSecret、server-side apply、等待 rollout/readiness，并展示 Pod 状态、事件与 Pod 日志。
+2. 点击部署：控制面按 `QUEUED → DEPLOYING → SUCCEEDED/FAILED/ROLLED_BACK` 推进，依次执行预检、确保 imagePullSecret、server-side apply、等待 rollout/readiness，并展示 Pod 状态、事件与 Pod 日志；部署详情页可生成故障诊断，聚合实时状态、告警事件与问题 Pod 日志并给出排查建议。
 3. 成功后显示 Ingress 访问地址（`https://<host><path>`）；失败时展示稳定错误码与可操作提示。
 4. 部署历史按 revision 列出；`GET /deployments/{did}/manifest` 可取原始渲染清单。
 5. 回滚：`POST /deployments/{did}/rollback`（`{"apply": false}` 只返回新 plan 预览，`{"apply": true}` 直接执行）。回滚取上一成功 revision 的 AppSpec 与历史 digest 重新渲染并 apply，生成新 revision，**不重新构建**。
@@ -370,6 +371,8 @@ cluster-admin、具备节点权限或 namespace 写权限的凭证会被拒绝�
 | GET | `/api/v1/spaces/{sid}/projects/{pid}/refs` | member |
 | POST | `/api/v1/spaces/{sid}/projects/{pid}/builds` | member |
 | GET | `/api/v1/builds/{bid}` | viewer |
+| GET | `/api/v1/builds/{bid}/artifacts/{aid}/attestation`（证明与 SBOM） | viewer |
+| GET | `/api/v1/supply-chain/public-key`（产物验签公钥，公开） | 公开 |
 | GET | `/api/v1/builds/{bid}/logs`（SSE） | viewer |
 | POST | `/api/v1/builds/{bid}/cancel` | member |
 | POST | `/api/v1/spaces/{sid}/projects/{pid}/specs/generate` | member |
@@ -380,6 +383,8 @@ cluster-admin、具备节点权限或 namespace 写权限的凭证会被拒绝�
 | GET | `/api/v1/plans/{plan_hash}/manifest` | viewer |
 | POST | `/api/v1/plans/{plan_hash}/deploy` | member |
 | GET | `/api/v1/deployments/{did}` | viewer |
+| GET | `/api/v1/deployments/{did}/status`（实时状态/Pod/事件） | viewer |
+| GET | `/api/v1/deployments/{did}/diagnostics`（故障诊断） | viewer |
 | GET | `/api/v1/deployments/{did}/logs`（SSE） | viewer |
 | GET | `/api/v1/deployments/{did}/manifest` | viewer |
 | POST | `/api/v1/deployments/{did}/rollback` | member |
@@ -445,6 +450,7 @@ Runner 内部 API（`X-Runner-Token`，支持平台管理员签发的单 Runner 
 - 注册仅在有效空间邀请下开放（必须携带 invite token 且邮箱匹配）；已登录用户可通过 `POST /api/v1/me/password` 修改密码；启用 SMTP 后可通过 `POST /api/v1/auth/forgot-password` 自助找回（30 分钟一次性邮件链接），否则由平台管理员在「设置与审计 → 用户」重置密码、禁用/启用账号。成员邀请流程见 [docs/members.md](docs/members.md)。
 - 会话为无状态签名 Cookie：退出仅清除客户端 Cookie；修改密码、管理员重置密码或禁用账号会使目标用户此前签发的旧会话失效，启用不会恢复旧会话；轮换 `FAST_CICD_SESSION_SECRET` 可使全部会话失效。
 - 构建支持手动触发与 GitHub / 自建 GitLab Webhook push/tag 自动构建；Webhook 的 `refs` 白名单仍为精确匹配、不区分同名分支与 Tag；自动发布侧支持项目级规则（分支/Tag 类型、通配符/精确/正则、优先级与目标环境），配置规则后由规则接管自动发布，命中规则的分支/Tag 也会放行 Webhook 白名单以触发构建。可选开启 PR/MR 预览环境（默认关闭）：每个 PR/MR 在项目主 target namespace 中以独立应用名 `<project-app>-pr-<n>` 部署，需要 target 配置 Base Domain；支持预览环境变量注入、副本数/CPU/内存覆盖、TTL 到期前 30 分钟提醒与手动续期；PR 关闭/合并或超过 TTL 后清理 Deployment/Service/Ingress 与平台托管 ConfigMap/Secret，共享 PVC、镜像仓库 imagePullSecret 与历史构建/部署记录保留。PR 审批门禁可选开启（默认关闭）：按 GitHub/GitLab 有效审批人数与预览状态写入 `fast-cicd/preview` 提交状态，需在代码平台分支保护中要求该检查通过后才允许合并；不支持自定义预览 namespace。
+- 数据任务（v1.6）与工作负载发布解耦：不提供与发布流程绑定的自动数据迁移；任务在目标环境 namespace 以一次性 Job 执行，同一任务同时只允许一个进行中执行，日志最多保留 64 KiB，删除任务会级联删除其执行记录；target SA 需额外具备 `batch/jobs` create/get/delete 与 `pods` list、`pods/log` get。
 - Runner 每个任务启动独立 `buildkitd`，不复用跨任务构建缓存；高并发建议横向扩容副本。Runner 管理页支持排空/恢复领取；平台管理员可签发/轮换/吊销单 Runner 独立 Token（绑定 Runner ID，旧 Token 立即失效），Helm 内置 Runner 默认仍使用部署级共享 Token。
 - Runner 崩溃后构建会停留在 BUILDING，直到租约到期；未实现自动回收。
 - 登录失败锁定、凭证测试与邀请/找回密码限流使用 PostgreSQL 共享状态（本地固定窗口作为第一层），多副本共享阈值；状态每 48 小时清理一次，生产仍建议在 Ingress/网关层叠加入口限流。

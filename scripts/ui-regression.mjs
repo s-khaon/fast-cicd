@@ -216,6 +216,38 @@ try {
   assert.match(depPageText, /读取 Deployment 状态超时，请检查目标集群网络连通性/);
   assert.match(depPageText, /下方仍展示部署记录里的历史快照/);
   await page.unroute(statusPattern);
+  // 部署故障诊断：按钮触发诊断接口，展示结论、证据、建议与问题 Pod 日志。
+  const diagnosticsPattern = `**/api/v1/deployments/${depTarget.id}/diagnostics`;
+  await page.route(diagnosticsPattern, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        overall: "CRITICAL",
+        summary: "发现 1 个严重问题",
+        generated_at: new Date().toISOString(),
+        deployment_status: "SUCCEEDED",
+        findings: [{
+          code: "CRASH_LOOP_BACKOFF",
+          severity: "CRITICAL",
+          title: "容器反复崩溃（CrashLoopBackOff）",
+          detail: "容器启动后反复退出。",
+          evidence: "ui-regression-pod/app：CrashLoopBackOff",
+          suggestion: "优先查看下方 Pod 日志，检查启动命令与环境变量。",
+        }],
+        logs: [{ pod: "ui-regression-pod", container: "app", previous: true, text: "panic: ui-regression-diagnostic-log\n" }],
+      }),
+    });
+  });
+  await page.locator("[data-action='dep-diagnostics']").click();
+  await page.waitForFunction(() => document.querySelector("#page").textContent.includes("ui-regression-diagnostic-log"));
+  const diagText = await page.locator("#page").textContent();
+  assert.match(diagText, /故障诊断/);
+  assert.match(diagText, /发现 1 个严重问题/);
+  assert.match(diagText, /容器反复崩溃（CrashLoopBackOff）/);
+  assert.match(diagText, /优先查看下方 Pod 日志/);
+  assert.match(diagText, /重新诊断/);
+  await page.unroute(diagnosticsPattern);
   // 本用例模拟 422 响应，浏览器会把该资源请求记入控制台错误。
   errors.length = 0;
 
@@ -399,6 +431,200 @@ try {
     await page.unroute(pattern);
   }
 
+  // 构建供应链安全：产物展示签名/SBOM 徽标，证明弹窗展示验签结果、载荷与 SBOM。
+  const scBuildId = "66666666-6666-4666-8666-666666666666";
+  const scArtifactId = "77777777-7777-4777-8777-777777777777";
+  const scArtifact = {
+    id: scArtifactId,
+    build_id: scBuildId,
+    registry: "harbor.example.com",
+    repository: "team/demo",
+    tag: "v1",
+    tags: ["v1"],
+    dockerfile_path: "Dockerfile",
+    digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    size: 12345678,
+    sbom_format: "cyclonedx-json",
+    sbom_digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    sbom_component_count: 3,
+    attestation_algorithm: "Ed25519",
+    attestation_key_id: "abcdef0123456789",
+    signed_at: "2026-12-24T10:00:00Z",
+    attestation_status: "VERIFIED",
+    created_at: "2026-12-24T10:00:00Z",
+  };
+  const scBuildDetailPattern = `**/api/v1/builds/${scBuildId}`;
+  const scBuildLogsPattern = `**/api/v1/builds/${scBuildId}/logs*`;
+  const scAttestationPattern = `**/api/v1/builds/${scBuildId}/artifacts/${scArtifactId}/attestation`;
+  await page.route(scBuildDetailPattern, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        build: {
+          id: scBuildId, status: "SUCCEEDED", ref: "main", commit_sha: "abcdef123456", runner_id: "runner-1",
+          snapshot_bytes: 2048, build_args: {}, created_at: "2026-12-24T09:58:00Z",
+          started_at: "2026-12-24T09:59:00Z", finished_at: "2026-12-24T10:00:00Z",
+        },
+        project: { id: "88888888-8888-4888-8888-888888888888", name: "UI 供应链项目", status: "READY" },
+        artifacts: [scArtifact],
+        timeline: [],
+        auto_deploy: null,
+      }),
+    });
+  });
+  await page.route(scBuildLogsPattern, async (route) => {
+    await route.fulfill({ status: 200, contentType: "text/event-stream", body: "event: ready\ndata: {}\n\nevent: done\ndata: {}\n\n" });
+  });
+  await page.route(scAttestationPattern, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        artifact: scArtifact,
+        attestation: {
+          algorithm: "Ed25519",
+          key_id: "abcdef0123456789",
+          public_key: "dWktcmVncmVzc2lvbi1wdWJsaWMta2V5",
+          fingerprint: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          signed_at: "2026-12-24T10:00:00Z",
+          payload: { version: 1, artifact_id: scArtifactId, digest: scArtifact.digest },
+          payload_digest: "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+          signature: "dWktcmVncmVzc2lvbi1zaWduYXR1cmU=",
+          valid: true,
+          status: "VERIFIED",
+        },
+        sbom: {
+          format: "cyclonedx-json",
+          digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          component_count: 3,
+          content: { bomFormat: "CycloneDX", components: [{ type: "library", name: "lodash", version: "4.17.21", purl: "pkg:npm/lodash@4.17.21" }] },
+        },
+      }),
+    });
+  });
+  await page.evaluate((id) => { location.hash = `#/builds/${id}`; }, scBuildId);
+  await page.waitForFunction(() => document.querySelector("#page")?.textContent.includes("UI 供应链项目"));
+  const chainText = await page.locator("#page").textContent();
+  assert.match(chainText, /已签名/);
+  assert.match(chainText, /SBOM 3 组件/);
+  await page.locator("[data-action='artifact-attestation']").click();
+  await page.waitForSelector(".modal-panel");
+  await page.waitForFunction(() => document.querySelector(".modal-panel")?.textContent.includes("验签通过"));
+  const modalText = await page.locator(".modal-panel").textContent();
+  assert.match(modalText, /验签通过/);
+  assert.match(modalText, /Ed25519/);
+  assert.match(modalText, /签名载荷/);
+  assert.match(modalText, /pkg:npm\/lodash@4\.17\.21/);
+  assert.match(modalText, /dWktcmVncmVzc2lvbi1zaWduYXR1cmU=/);
+  await page.locator(".modal-foot [data-action='close-modal']").click();
+  await page.waitForFunction(() => !document.querySelector(".modal-panel"));
+  for (const pattern of [scAttestationPattern, scBuildLogsPattern, scBuildDetailPattern]) {
+    await page.unroute(pattern);
+  }
+
+  // 阶段 5：数据任务编排与回滚（全部通过路由 mock，不访问真实集群）。
+  const dtSid = await page.evaluate(() => state.space && state.space.id);
+  const dtId = "99999999-9999-4999-8999-999999999999";
+  const dtRunId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const dtRollbackId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const dtPattern = `**/api/v1/spaces/${dtSid}/projects/${ruleProjectId}/data-tasks**`;
+  let dtTask = null;
+  let dtRuns = [];
+  const dtJson = (route, status, body) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+  await page.route(dtPattern, async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const method = req.method();
+    if (url.pathname.endsWith("/data-tasks")) {
+      if (method === "GET") {
+        return dtJson(route, 200, {
+          items: dtTask ? [dtTask] : [], recent_runs: dtRuns, environments: ["default"],
+          default_timeout_seconds: 600, max_timeout_seconds: 3600,
+        });
+      }
+      if (method === "POST") {
+        const body = req.postDataJSON();
+        dtTask = {
+          id: dtId, space_id: dtSid, project_id: ruleProjectId, name: body.name,
+          description: body.description || "", environment: body.environment || "",
+          image: body.image || "", secret_name: body.secret_name || "",
+          command: body.command, rollback_command: body.rollback_command || "",
+          timeout_seconds: body.timeout_seconds || 600, created_at: new Date().toISOString(),
+        };
+        return dtJson(route, 201, { task: dtTask });
+      }
+    }
+    if (dtTask && url.pathname.endsWith(`/data-tasks/${dtId}`)) {
+      if (method === "PATCH") {
+        Object.assign(dtTask, req.postDataJSON());
+        return dtJson(route, 200, { task: dtTask });
+      }
+      if (method === "DELETE") {
+        dtTask = null;
+        dtRuns = [];
+        return route.fulfill({ status: 204, body: "" });
+      }
+    }
+    if (dtTask && url.pathname.endsWith(`/data-tasks/${dtId}/run`) && method === "POST") {
+      const run = {
+        id: dtRunId, task_id: dtTask.id, task_name: dtTask.name, kind: "FORWARD",
+        environment: dtTask.environment, target_id: "target-1", namespace: "app-a",
+        image: dtTask.image || "harbor.example.com/team/web@sha256:aaa",
+        command: dtTask.command, timeout_seconds: dtTask.timeout_seconds, status: "SUCCEEDED",
+        job_name: "fc-data-abcdef123456", log_text: "",
+        created_at: new Date().toISOString(), started_at: new Date().toISOString(), finished_at: new Date().toISOString(),
+      };
+      dtRuns = [run];
+      dtTask.last_run = { ...run, log_text: "" };
+      return dtJson(route, 200, { run });
+    }
+    if (dtTask && url.pathname.endsWith(`/runs/${dtRunId}`) && method === "GET") {
+      return dtJson(route, 200, { run: { ...dtRuns[0], log_text: "[web-0] migrated 3 tables\n" } });
+    }
+    if (dtTask && url.pathname.endsWith(`/runs/${dtRunId}/rollback`) && method === "POST") {
+      const run = {
+        ...dtRuns[0], id: dtRollbackId, kind: "ROLLBACK", rollback_of: dtRunId,
+        command: dtTask.rollback_command, status: "SUCCEEDED", job_name: "fc-data-bbbbbbbbbbbb",
+        created_at: new Date().toISOString(), started_at: new Date().toISOString(), finished_at: new Date().toISOString(),
+      };
+      dtRuns = [run, ...dtRuns];
+      return dtJson(route, 200, { run });
+    }
+    return dtJson(route, 404, { error: { code: "NOT_FOUND", message: "data task route not mocked" } });
+  });
+
+  await page.goto(`${BASE_URL}/#/projects/${ruleProjectId}/data_tasks`, { waitUntil: "domcontentloaded" });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForSelector("#app-panel:not([hidden])");
+  await page.waitForFunction(() => document.querySelector("#page")?.textContent.includes("还没有配置数据任务"));
+  await page.locator("[data-action='data-task-add']").click();
+  await page.fill("#data-task-form [name='name']", "UI回归迁移");
+  await page.fill("#data-task-form [name='command']", "npm run migrate");
+  await page.fill("#data-task-form [name='rollback_command']", "npm run migrate:down");
+  await page.fill("#data-task-form [name='timeout_seconds']", "120");
+  await page.locator("button[type='submit'][form='data-task-form']").click();
+  await page.waitForFunction(() => document.querySelector("#page")?.textContent.includes("UI回归迁移"));
+  assert.match(await page.locator("#page").textContent(), /最近成功构建镜像/);
+  await page.locator("[data-action='data-task-run']").click();
+  await page.waitForFunction(() => (document.querySelector("#page")?.textContent || "").includes("SUCCEEDED"));
+  await page.locator("[data-action='data-task-log']").first().click();
+  await page.waitForFunction(() => (document.querySelector("#data-task-log-body")?.textContent || "").includes("migrated 3 tables"));
+  await page.locator(".modal-foot [data-action='close-modal']").click();
+  await page.waitForFunction(() => !document.querySelector(".modal-panel"));
+  await page.locator("[data-action='data-task-rollback']").first().click();
+  await page.locator("[data-action='data-task-rollback-confirm']").click();
+  await page.waitForFunction(() => document.querySelector("#page")?.textContent.includes("回滚"));
+  await page.locator("[data-action='data-task-edit']").click();
+  await page.fill("#data-task-form [name='name']", "UI回归迁移v2");
+  await page.locator("button[type='submit'][form='data-task-form']").click();
+  await page.waitForFunction(() => document.querySelector("#page")?.textContent.includes("UI回归迁移v2"));
+  await page.locator("[data-action='data-task-delete']").click();
+  await page.locator("[data-action='data-task-delete-confirm']").click();
+  await page.waitForFunction(() => !document.querySelector("#page")?.textContent.includes("UI回归迁移v2"));
+  assert.equal(await overflowX(page), 0, "项目数据任务页不应横向溢出");
+  await page.unroute(dtPattern);
+
   // 移动端：390px 下核心页面无横向溢出，菜单可开合。
   const mobile = await browser.newContext({
     viewport: { width: 390, height: 844 },
@@ -522,7 +748,7 @@ try {
   await mpage.waitForFunction((n) => document.querySelectorAll("[data-env-row]").length === n, rowsBefore);
 
   assert.deepEqual(errors, [], `存在控制台或页面错误：\n${errors.join("\n")}`);
-  console.log("UI regression passed: audit/credentials/builds pagination, deployment status states, auto deploy rules, PR preview gate/renew/config, overflow, mobile menu, wizard env state, help popover");
+  console.log("UI regression passed: audit/credentials/builds pagination, supply chain attestation modal, deployment status/diagnostics states, auto deploy rules, data tasks run/rollback, PR preview gate/renew/config, overflow, mobile menu, wizard env state, help popover");
 } finally {
   await browser.close();
 }

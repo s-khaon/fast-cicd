@@ -26,6 +26,10 @@ QUEUED → DEPLOYING → SUCCEEDED
 
 部署默认异步执行（HTTP 202 返回 deployment，前端轮询详情）。`GET /deployments/{did}/logs` 以 SSE 回放事件与 Pod 日志快照。
 
+## 数据任务（独立于部署状态机）
+
+数据任务与工作负载发布解耦，不占用部署 plan、revision 或部署并发锁：`POST /api/v1/spaces/{sid}/projects/{pid}/data-tasks/{tid}/run` 在任务环境对应的 target namespace 创建一次性 Job `fc-data-<runID前12位>`，镜像留空时使用项目最近一次成功构建产物，`secret_name` 以 envFrom 引用已有 Secret，超时由任务配置决定；执行完成后记录 `SUCCEEDED`/`FAILED`/`TIMED_OUT` 与日志。对成功的正向执行可调用 `runs/{rid}/rollback` 使用任务 `rollback_command` 回滚，沿用来源执行的镜像、环境与 namespace。target 的 Role 需在部署权限之外额外授予 `batch/jobs` 的 `create/get/delete` 与 `pods` 的 `list`、`pods/log` 的 `get`。
+
 ## 预检规则
 
 | 检查 | 行为 | 失败错误码 |
@@ -64,6 +68,15 @@ QUEUED → DEPLOYING → SUCCEEDED
 存储卷只引用已有 PVC，平台不创建、不扩容、不删除 PVC，也不做快照与备份；写法、校验与 RWO 注意事项见 [storage.md](storage.md)。
 
 自动回滚仅覆盖 `CRASH_LOOP_BACKOFF`、`READINESS_TIMEOUT`、`ROLLOUT_TIMEOUT`；其余失败保持 `FAILED`，由用户决定手动回滚或修复后重试。
+
+## 故障诊断
+
+`GET /api/v1/deployments/{did}/diagnostics` 面向单个部署汇总故障定位信息，返回总体结论 `overall`（`HEALTHY`/`WARNING`/`CRITICAL`/`UNKNOWN`）、摘要 `summary`、实时工作负载快照 `live`、诊断项 `findings` 与问题 Pod 日志 `logs`。
+
+- 诊断项包含稳定 `code`、严重级别（`CRITICAL`/`WARNING`/`INFO`）、标题、详情、证据与可操作建议；覆盖部署记录错误码，以及镜像拉取失败、容器崩溃循环、容器配置错误、OOMKilled、Pod Pending/Failed、副本未就绪、调度失败、存储卷挂载失败、健康检查失败、驱逐等实时状态与 `Warning` 事件。
+- 只对未就绪、重启或容器异常的最多 2 个 Pod、每 Pod 最多 2 个容器采集最近 100 行日志；容器有重启时优先读取上一次实例日志，失败或为空回退当前实例。单条日志最多 8KiB，采集失败记录在日志项的 `error` 中，不影响诊断返回。
+- 接口只读，需要 `deployment.read` 权限；实时查询与日志采集共用 12 秒超时，单次诊断只访问目标集群，不写入集群或数据库。`dry-run` 模式不访问集群，仅返回部署记录错误与提示。
+- 部署详情页「故障诊断」卡片可手动生成/重新诊断；部署记录为 `FAILED` 时进入详情页会自动生成一次。诊断次数按总体结论计入 `fast_cicd_deployment_diagnostics_total{overall}`（进程内计数）。
 
 ## 回滚语义
 

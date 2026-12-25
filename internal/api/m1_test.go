@@ -43,6 +43,8 @@ type m1Store struct {
 	loginAttempts   map[string]testLoginAttempt
 	previews        map[uuid.UUID]model.ProjectPreview
 	autoDeployRules map[uuid.UUID][]model.AutoDeployRule
+	dataTasks       map[uuid.UUID]model.DataTask
+	dataTaskRuns    map[uuid.UUID]model.DataTaskRun
 }
 
 type testRateBucket struct {
@@ -75,6 +77,8 @@ func newM1Store() *m1Store {
 		loginAttempts:   map[string]testLoginAttempt{},
 		previews:        map[uuid.UUID]model.ProjectPreview{},
 		autoDeployRules: map[uuid.UUID][]model.AutoDeployRule{},
+		dataTasks:       map[uuid.UUID]model.DataTask{},
+		dataTaskRuns:    map[uuid.UUID]model.DataTaskRun{},
 	}
 }
 
@@ -1097,6 +1101,32 @@ func (m *m1Store) ListArtifactsByBuild(_ context.Context, buildID uuid.UUID) ([]
 	return m.artifacts[buildID], nil
 }
 
+func (m *m1Store) UpdateImageArtifactAttestation(_ context.Context, a model.ImageArtifact) (model.ImageArtifact, error) {
+	for buildID, list := range m.artifacts {
+		for i := range list {
+			if list[i].ID == a.ID {
+				if a.CreatedAt.IsZero() {
+					a.CreatedAt = list[i].CreatedAt
+				}
+				m.artifacts[buildID][i] = a
+				return a, nil
+			}
+		}
+	}
+	return model.ImageArtifact{}, store.ErrNotFound
+}
+
+func (m *m1Store) GetImageArtifact(_ context.Context, artifactID uuid.UUID) (model.ImageArtifact, error) {
+	for _, list := range m.artifacts {
+		for _, a := range list {
+			if a.ID == artifactID {
+				return a, nil
+			}
+		}
+	}
+	return model.ImageArtifact{}, store.ErrNotFound
+}
+
 func (m *m1Store) InsertStateTransition(_ context.Context, t model.StateTransition) error {
 	t.ID = uuid.New()
 	t.CreatedAt = time.Unix(1000, 0)
@@ -1377,12 +1407,37 @@ func TestM1BuildChain(t *testing.T) {
 	}
 
 	const digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	// 非法 SBOM 会被拒绝，避免不合法供应链证明材料落库。
+	badSBOM, _ := json.Marshal(map[string]any{
+		"status":      model.BuildSucceeded,
+		"digest":      digest,
+		"tags":        []string{"main-0123456"},
+		"registry":    "harbor.example.com",
+		"repository":  "team/demo-app",
+		"sbom_format": "spdx",
+		"sbom":        map[string]any{"bomFormat": "SPDX"},
+	})
+	req = newRunnerRequest(t, http.MethodPost, "/internal/v1/builds/"+build.ID.String()+"/result", badSBOM)
+	recBadSBOM := newResponseRecorder()
+	h.ServeHTTP(recBadSBOM, req)
+	if recBadSBOM.Code != http.StatusBadRequest {
+		t.Fatalf("bad sbom = %d body=%s", recBadSBOM.Code, recBadSBOM.Body.String())
+	}
 	resultBody, _ := json.Marshal(map[string]any{
-		"status":     model.BuildSucceeded,
-		"digest":     digest,
-		"tags":       []string{"main-0123456"},
-		"registry":   "harbor.example.com",
-		"repository": "team/demo-app",
+		"status":      model.BuildSucceeded,
+		"digest":      digest,
+		"tags":        []string{"main-0123456"},
+		"registry":    "harbor.example.com",
+		"repository":  "team/demo-app",
+		"sbom_format": "cyclonedx-json",
+		"sbom": map[string]any{
+			"bomFormat":   "CycloneDX",
+			"specVersion": "1.5",
+			"version":     1,
+			"components": []map[string]string{{
+				"type": "library", "name": "lodash", "version": "4.17.21", "purl": "pkg:npm/lodash@4.17.21",
+			}},
+		},
 	})
 	req = newRunnerRequest(t, http.MethodPost, "/internal/v1/builds/"+build.ID.String()+"/result", resultBody)
 	recResult := newResponseRecorder()
@@ -1397,6 +1452,10 @@ func TestM1BuildChain(t *testing.T) {
 	arts := st.artifacts[build.ID]
 	if len(arts) != 1 || arts[0].Digest != digest || arts[0].Repository != "team/demo-app" {
 		t.Fatalf("artifacts = %+v", arts)
+	}
+	if arts[0].AttestationAlgorithm != attestationAlgorithm || arts[0].AttestationKeyID == "" ||
+		arts[0].AttestationSignature == "" || arts[0].SBOMComponentCount != 1 || arts[0].SBOMDigest == "" {
+		t.Fatalf("artifact supply chain fields = %+v", arts[0])
 	}
 
 	// 构建详情：session 鉴权返回 artifact + 时间线。
@@ -1413,6 +1472,9 @@ func TestM1BuildChain(t *testing.T) {
 	}
 	if len(detail.Artifacts) != 1 || len(detail.Timeline) < 2 {
 		t.Fatalf("detail = %+v", detail)
+	}
+	if detail.Artifacts[0].AttestationStatus != attestationStatusSigned || detail.Artifacts[0].SBOMComponentCount != 1 {
+		t.Fatalf("detail supply chain = %+v", detail.Artifacts[0])
 	}
 
 	// SSE：终态构建立即回放 done，支持 after 断点续传。

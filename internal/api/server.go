@@ -318,6 +318,7 @@ func (s *Server) Handler() http.Handler {
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Use(s.requireJSON)
 		r.Get("/version", s.handleVersion)
+		r.Get("/supply-chain/public-key", s.handleSupplyChainPublicKey)
 		r.Post("/auth/login", s.handleLogin)
 		r.With(s.rateLimit("register", 10, time.Minute)).Post("/auth/register", s.handleRegister)
 		r.With(s.rateLimit("invite-view", 60, time.Minute)).Get("/invitations/{token}", s.handleGetInvitation)
@@ -411,6 +412,13 @@ func (s *Server) Handler() http.Handler {
 				r.With(s.requirePermission(authz.ProjectUpdate, "project.webhook.update")).Put("/projects/{pid}/webhook", s.handleUpdateProjectWebhook)
 				r.With(s.requirePermission(authz.ProjectUpdate, "project.webhook.rotate")).Post("/projects/{pid}/webhook/rotate", s.handleRotateProjectWebhook)
 				r.With(s.requirePermission(authz.ProjectUpdate, "project.webhook.delete")).Delete("/projects/{pid}/webhook", s.handleDeleteProjectWebhook)
+				r.With(s.requirePermission(authz.DataTaskRead, "data_task.list")).Get("/projects/{pid}/data-tasks", s.handleListDataTasks)
+				r.With(s.requirePermission(authz.DataTaskManage, "data_task.create")).Post("/projects/{pid}/data-tasks", s.handleCreateDataTask)
+				r.With(s.requirePermission(authz.DataTaskManage, "data_task.update")).Patch("/projects/{pid}/data-tasks/{tid}", s.handleUpdateDataTask)
+				r.With(s.requirePermission(authz.DataTaskManage, "data_task.delete")).Delete("/projects/{pid}/data-tasks/{tid}", s.handleDeleteDataTask)
+				r.With(s.requirePermission(authz.DataTaskRun, "data_task.run")).Post("/projects/{pid}/data-tasks/{tid}/run", s.handleRunDataTask)
+				r.With(s.requirePermission(authz.DataTaskRead, "data_task.run.read")).Get("/projects/{pid}/data-tasks/{tid}/runs/{rid}", s.handleGetDataTaskRun)
+				r.With(s.requirePermission(authz.DataTaskRun, "data_task.rollback")).Post("/projects/{pid}/data-tasks/{tid}/runs/{rid}/rollback", s.handleRollbackDataTaskRun)
 				r.With(s.requirePermission(authz.BuildTrigger, "build.create")).Post("/projects/{pid}/builds", s.handleCreateBuild)
 				r.With(s.requirePermission(authz.ProjectBuild, "spec.generate")).Post("/projects/{pid}/specs/generate", s.handleGenerateSpec)
 
@@ -419,6 +427,7 @@ func (s *Server) Handler() http.Handler {
 			})
 
 			r.Get("/builds/{bid}", s.handleGetBuild)
+			r.Get("/builds/{bid}/artifacts/{aid}/attestation", s.handleArtifactAttestation)
 			r.Get("/builds/{bid}/logs", s.handleBuildLogs)
 			r.Post("/builds/{bid}/cancel", s.handleCancelBuild)
 
@@ -453,6 +462,7 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/deployments/{did}", s.handleGetDeployment)
 			r.Get("/deployments/{did}/logs", s.handleDeploymentLogs)
 			r.Get("/deployments/{did}/status", s.handleDeploymentStatus)
+			r.Get("/deployments/{did}/diagnostics", s.handleDeploymentDiagnostics)
 			r.Get("/deployments/{did}/pods/{pod}/logs", s.handleDeploymentPodLogs)
 			r.Get("/deployments/{did}/manifest", s.handleDeploymentManifest)
 			r.Post("/deployments/{did}/rollback", s.handleRollbackDeployment)
