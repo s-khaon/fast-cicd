@@ -214,6 +214,9 @@ func (s *Server) runnerTask(ctx context.Context, build model.Build) (*runnerTask
 		return fallbackRepo, nil
 	}
 	tags := buildTags(build.Ref, build.CommitSHA)
+	if len(cfg.Tags) > 0 {
+		tags = append([]string(nil), cfg.Tags...)
+	}
 	targets := make([]runnerTarget, 0, len(buildCfgTargets))
 	for _, t := range buildCfgTargets {
 		repository, err := resolveRepo(t.ImageRepository)

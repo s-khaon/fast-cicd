@@ -34,9 +34,11 @@ type createBuildRequest struct {
 	BuildArgs            map[string]string      `json:"build_args"`
 	Secrets              []model.BuildSecretRef `json:"secrets"`
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
+	Tags                 []string               `json:"tags"`
 }
 
 const maxBuildTargets = 10
+const maxBuildTags = 10
 
 // dockerfileTargetSuffix 根据 Dockerfile 路径生成镜像仓库后缀，例如 services/api/Dockerfile → services-api。
 func dockerfileTargetSuffix(dockerfilePath string) string {
@@ -76,6 +78,31 @@ func dockerfileTargetSuffix(dockerfilePath string) string {
 
 var buildArgKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
 var secretIDPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`)
+var imageTagPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
+
+// normalizeBuildTags 校验并去重自定义镜像 tag；未提供时返回 nil，沿用 buildTags 的默认规则。
+func normalizeBuildTags(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > maxBuildTags {
+		return nil, fmt.Errorf("tags 数量不能超过 %d", maxBuildTags)
+	}
+	seen := make(map[string]bool, len(raw))
+	tags := make([]string, 0, len(raw))
+	for _, item := range raw {
+		tag := strings.TrimSpace(item)
+		if !imageTagPattern.MatchString(tag) {
+			return nil, fmt.Errorf("非法镜像 tag: %q", item)
+		}
+		if seen[tag] {
+			continue
+		}
+		seen[tag] = true
+		tags = append(tags, tag)
+	}
+	return tags, nil
+}
 
 func (s *Server) authorizeBuild(w http.ResponseWriter, r *http.Request, perm, action string) (model.Build, *model.User, bool) {
 	user := userFrom(r.Context())
@@ -253,6 +280,10 @@ func (s *Server) triggerBuild(ctx context.Context, project model.Project, req cr
 			return model.Build{}, false, buildInputError(http.StatusBadRequest, "build_args 键或值非法: "+k)
 		}
 	}
+	tags, err := normalizeBuildTags(req.Tags)
+	if err != nil {
+		return model.Build{}, false, buildInputError(http.StatusBadRequest, err.Error())
+	}
 	if len(req.Secrets) > 10 {
 		return model.Build{}, false, buildInputError(http.StatusBadRequest, "secrets 数量不能超过 10")
 	}
@@ -365,6 +396,7 @@ func (s *Server) triggerBuild(ctx context.Context, project model.Project, req cr
 		BuildArgs:            req.BuildArgs,
 		Secrets:              req.Secrets,
 		TimeoutSeconds:       timeoutSeconds,
+		Tags:                 tags,
 		Targets:              targets,
 	}
 	if project.SourceCredentialID != nil {
@@ -389,6 +421,7 @@ func (s *Server) triggerBuild(ctx context.Context, project model.Project, req cr
 		RegistryCredentialID: regCredID.String(),
 		BuildArgsHash:        model.BuildArgsHash(req.BuildArgs),
 		SecretIDs:            secretIDs,
+		Tags:                 tags,
 	}
 	if len(targets) > 1 {
 		keyInput.Targets = make([]string, 0, len(targets))

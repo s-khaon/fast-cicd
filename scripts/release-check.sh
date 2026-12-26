@@ -256,20 +256,29 @@ else
   warn "未安装 kubectl/kustomize，跳过 kustomize 校验"
 fi
 
-# 6. 发布流水线：控制面与 Runner 必须同时推送 multi-arch 镜像
+# 6. 发布流水线：v* tag 不再自动触发；release.yml 仅手动 workflow_dispatch 兜底完整发布
 release_yml=".github/workflows/release.yml"
+if grep -q '^  workflow_dispatch:' "${release_yml}" \
+  && ! grep -q '^  push:' "${release_yml}" \
+  && grep -qF 'ref: ${{ inputs.tag }}' "${release_yml}"; then
+  info "release.yml 仅支持手动 workflow_dispatch，并 checkout 输入 tag"
+else
+  err "release.yml 必须仅手动 workflow_dispatch 触发并 checkout 输入 tag"
+fi
 if grep -q 'file: Dockerfile$' "${release_yml}" && grep -q 'file: Dockerfile.runner$' "${release_yml}"; then
   info "release.yml 同时构建 Dockerfile 与 Dockerfile.runner"
 else
   err "release.yml 未同时构建控制面与 Runner 镜像"
 fi
-if [ "$(grep -c 'platforms: linux/amd64,linux/arm64' "${release_yml}")" -ge 2 ]; then
-  info "release.yml 两个镜像均为 multi-arch"
+if [ "$(grep -cF 'platforms: ${{ inputs.platforms }}' "${release_yml}")" -ge 2 ] \
+  && grep -qF 'default: "linux/amd64,linux/arm64"' "${release_yml}"; then
+  info "release.yml 两个镜像均由 platforms 输入驱动，默认 multi-arch"
 else
-  err "release.yml 不是两个 multi-arch 构建"
+  err "release.yml 不是两个受 platforms 输入控制的 multi-arch 构建"
 fi
 if grep -q 'RUNNER_IMAGE_REPO: ' "${release_yml}" \
-  && grep -q 'RUNNER_IMAGE_REPO}:${GITHUB_REF_NAME}' "${release_yml}" \
+  && grep -qF 'RUNNER_IMAGE_REPO}:${tag}' "${release_yml}" \
+  && grep -qF 'RUNNER_IMAGE_REPO}:${RELEASE_TAG}' "${release_yml}" \
   && grep -q 'file: Dockerfile.runner' "${release_yml}"; then
   info "Runner 使用独立仓库并复用同一版本 tag"
 else
@@ -281,16 +290,17 @@ if [ "$(grep -c 'VERSION=${{ steps.meta.outputs.version }}' "${release_yml}")" -
 else
   err "Runner 镜像未注入 VERSION 或 Dockerfile.runner 未写入版本"
 fi
-# tag 规则必须仍是 vX.Y.Z：tag 触发 + 镜像直接使用 GITHUB_REF_NAME，
-# 与 chart 默认的 v<appVersion>（当前 v${version}）保持一致。
+# tag 规则必须仍是 vX.Y.Z：手动输入已存在 tag 并 checkout，镜像 tag 与 chart 默认值一致。
 app_version="$(awk -F'"' '/^appVersion:/{print $2}' deploy/helm/fast-cicd/Chart.yaml)"
-if grep -qE '^[[:space:]]+-[[:space:]]+"v\*"$' "${release_yml}" \
-  && grep -q 'IMAGE_REPO}:${GITHUB_REF_NAME}' "${release_yml}" \
-  && grep -q 'RUNNER_IMAGE_REPO}:${GITHUB_REF_NAME}' "${release_yml}" \
+if grep -qF 'RELEASE_TAG: ${{ inputs.tag }}' "${release_yml}" \
+  && grep -qF 'tag="${RELEASE_TAG}"' "${release_yml}" \
+  && grep -qF 'version="${tag#v}"' "${release_yml}" \
+  && grep -qF 'IMAGE_REPO}:${tag}' "${release_yml}" \
+  && grep -qF 'RUNNER_IMAGE_REPO}:${tag}' "${release_yml}" \
   && [ "v${app_version}" = "v${version}" ]; then
-  info "release.yml tag 规则为 vX.Y.Z，与 chart 默认 v${app_version} 一致"
+  info "release.yml tag 输入规则为 vX.Y.Z，与 chart 默认 v${app_version} 一致"
 else
-  err "release.yml tag 规则与 chart 默认（v${app_version}）不一致"
+  err "release.yml tag 输入或规则与 chart 默认（v${app_version}）不一致"
 fi
 
 # 6.1 默认安装链路防漂移：chart/kustomize/文档/发布流水线必须指向公开 GHCR，同时保留 CCR 覆盖能力。
@@ -343,8 +353,10 @@ fi
 if grep -q 'name: login ghcr' "${release_yml}" \
   && grep -qF 'GHCR_IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/fast-cicd' "${release_yml}" \
   && grep -qF 'GHCR_RUNNER_IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/fast-cicd-runner' "${release_yml}" \
-  && grep -qF '${GHCR_IMAGE_REPO}:${GITHUB_REF_NAME}' "${release_yml}" \
-  && grep -qF '${GHCR_RUNNER_IMAGE_REPO}:${GITHUB_REF_NAME}' "${release_yml}"; then
+  && grep -qF '${GHCR_IMAGE_REPO}:${tag}' "${release_yml}" \
+  && grep -qF '${GHCR_RUNNER_IMAGE_REPO}:${tag}' "${release_yml}" \
+  && grep -qF '${GHCR_IMAGE_REPO}:${RELEASE_TAG}' "${release_yml}" \
+  && grep -qF '${GHCR_RUNNER_IMAGE_REPO}:${RELEASE_TAG}' "${release_yml}"; then
   info "release.yml 推送控制面与 Runner 到 GHCR"
 else
   err "release.yml 未同时推送控制面与 Runner 到 GHCR"
@@ -375,11 +387,48 @@ else
   err "ci.yml 未覆盖 feature push"
 fi
 
+# 6.2 日常快路径：通过部署在 K3s 的 fast-cicd 服务构建自身镜像 -> 校验 artifact -> Helm 原子升级 -> 健康校验 -> tag
+ship_script="scripts/ship.sh"
+if [ -f "${ship_script}" ] \
+  && grep -qF 'FAST_CICD_URL' "${ship_script}" \
+  && grep -qF '/api/v1/auth/login' "${ship_script}" \
+  && grep -qF '/api/v1/spaces' "${ship_script}" \
+  && grep -qF 'dockerfile_paths": ["Dockerfile", "Dockerfile.runner"]' "${ship_script}" \
+  && grep -qF '"tags": [sys.argv[6]]' "${ship_script}" \
+  && grep -qF 'verify_artifacts' "${ship_script}" \
+  && grep -qF 'ccr.ccs.tencentyun.com/skhaon/fast-cicd' "${ship_script}" \
+  && grep -qF 'run_cmd helm upgrade' "${ship_script}" \
+  && grep -qF -- '--atomic' "${ship_script}" \
+  && grep -qF '/healthz' "${ship_script}" \
+  && grep -qF '/readyz' "${ship_script}" \
+  && grep -qF '/api/v1/version' "${ship_script}" \
+  && ! grep -qE 'docker buildx|buildctl|SHIP_BUILDKIT_ADDR' "${ship_script}"; then
+  info "ship.sh 自构建快路径（K3s fast-cicd 构建 API、自定义 tag、artifact 校验、CCR、Helm 原子升级、健康检查）存在"
+else
+  err "ship.sh 缺失或自构建快路径关键步骤不完整"
+fi
+
 # 7. SPDX 与密钥扫描
 bash scripts/check-spdx.sh >/dev/null && info "SPDX 头通过" || err "SPDX 头缺失"
 if command -v gitleaks >/dev/null 2>&1; then
-  gitleaks detect --source . --no-git --config .gitleaks.toml --redact --no-banner \
-    && info "gitleaks 零命中" || err "gitleaks 发现疑似密钥"
+  # 仅扫描版本控制内文件（已跟踪 + 未忽略的新文件），避免本地被忽略的 .env.local 等误报。
+  gitleaks_dir="$(mktemp -d)"
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    while IFS= read -r -d '' gitleaks_file; do
+      [ -f "${gitleaks_file}" ] || continue
+      mkdir -p "${gitleaks_dir}/$(dirname "${gitleaks_file}")"
+      cp "${gitleaks_file}" "${gitleaks_dir}/${gitleaks_file}"
+    done < <(git ls-files -z --cached --others --exclude-standard 2>/dev/null)
+  else
+    cp -R . "${gitleaks_dir}/repo"
+    gitleaks_dir="${gitleaks_dir}/repo"
+  fi
+  if gitleaks detect --source "${gitleaks_dir}" --no-git --config .gitleaks.toml --redact --no-banner; then
+    info "gitleaks 零命中"
+  else
+    err "gitleaks 发现疑似密钥"
+  fi
+  rm -rf "${gitleaks_dir}"
 else
   warn "未安装 gitleaks，发布前必须在 CI 或本地补跑"
 fi

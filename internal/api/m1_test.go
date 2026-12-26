@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1755,6 +1756,28 @@ func TestBuildTags(t *testing.T) {
 	}
 	if got := buildTags("main", "short"); got[1] != "short" {
 		t.Fatalf("tags = %v", got)
+	}
+}
+
+func TestNormalizeBuildTags(t *testing.T) {
+	if got, err := normalizeBuildTags(nil); err != nil || got != nil {
+		t.Fatalf("empty tags = %v err=%v", got, err)
+	}
+	got, err := normalizeBuildTags([]string{" v0.1.44 ", "v0.1.44", "latest"})
+	if err != nil || len(got) != 2 || got[0] != "v0.1.44" || got[1] != "latest" {
+		t.Fatalf("normalized tags = %v err=%v", got, err)
+	}
+	for _, bad := range []string{"v1:2", "bad tag", ".hidden", "-dash", "a/b"} {
+		if _, err := normalizeBuildTags([]string{bad}); err == nil {
+			t.Fatalf("bad tag %q accepted", bad)
+		}
+	}
+	tooMany := make([]string, maxBuildTags+1)
+	for i := range tooMany {
+		tooMany[i] = "tag" + strconv.Itoa(i)
+	}
+	if _, err := normalizeBuildTags(tooMany); err == nil {
+		t.Fatal("too many tags accepted")
 	}
 }
 

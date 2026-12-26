@@ -497,6 +497,102 @@ func TestMultiDockerfileBuild(t *testing.T) {
 	}
 }
 
+func TestBuildCustomTags(t *testing.T) {
+	provider := &stubProvider{
+		refs:     []string{"main"},
+		commit:   "0123456789abcdef0123456789abcdef01234567",
+		found:    true,
+		snapshot: []byte("fake-tar-stream"),
+	}
+	st := newM1Store()
+	srv, token, spaceID := newM1Server(t, st, provider)
+	h := srv.Handler()
+	gitCred := createCredential(t, h, token, spaceID, map[string]any{
+		"type":       "gitlab",
+		"visibility": "space",
+		"payload":    map[string]string{"token": "glpat-test-token"},
+	})
+	regCred := createCredential(t, h, token, spaceID, map[string]any{
+		"type":    "registry",
+		"payload": map[string]string{"registry": "harbor.example.com", "username": "robot", "password": "robot-pw"},
+	})
+	project := createTestProject(t, h, token, spaceID, gitCred.ID, regCred.ID, "Self Build")
+	buildsURL := "/api/v1/spaces/" + spaceID.String() + "/projects/" + project.ID.String() + "/builds"
+
+	// 非法 tag 直接 400。
+	for _, bad := range []string{"v1:2", "bad tag", ".hidden", "a/b"} {
+		rec := doRequest(t, h, http.MethodPost, buildsURL, map[string]any{
+			"ref":  "main",
+			"tags": []string{bad},
+		}, token)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad tag %q status = %d body=%s", bad, rec.Code, rec.Body.String())
+		}
+	}
+
+	body := map[string]any{
+		"ref":              "main",
+		"dockerfile_paths": []string{"Dockerfile", "Dockerfile.runner"},
+		"tags":             []string{"v0.1.44", "v0.1.44"},
+	}
+	rec := doRequest(t, h, http.MethodPost, buildsURL, body, token)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create tags build = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var buildResp struct {
+		Build model.Build `json:"build"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &buildResp); err != nil {
+		t.Fatal(err)
+	}
+	build := buildResp.Build
+	storedBuild, err := st.GetBuild(context.Background(), build.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg model.BuildConfig
+	if err := json.Unmarshal(storedBuild.ConfigJSON, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Tags) != 1 || cfg.Tags[0] != "v0.1.44" {
+		t.Fatalf("config tags = %v", cfg.Tags)
+	}
+
+	// 相同自定义 tag 幂等复用。
+	rec = doRequest(t, h, http.MethodPost, buildsURL, body, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dedupe tags build = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Runner 领取任务时使用自定义 tag，且两个目标共享同一组 tag。
+	raw, _ := json.Marshal(map[string]string{"runner_id": "r1"})
+	req := newRunnerRequest(t, http.MethodPost, "/internal/v1/runner/claim", raw)
+	recClaim := newResponseRecorder()
+	h.ServeHTTP(recClaim, req)
+	if recClaim.Code != http.StatusOK {
+		t.Fatalf("claim = %d body=%s", recClaim.Code, recClaim.Body.String())
+	}
+	var task runnerTask
+	if err := json.Unmarshal(recClaim.Body.Bytes(), &task); err != nil {
+		t.Fatal(err)
+	}
+	if len(task.Targets) != 2 {
+		t.Fatalf("task targets = %+v", task.Targets)
+	}
+	for i, target := range task.Targets {
+		if len(target.Tags) != 1 || target.Tags[0] != "v0.1.44" {
+			t.Fatalf("task target[%d] tags = %v", i, target.Tags)
+		}
+	}
+
+	// 不同 tag 即使 commit/参数相同也必须新建构建，否则会复用旧构建且不推送新 tag。
+	body["tags"] = []string{"v0.1.45"}
+	rec = doRequest(t, h, http.MethodPost, buildsURL, body, token)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("different tags build = %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestProjectImagesAndSpecByArtifact(t *testing.T) {
 	st := newM2Store()
 	files := map[string]string{

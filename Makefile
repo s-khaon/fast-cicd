@@ -9,7 +9,7 @@ RUNNER_BINARY := bin/fast-cicd-runner
 CHART := deploy/helm/fast-cicd
 PACKAGE := dist/fast-cicd-m4.zip
 
-.PHONY: help build build-runner test test-integration vet fmt fmt-check run migrate docker-build docker-build-runner helm-lint helm-template kustomize-build check-spdx install-check release-check release-snapshot package clean
+.PHONY: help build build-runner test test-integration vet fmt fmt-check run migrate docker-build docker-build-runner helm-lint helm-template kustomize-build check-spdx install-check release-check ship release-snapshot package clean
 
 help:
 	@echo "make build            构建控制面二进制到 $(BINARY)"
@@ -25,6 +25,7 @@ help:
 	@echo "make kustomize-build  渲染 kustomize 清单"
 	@echo "make check-spdx       校验源文件 SPDX 头"
 	@echo "make release-check    发布前自动检查（版本/测试/清单/SPDX/gitleaks）"
+	@echo "make ship             使用 K3s 部署的 fast-cicd 服务构建自身镜像并 Helm 原子升级"
 	@echo "make release-snapshot 生成快照二进制与 SBOM（需 goreleaser + syft）"
 	@echo "make package          打包 $(PACKAGE)"
 
@@ -79,6 +80,9 @@ install-check:
 
 release-check:
 	bash scripts/release-check.sh
+
+ship:
+	bash scripts/ship.sh
 
 release-snapshot:
 	goreleaser release --snapshot --clean

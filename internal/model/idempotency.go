@@ -22,6 +22,8 @@ type BuildKeyInput struct {
 	RegistryCredentialID string   `json:"registry_credential_id"`
 	BuildArgsHash        string   `json:"build_args_hash"`
 	SecretIDs            []string `json:"secret_ids"`
+	// Tags 仅在自定义镜像 tag 时写入，保持默认构建的幂等键与历史一致。
+	Tags []string `json:"tags,omitempty"`
 	// Targets 仅在多 Dockerfile 构建时写入，保持单目标幂等键与历史一致。
 	Targets []string `json:"targets,omitempty"`
 }

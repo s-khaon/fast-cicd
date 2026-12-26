@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+## [0.1.44] - 2026-12-27
+
+### Added
+
+- **构建支持自定义镜像 tag**：`POST /api/v1/spaces/{sid}/projects/{pid}/builds` 新增可选 `tags`（最多 10 个，校验并去重，写入幂等键避免复用旧构建导致新 tag 缺失）；Runner 任务按自定义 tag 推送镜像，未传时沿用 `main-<short>` / `<short>` 默认规则。
+
+### Changed
+
+- **发布流程：K3s 本服务自构建为主、GitHub 手动兜底**：重写 `scripts/ship.sh`，登录部署在 K3s 的 fast-cicd 服务并定位（首次可按 `FAST_CICD_GITHUB_TOKEN` 自动创建）`fast-cicd` 项目，通过平台 Build API 触发 `Dockerfile` + `Dockerfile.runner` 构建并推送自定义 `vX.Y.Z` tag 到 CCR，轮询构建状态并校验两个 artifact 的 registry/repository/tag/digest，再执行 `helm upgrade --atomic --wait --reuse-values` 更新控制面与 Runner，校验 Helm 状态、Deployment 镜像、`/healthz`、`/readyz` 与 `/api/v1/version`，成功后创建并推送 `v*` tag；`v*` tag 推送不再自动触发 GitHub 重型发布，`.github/workflows/release.yml` 改为 `workflow_dispatch` 手动输入 tag/platforms 触发完整兜底（GHCR + CCR、可指定多架构、Goreleaser/SBOM、OCI chart、GitHub Release）；`scripts/release-check.sh` 同步更新 workflow 与 ship.sh 静态断言，并将 gitleaks 扫描范围限定为受跟踪/未忽略文件。
+
 ## [0.1.43] - 2026-12-26
 
 ### Added

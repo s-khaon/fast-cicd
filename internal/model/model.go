@@ -627,6 +627,8 @@ type BuildConfig struct {
 	BuildArgs            map[string]string `json:"build_args"`
 	Secrets              []BuildSecretRef  `json:"secrets"`
 	TimeoutSeconds       int               `json:"timeout_seconds"`
+	// Tags 是自定义镜像 tag；为空时由 buildTags 按 ref/commit 生成默认值。
+	Tags []string `json:"tags,omitempty"`
 	// Targets 支持一个仓库内多个 Dockerfile 同时构建；为空时回退到单 DockerfilePath。
 	Targets []BuildTarget `json:"targets,omitempty"`
 }

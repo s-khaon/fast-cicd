@@ -175,10 +175,32 @@ make release-check                # 同一入口
 make release-snapshot             # goreleaser 快照（需 goreleaser + syft）
 ```
 
-发布流水线 `.github/workflows/release.yml` 在推送 `v*` 标签时执行：
+日常发布以部署在 K3s 的 fast-cicd 服务自构建为主（`scripts/ship.sh`）：
 
+- 平台侧准备：K3s 平台中存在指向 `s-khaon/fast-cicd` 的 `fast-cicd` 项目（源码凭证需 `git_read`，镜像仓库凭证需
+  `registry_push` 且对应 CCR）；首次可提供 `FAST_CICD_GITHUB_TOKEN` 由脚本创建源码凭证与项目，或手动创建项目后
+  由脚本自动发现（也可用 `FAST_CICD_SOURCE_CREDENTIAL_ID` / `FAST_CICD_REGISTRY_CREDENTIAL_ID` 显式指定）。
+- 流程：校验远端 `ref` 与本地 HEAD 一致（平台从远端 Git 构建，不读取本地工作区）-> 登录部署在 K3s 的 fast-cicd
+  API -> 触发 `dockerfile_paths: ["Dockerfile", "Dockerfile.runner"]`、`tags: [vX.Y.Z]`、`build_args: {VERSION, COMMIT}`
+  构建 -> 轮询至 `SUCCEEDED` -> 校验控制面与 Runner 两个 artifact 的 registry/repository/tag/digest ->
+  `helm upgrade --atomic --wait --reuse-values` -> 校验 Helm 状态、Deployment 镜像、`/healthz`、`/readyz` 与
+  `/api/v1/version`（version/commit 一致）-> 推送 `vX.Y.Z` tag。
+- 构建由 K3s 内 `fast-cicd-runner`（rootless BuildKit + 持久缓存）执行；脚本等待构建完成后再执行 Helm 升级，
+  因此不会因替换 Runner Pod 打断本次构建。只推 CCR `linux/amd64` 产物；二进制、SBOM、OCI chart 与多架构镜像
+  仍由完整发布兜底。
+- 配置：`FAST_CICD_URL`（默认 `https://cicd.petpat.top`）、`FAST_CICD_EMAIL` / `FAST_CICD_PASSWORD`（未提供时从集群
+  ConfigMap/Secret 读取 bootstrap 账号）、`FAST_CICD_GITHUB_TOKEN` 等；`--dry-run` 只打印计划，完整参数见
+  `bash scripts/ship.sh --help`。
+- 快路径要求工作区干净、远端 ref 指向当前 HEAD；同一 `vX.Y.Z` 不复用于不同提交（发布锁 `SHIP_LOCK_DIR`）。
+- 自定义 `tags` 需要平台版本包含对应 Build API 能力；首次从旧版本升级时可先手动触发 `release.yml`（或让旧平台用
+  默认 tag 构建一次）完成平台升级，之后日常发布即可直接使用 `ship.sh`。
+
+完整发布通过 `.github/workflows/release.yml` 手动 `workflow_dispatch` 兜底（`v*` tag 推送不再自动触发）：
+
+- 输入已存在的 `tag`（必须与 `VERSION` 一致）与 `platforms`（默认 `linux/amd64,linux/arm64`），所有 job 均
+  checkout 该 tag。
 - goreleaser：linux/darwin/windows × amd64/arm64 二进制、`checksums.txt`、SBOM、draft release。
-- buildx：控制面（`Dockerfile`）与 Runner（`Dockerfile.runner`）的 `linux/amd64,linux/arm64` 镜像，
+- buildx：控制面（`Dockerfile`）与 Runner（`Dockerfile.runner`）按 `platforms` 输入构建镜像，
   同时推送到腾讯云 CCR（`IMAGE_REPO` / `RUNNER_IMAGE_REPO`）与公开 GHCR
   （`GHCR_IMAGE_REPO` / `GHCR_RUNNER_IMAGE_REPO`）；两者使用同一个 `vX.Y.Z` tag，Runner 二进制
   版本由 `--build-arg VERSION` 注入并在推送后执行 `fast-cicd-runner version` 断言。发布不再需要以旧版本
@@ -186,8 +208,8 @@ make release-snapshot             # goreleaser 快照（需 goreleaser + syft）
 - Helm：`helm package` 后推送 `oci://ghcr.io/s-khaon/charts/fast-cicd`（即
   `oci://ghcr.io/${{ github.repository_owner }}/charts/fast-cicd`），并附加到 release。
 - 发布门禁：`release.yml` 的 `verify` job 先执行 gofmt / vet / build / test、gitleaks、helm lint/template、
-  `node --check` 与 `scripts/release-check.sh`；`binaries`、`images`、`chart` 等发布 job 全部 `needs: verify`，
-  tag 发布与 CI 使用同一组检查。
+  `node --check` 与 `scripts/release-check.sh`；`binaries`、`images`、`chart` 等发布 job 全部 `needs: verify`。
+- PR / main 校验仍由 `.github/workflows/ci.yml` 负责。
 
 注意事项：
 
