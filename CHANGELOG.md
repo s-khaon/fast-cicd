@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.1.43] - 2026-12-26
+
 ### Added
 
 - **集群托管配置实时可见**：部署详情新增「ConfigMap / Secret（集群实时）」卡片，读取当前 namespace 中带有 `app.kubernetes.io/managed-by=fast-cicd` 与 `app.kubernetes.io/instance=<app>` 标签的平台托管对象，只返回名称、Secret 类型、键名与创建时间，绝不读取或回传 Secret 值；无 `list` 权限时给出明确提示，dry-run 模式不访问集群。`WorkloadStatus` 新增 `config_maps`、`secrets`、`config_map_error`、`secret_error`。

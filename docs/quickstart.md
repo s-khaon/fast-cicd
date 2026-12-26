@@ -23,28 +23,28 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 
 ```bash
 helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
-  --version 0.1.42 \
+  --version 0.1.43 \
   --namespace fast-cicd --create-namespace \
   --set ingress.host=fast-cicd.example.com
 ```
 
-默认镜像 tag 为 `v0.1.42`（`image.tag` / `runner.image.tag` 留空时取 `v<appVersion>`，与 release 推送的 `vX.Y.Z` 一致）。使用自建仓库（如腾讯云 CCR）或自定义版本时显式覆盖：
+默认镜像 tag 为 `v0.1.43`（`image.tag` / `runner.image.tag` 留空时取 `v<appVersion>`，与 release 推送的 `vX.Y.Z` 一致）。使用自建仓库（如腾讯云 CCR）或自定义版本时显式覆盖：
 
 ```bash
 helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
-  --version 0.1.42 -n fast-cicd --create-namespace \
-  --set image.repository=ccr.ccs.tencentyun.com/<namespace>/fast-cicd --set image.tag=v0.1.42 \
-  --set runner.image.repository=ccr.ccs.tencentyun.com/<namespace>/fast-cicd-runner --set runner.image.tag=v0.1.42
+  --version 0.1.43 -n fast-cicd --create-namespace \
+  --set image.repository=ccr.ccs.tencentyun.com/<namespace>/fast-cicd --set image.tag=v0.1.43 \
+  --set runner.image.repository=ccr.ccs.tencentyun.com/<namespace>/fast-cicd-runner --set runner.image.tag=v0.1.43
 ```
 
 ## 方式 B：本地 Helm chart（当前仓库）
 
 ```bash
 # 1. 构建并推送镜像（只在这一步需要 Docker/BuildKit）
-docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.42 .
-docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:v0.1.42 .
-docker push registry.example.com/fast-cicd/fast-cicd:v0.1.42
-docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.42
+docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.43 .
+docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:v0.1.43 .
+docker push registry.example.com/fast-cicd/fast-cicd:v0.1.43
+docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.43
 
 # 2. 安装
 helm install fast-cicd ./deploy/helm/fast-cicd \
@@ -53,7 +53,7 @@ helm install fast-cicd ./deploy/helm/fast-cicd \
   --set ingress.host=fast-cicd.example.com
 ```
 
-本地 chart 默认 tag 同为 `v0.1.42`；镜像地址或版本不同时用 `--set image.repository` / `--set image.tag` / `--set runner.image.repository` / `--set runner.image.tag` 覆盖。
+本地 chart 默认 tag 同为 `v0.1.43`；镜像地址或版本不同时用 `--set image.repository` / `--set image.tag` / `--set runner.image.repository` / `--set runner.image.tag` 覆盖。
 
 ## 方式 C：kustomize 离线
 
@@ -73,7 +73,7 @@ kubectl -n fast-cicd rollout status deploy/fast-cicd
 
 ```bash
 # ingress.tls.enabled=true 时必须提供 secretName（证书/私钥的 k8s.io/tls Secret）
-helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd --version 0.1.42 -n fast-cicd \
+helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd --version 0.1.43 -n fast-cicd \
   --reuse-values \
   --set ingress.tls.enabled=true \
   --set ingress.tls.secretName=fast-cicd-tls
@@ -86,7 +86,7 @@ helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd --version 0.1.42 -
 必须显式关闭 `cookieSecure`，否则 HTTP 下登录后拿不到会话：
 
 ```bash
-helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd --version 0.1.42 -n fast-cicd \
+helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd --version 0.1.43 -n fast-cicd \
   --reuse-values --set config.cookieSecure=false   # 仅本地 HTTP 调试
 kubectl -n fast-cicd port-forward svc/fast-cicd 8080:80
 # 浏览器打开 http://127.0.0.1:8080
@@ -123,7 +123,7 @@ curl -fsS http://fast-cicd.example.com/api/v1/version
 ```bash
 # Helm：复用已有 Secret，不会轮换主密钥
 helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
-  --version 0.1.42 -n fast-cicd --reuse-values
+  --version 0.1.43 -n fast-cicd --reuse-values
 # 或本地 chart
 helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd \
   -f examples/helm/values-quickstart.yaml --reuse-values
@@ -141,19 +141,19 @@ chart 可选开启备份 CronJob 与升级前备份 hook：
 ```bash
 # 第一步：创建独立备份 PVC 与 CronJob（旧 release 先完成这一步）
 helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
-  --version 0.1.42 -n fast-cicd --reuse-values \
+  --version 0.1.43 -n fast-cicd --reuse-values \
   --set backup.enabled=true \
   --set backup.retentionDays=14 \
   --set backup.storage.size=20Gi
 
 # 第二步：确认 PVC 与手动/定时备份成功后，开启升级前备份 hook
 helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
-  --version 0.1.42 -n fast-cicd --reuse-values \
+  --version 0.1.43 -n fast-cicd --reuse-values \
   --set backup.enabled=true \
   --set backup.preUpgrade.enabled=true
 ```
 
-生产建议开启 `backup.enabled` 与 `backup.preUpgrade.enabled`；`0.1.6→0.1.42` 的 owner 唯一检查、
+生产建议开启 `backup.enabled` 与 `backup.preUpgrade.enabled`；`0.1.6→0.1.43` 的 owner 唯一检查、
 `0011` 数据修复说明、外部 PG 恢复与失败回滚顺序见 [升级与回滚 runbook](upgrade-rollback.md)。
 首次在旧 release 上同时开启两者时，`pre-upgrade` hook 可能因 PVC 尚未创建而 Pending，因此按上面的两步执行。
 
@@ -172,7 +172,7 @@ helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd --reuse-values \
 - 私有仓库请配置 `imagePullSecrets`，chart 会把它挂到 upgrader SA，Job 也会复制当前 Deployment 的 pull secrets。
 - 只换镜像，不改副本/资源/Env/探针/Ingress；结构变更仍用 Helm。
 - 失败会自动把两个 image 换回旧值；`kubectl -n fast-cicd logs job/<job-name>` 可看 Job 日志。
-- **0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.42；0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。
+- **0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.43；0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。
 - **Helm 升级会覆盖镜像**：每次 `helm upgrade` 后 image 会回到 chart values，需要在页面重新应用期望 digest。
 - 非平台管理员访问 `/api/v1/self/*` 返回 403；授权：
 
