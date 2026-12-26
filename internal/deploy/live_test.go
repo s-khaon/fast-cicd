@@ -4,6 +4,7 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -178,6 +179,66 @@ func TestReadLiveNotFoundReturnsFoundFalse(t *testing.T) {
 	}
 	if live.Found {
 		t.Fatalf("expected found=false: %+v", live)
+	}
+}
+
+func TestInspectListsManagedConfigResourcesWithoutSecretValues(t *testing.T) {
+	ctx := context.Background()
+	labels := map[string]string{
+		"app.kubernetes.io/name":       "web",
+		"app.kubernetes.io/instance":   "web",
+		"app.kubernetes.io/managed-by": "fast-cicd",
+	}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "app-a", Labels: labels},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "registry.example.com/web:1"}}}},
+		},
+	}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-config", Namespace: "app-a", Labels: labels},
+		Data:       map[string]string{"APP_MODE": "prod", "BETA": "1"},
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-secret", Namespace: "app-a", Labels: labels},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"token": []byte("super-secret-token"), "api_key": []byte("another-secret")},
+	}
+	otherAppSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "other-secret", Namespace: "app-a", Labels: map[string]string{
+			"app.kubernetes.io/instance":   "other",
+			"app.kubernetes.io/managed-by": "fast-cicd",
+		}},
+		Data: map[string][]byte{"token": []byte("other-token")},
+	}
+	unmanagedCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "external-config", Namespace: "app-a", Labels: map[string]string{
+			"app.kubernetes.io/instance": "web",
+		}},
+		Data: map[string]string{"EXTERNAL": "1"},
+	}
+	cs := fake.NewSimpleClientset(dep, cm, secret, otherAppSecret, unmanagedCM)
+	cluster := NewKubeClusterWithClients(kube.AuthPayload{}, cs, nil)
+	status, err := cluster.Inspect(ctx, "app-a", "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(status.ConfigMaps) != 1 || status.ConfigMaps[0].Name != "web-config" ||
+		strings.Join(status.ConfigMaps[0].Keys, ",") != "APP_MODE,BETA" {
+		t.Fatalf("config maps = %+v", status.ConfigMaps)
+	}
+	if len(status.Secrets) != 1 || status.Secrets[0].Name != "web-secret" || status.Secrets[0].Type != "Opaque" ||
+		strings.Join(status.Secrets[0].Keys, ",") != "api_key,token" {
+		t.Fatalf("secrets = %+v", status.Secrets)
+	}
+	raw, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"super-secret-token", "another-secret", "other-token", "prod"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("status leaked value %q: %s", forbidden, raw)
+		}
 	}
 }
 

@@ -282,6 +282,68 @@ func managedObject(labels map[string]string, appName string) bool {
 	return labels["app.kubernetes.io/managed-by"] == "fast-cicd" && labels["app.kubernetes.io/instance"] == appName
 }
 
+func managedSelector(appName string) string {
+	return "app.kubernetes.io/managed-by=fast-cicd,app.kubernetes.io/instance=" + appName
+}
+
+// listManagedConfigMaps 只读取平台托管 ConfigMap 的名称、键名与创建时间，不读取键值。
+func (c *KubeCluster) listManagedConfigMaps(ctx context.Context, namespace, appName string) ([]ManagedObjectStatus, error) {
+	list, err := c.cs.CoreV1().ConfigMaps(namespace).List(ctx, metav1.ListOptions{LabelSelector: managedSelector(appName)})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ManagedObjectStatus, 0, len(list.Items))
+	for _, cm := range list.Items {
+		keys := make([]string, 0, len(cm.Data))
+		for key := range cm.Data {
+			keys = append(keys, key)
+		}
+		if len(cm.BinaryData) > 0 {
+			for key := range cm.BinaryData {
+				keys = append(keys, key)
+			}
+		}
+		sort.Strings(keys)
+		out = append(out, ManagedObjectStatus{Name: cm.Name, Keys: keys, CreatedAt: cm.CreationTimestamp.UTC()})
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// listManagedSecrets 只读取平台托管 Secret 的名称、类型、键名与创建时间，不读取值。
+func (c *KubeCluster) listManagedSecrets(ctx context.Context, namespace, appName string) ([]ManagedObjectStatus, error) {
+	list, err := c.cs.CoreV1().Secrets(namespace).List(ctx, metav1.ListOptions{LabelSelector: managedSelector(appName)})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ManagedObjectStatus, 0, len(list.Items))
+	for _, secret := range list.Items {
+		keys := make([]string, 0, len(secret.Data))
+		for key := range secret.Data {
+			keys = append(keys, key)
+		}
+		for key := range secret.StringData {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		out = append(out, ManagedObjectStatus{
+			Name:      secret.Name,
+			Type:      string(secret.Type),
+			Keys:      keys,
+			CreatedAt: secret.CreationTimestamp.UTC(),
+		})
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+func managedReadError(kind, resource string, err error) string {
+	if apierrors.IsForbidden(err) {
+		return "无权读取 " + kind + "，请在 target SA 的 Role 增加 " + resource + " 的 list 权限"
+	}
+	return "读取 " + kind + " 失败"
+}
+
 func sortedKeys(in map[string]bool) []string {
 	out := make([]string, 0, len(in))
 	for key := range in {

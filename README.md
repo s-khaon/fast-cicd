@@ -28,8 +28,8 @@ fast-cicd 把这条链路收进一个自托管平台：**平台不安装/不升�
 | 构建 | rootless BuildKit Runner（pull 模型），无 `docker.sock`、无 `privileged`/`hostPath`；构建参数与 `--secret`；代理与镜像源；Harbor digest 回读；SSE 日志与失败分类；幂等构建；项目级构建并发上限与排队（`max_concurrent_builds`）；租约过期构建后台自动回收（重排或失败收敛）；构建上下文依赖清单生成 CycloneDX SBOM、产物 Ed25519 证明与验签 |
 | AI AppSpec | 从 Dockerfile、已有 K8s 清单、`.env.example` 抽取证据（文件 + 行号）；固定 Schema；逐字段置信度；内置规则 Provider 离线可用，可接 OpenAI 兼容网关 |
 | 确认闸门 | 语义校验拦截端口、digest、privileged、hostPath、hostNetwork、Ingress host 冲突；确定性渲染；清单预览与 diff；不可变 DeployPlan（默认 30 分钟过期） |
-| 部署 | 预检（namespace/RBAC、ResourceQuota、host 冲突、仓库可达、imagePullSecret）→ server-side apply → rollout/readiness；Pod 状态与日志；revision、部署详情与故障诊断（实时状态/事件/日志聚合、根因与排查建议） |
-| 环境晋级 | 项目可配置多个有序部署环境（各绑定 target/namespace）；向导选择环境；成功部署一键晋级到下一环境，可 opt-in 自动晋级；按环境可配置审批开关、人数（1-5 人）与有效期（5-10080 分钟，默认 24h，默认关闭，发起人不可审批自己的请求）；审批请求/通过/拒绝/过期/催办推送通知、人工催办与过期前自动提醒；复用镜像 digest 重新生成目标环境 spec/plan 并部署，不重新构建 |
+| 部署 | 预检（namespace/RBAC、ResourceQuota、host 冲突、仓库可达、imagePullSecret）→ server-side apply → rollout/readiness；Pod 状态与日志；revision、部署详情与故障诊断（实时状态/事件/日志聚合、根因与排查建议）；部署详情实时展示平台托管 ConfigMap / Secret 的名称、类型与键名（不读取 Secret 值） |
+| 环境晋级 | 项目可配置多个有序部署环境（各绑定 target/namespace），项目概览展示环境晋级链、最近部署与直达部署入口；向导选择环境；成功部署一键晋级到下一环境，可 opt-in 自动晋级；按环境可配置审批开关、人数（1-5 人）与有效期（5-10080 分钟，默认 24h，默认关闭，发起人不可审批自己的请求）；审批请求/通过/拒绝/过期/催办推送通知、人工催办与过期前自动提醒；复用镜像 digest 重新生成目标环境 spec/plan 并部署，不重新构建 |
 | 回滚 | 失败自动回滚（CrashLoop、readiness/rollout 超时）；手动回滚支持上一成功 revision 与任意历史成功 revision（详情页列出候选），确认前展示 AppSpec/digest 差异；重新渲染历史 spec 并 apply，**不重新构建**、不依赖 `kubectl rollout undo` |
 | 数据任务 | 与工作负载发布解耦的项目级一次性运维/数据任务：显式镜像或复用最近成功构建产物、环境/Secret/超时配置、目标 namespace 一次性 Job 执行（禁止重试、超时终止）与日志查看；对成功正向执行按回滚命令回滚，同一任务并发互斥；需 target SA 具备 `batch/jobs` create/get/delete 与 `pods` list、`pods/log` get |
 | 平台 | 空间与三角色、AES-256-GCM 凭证加密、kubeconfig/SA token 权限自检、append-only 审计、Helm chart 与 kustomize 离线清单；修改密码后旧会话失效；自助找回密码（SMTP 一次性令牌）；平台管理员用户治理（重置密码/禁用启用）；Runner 注册/心跳/排空管理、单 Runner 独立 Token 签发/轮换/吊销（兼容共享 Token）；多副本共享登录锁定与限流；target 配额与 LimitRange 展示、部署向导/预检配额告警；跨集群凭证引用关系展示与撤销保护 |

@@ -84,6 +84,36 @@ try {
   watchErrors(page, "desktop");
   await login(page);
 
+  // 项目列表：统计卡片、部署目标列、筛选器、READY 状态色与横向溢出。
+  await gotoHash(page, "#/projects");
+  await page.waitForSelector("select[data-filter='projects.flag']");
+  const projectsText = await page.locator("#page").textContent();
+  assert.match(projectsText, /已就绪/, "项目列表应展示就绪统计");
+  assert.match(projectsText, /已绑定目标/, "项目列表应展示目标绑定统计");
+  assert.match(projectsText, /部署目标/, "项目列表应展示部署目标列");
+  assert.ok((await page.locator("#page .badge.ok").count()) > 0, "READY 项目应显示绿色 ok 徽章");
+  assert.equal(await overflowX(page), 0, "项目列表页不应横向溢出");
+
+  // 项目详情：概览环境晋级链、项目构建筛选与项目部署分页。
+  const projectForTabs = await page.evaluate(async () => {
+    const sid = state.space && state.space.id;
+    if (!sid) return "";
+    const res = await fetch(`/api/v1/spaces/${encodeURIComponent(sid)}/projects`);
+    const data = await res.json();
+    return data.items && data.items[0] ? data.items[0].id : "";
+  });
+  assert.ok(projectForTabs, "需要至少一个项目来验证项目概览与分页筛选");
+  await gotoHash(page, `#/projects/${projectForTabs}`);
+  await page.waitForFunction(() => document.querySelector("#page")?.textContent.includes("部署环境与晋级链"));
+  assert.match(await page.locator("#page").textContent(), /最近部署/, "项目概览应展示环境与最近部署");
+  await gotoHash(page, `#/projects/${projectForTabs}/builds`);
+  await page.waitForSelector("input[data-filter^='pbuilds:']");
+  assert.match(await page.locator("#page").textContent(), /构建历史/);
+  await gotoHash(page, `#/projects/${projectForTabs}/deployments`);
+  await page.waitForSelector("input[data-filter^='pdeps:']");
+  assert.match(await page.locator("#page").textContent(), /部署记录/);
+  await gotoHash(page, "#/projects");
+
   // 审计：默认 10 条，选择 20 / 50 后列表与分页器同步，重渲染后保持。
   await gotoHash(page, "#/settings/audit");
   await waitPager(page);
@@ -145,6 +175,12 @@ try {
   assert.equal(info.current, "1 / 2");
   assert.equal(await overflowX(page), 0, "构建页不应横向溢出");
 
+  // 全局部署：环境列与环境筛选。
+  await gotoHash(page, "#/deployments");
+  await page.waitForSelector("select[data-filter='deployments.env']");
+  assert.match(await page.locator("#page").textContent(), /环境 \/ Namespace/);
+  assert.equal(await overflowX(page), 0, "部署列表页不应横向溢出");
+
   // 部署详情：实时状态异步加载、加载态、超时失败提示与按钮恢复。
   const depTarget = await page.evaluate(async () => {
     const sid = state.space && state.space.id;
@@ -175,6 +211,8 @@ try {
       fetched_at: new Date().toISOString(),
       pods: [{ name: "ui-regression-pod", phase: "Running", ready: true, restarts: 0, node: "ui-regression-node", containers: [{ name: "app", ready: true, restart_count: 0 }] }],
       events: [{ last_seen: new Date().toISOString(), type: "Normal", reason: "Started", object: "Pod/ui-regression-pod", message: "Started container app" }],
+      config_maps: [{ name: "ui-regression-config", keys: ["APP_MODE"], created_at: new Date().toISOString() }],
+      secrets: [{ name: "ui-regression-secret", type: "Opaque", keys: ["API_KEY"], created_at: new Date().toISOString() }],
     },
   };
   const statusPattern = `**/api/v1/deployments/${depTarget.id}/status`;
@@ -202,6 +240,11 @@ try {
   assert.match(await statusBtn.textContent(), /读取实时状态/);
   assert.match(await page.locator("#page").textContent(), /集群实时快照/);
   assert.match(await page.locator("#page").textContent(), /期望副本/);
+  const managedText = await page.locator("#page").textContent();
+  assert.match(managedText, /ConfigMap \/ Secret（集群实时）/);
+  assert.match(managedText, /ui-regression-config/);
+  assert.match(managedText, /ui-regression-secret/);
+  assert.match(managedText, /API_KEY/);
 
   depStatusMode = "failure";
   currentStatusGate = statusGate();

@@ -171,23 +171,36 @@ type RolloutResult struct {
 	Conditions []string    `json:"conditions,omitempty"`
 }
 
+// ManagedObjectStatus 是集群中由平台托管的 ConfigMap / Secret 元数据。
+// 只携带名称、类型与键名，不读取也不回传 Secret 值，供部署详情展示。
+type ManagedObjectStatus struct {
+	Name      string    `json:"name"`
+	Type      string    `json:"type,omitempty"`
+	Keys      []string  `json:"keys,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
 // WorkloadStatus 是部署详情页要展示的集群实时快照：
-// Deployment 副本与就绪情况、Pod 列表、以及与该应用相关的事件。
+// Deployment 副本与就绪情况、Pod 列表、平台托管配置对象以及与该应用相关的事件。
 type WorkloadStatus struct {
-	Namespace           string      `json:"namespace"`
-	AppName             string      `json:"app_name"`
-	Found               bool        `json:"found"`
-	DesiredReplicas     int32       `json:"desired_replicas"`
-	UpdatedReplicas     int32       `json:"updated_replicas"`
-	ReadyReplicas       int32       `json:"ready_replicas"`
-	AvailableReplicas   int32       `json:"available_replicas"`
-	UnavailableReplicas int32       `json:"unavailable_replicas"`
-	Generation          int64       `json:"generation"`
-	ObservedGeneration  int64       `json:"observed_generation"`
-	Conditions          []string    `json:"conditions,omitempty"`
-	Pods                []PodStatus `json:"pods,omitempty"`
-	Events              []Event     `json:"events,omitempty"`
-	FetchedAt           time.Time   `json:"fetched_at"`
+	Namespace           string                `json:"namespace"`
+	AppName             string                `json:"app_name"`
+	Found               bool                  `json:"found"`
+	DesiredReplicas     int32                 `json:"desired_replicas"`
+	UpdatedReplicas     int32                 `json:"updated_replicas"`
+	ReadyReplicas       int32                 `json:"ready_replicas"`
+	AvailableReplicas   int32                 `json:"available_replicas"`
+	UnavailableReplicas int32                 `json:"unavailable_replicas"`
+	Generation          int64                 `json:"generation"`
+	ObservedGeneration  int64                 `json:"observed_generation"`
+	Conditions          []string              `json:"conditions,omitempty"`
+	Pods                []PodStatus           `json:"pods,omitempty"`
+	Events              []Event               `json:"events,omitempty"`
+	ConfigMaps          []ManagedObjectStatus `json:"config_maps,omitempty"`
+	Secrets             []ManagedObjectStatus `json:"secrets,omitempty"`
+	ConfigMapError      string                `json:"config_map_error,omitempty"`
+	SecretError         string                `json:"secret_error,omitempty"`
+	FetchedAt           time.Time             `json:"fetched_at"`
 }
 
 // Event 是 namespace 事件中与该应用相关的一条记录。

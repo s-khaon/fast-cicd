@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- **集群托管配置实时可见**：部署详情新增「ConfigMap / Secret（集群实时）」卡片，读取当前 namespace 中带有 `app.kubernetes.io/managed-by=fast-cicd` 与 `app.kubernetes.io/instance=<app>` 标签的平台托管对象，只返回名称、Secret 类型、键名与创建时间，绝不读取或回传 Secret 值；无 `list` 权限时给出明确提示，dry-run 模式不访问集群。`WorkloadStatus` 新增 `config_maps`、`secrets`、`config_map_error`、`secret_error`。
+- **项目环境视图与关键列表筛选**：项目概览新增「部署环境与晋级链」卡片，展示每个环境的 target/namespace、主环境与发布策略、最近部署 revision 与直达部署/配置入口；项目构建历史修复未生效的搜索/状态筛选，并新增取消构建、错误码与分页；项目部署记录新增环境/状态/搜索筛选与分页；全局构建列表新增取消构建、错误码与筛选命中数；全局部署列表新增「环境 / Namespace」列与环境筛选。
+- **部署可靠性状态完善**：构建详情展示 Runner、认领次数、取消请求与租约到期时间；部署详情目标展示 target 名称与 namespace；回滚按钮改为按实际 `rollback_candidates` 判断可用性；构建/镜像部署入口统一校验 READY、目标与权限。
+
 ## [0.1.42] - 2026-12-25
 
 ### Added

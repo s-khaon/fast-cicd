@@ -531,6 +531,16 @@ func (c *KubeCluster) Inspect(ctx context.Context, namespace, appName string) (W
 		status.Pods = pods
 	}
 	status.Events = c.listAppEvents(ctx, namespace, appName, status.Pods)
+	if configMaps, err := c.listManagedConfigMaps(ctx, namespace, appName); err != nil {
+		status.ConfigMapError = managedReadError("ConfigMap", "configmaps", err)
+	} else {
+		status.ConfigMaps = configMaps
+	}
+	if secrets, err := c.listManagedSecrets(ctx, namespace, appName); err != nil {
+		status.SecretError = managedReadError("Secret", "secrets", err)
+	} else {
+		status.Secrets = secrets
+	}
 	return status, nil
 }
 
