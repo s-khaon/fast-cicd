@@ -39,6 +39,14 @@ const (
 	CodeRateLimited             = "RATE_LIMITED"
 	CodeInvalidCurrentPassword  = "INVALID_CURRENT_PASSWORD"
 
+	// Agent Token 与幂等错误码。
+	CodeAgentScopeDenied       = "AGENT_SCOPE_DENIED"
+	CodeAgentTokenExpired      = "AGENT_TOKEN_EXPIRED"
+	CodeAgentTokenRevoked      = "AGENT_TOKEN_REVOKED"
+	CodeAgentApprovalForbidden = "AGENT_APPROVAL_FORBIDDEN"
+	CodeIdempotencyConflict    = "IDEMPOTENCY_CONFLICT"
+	CodeIdempotencyInProgress  = "IDEMPOTENCY_IN_PROGRESS"
+
 	// 系统设置测试邮件错误码。
 	CodeSMTPNotConfigured    = "SMTP_NOT_CONFIGURED"
 	CodeSMTPConnectFailed    = "SMTP_CONNECT_FAILED"

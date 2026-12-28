@@ -80,10 +80,29 @@ func (s *Server) credentialPayload(ctx context.Context, spaceID, credentialID uu
 		}
 		return model.Credential{}, nil, err
 	}
-	if user != nil && cred.Visibility == "private" && cred.OwnerUserID != user.ID {
-		return model.Credential{}, nil, kubeError("CREDENTIAL_FORBIDDEN", "无权使用该私有凭证")
-	}
-	if user != nil {
+	if p := principalFrom(ctx); p != nil && p.isAgent() {
+		if p.token.SpaceID != spaceID {
+			return model.Credential{}, nil, kubeError("NOT_FOUND", "凭证不存在或已撤销")
+		}
+		// Agent 使用项目绑定的凭证属于内部动作：只要求绑定角色具备 credential.use，不要求 credential.* scope。
+		role := p.role
+		if role == nil {
+			loaded, loadErr := s.store.GetRole(ctx, spaceID, p.token.RoleID)
+			if loadErr != nil {
+				if errors.Is(loadErr, store.ErrNotFound) {
+					return model.Credential{}, nil, kubeError("CREDENTIAL_FORBIDDEN", "当前角色缺少 credential.use 权限")
+				}
+				return model.Credential{}, nil, loadErr
+			}
+			role = &loaded
+		}
+		if !authz.Has(*role, authz.CredentialUse) {
+			return model.Credential{}, nil, kubeError("CREDENTIAL_FORBIDDEN", "当前角色缺少 credential.use 权限")
+		}
+	} else if user != nil {
+		if cred.Visibility == "private" && cred.OwnerUserID != user.ID {
+			return model.Credential{}, nil, kubeError("CREDENTIAL_FORBIDDEN", "无权使用该私有凭证")
+		}
 		allowed, permErr := s.hasSpacePermission(ctx, spaceID, user.ID, authz.CredentialUse)
 		if permErr != nil {
 			return model.Credential{}, nil, permErr
@@ -164,6 +183,15 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
+	}
+	if token := agentTokenFrom(r.Context()); token != nil {
+		filtered := make([]model.Project, 0, len(items))
+		for _, item := range items {
+			if tokenAllowsProject(token, item.ID) {
+				filtered = append(filtered, item)
+			}
+		}
+		items = filtered
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }

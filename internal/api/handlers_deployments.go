@@ -96,7 +96,7 @@ func (s *Server) handleDeployPlan(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, envErr)
 		return
 	} else if hasEnv && env.ApprovalRequired {
-		uid := userFrom(r.Context()).ID
+		uid := s.accountID(r.Context())
 		approval, err := s.requestEnvironmentApproval(r.Context(), project, env, spec, plan.ImageDigest, nil, "", &uid, uid)
 		if err != nil {
 			s.writeStoreError(w, r, err)
@@ -125,12 +125,12 @@ func (s *Server) handleDeployPlan(w http.ResponseWriter, r *http.Request) {
 		rollbackOf = &id
 	}
 	// plan 的占用与 revision 计算在 store 的 (target, namespace) 锁内原子完成。
-	deployment, err := s.createDeploymentRecord(r.Context(), project, spec, plan, target, rollbackOf, nil, nil, userFrom(r.Context()).ID)
+	actor := s.accountID(r.Context())
+	deployment, err := s.createDeploymentRecord(r.Context(), project, spec, plan, target, rollbackOf, nil, nil, actor)
 	if err != nil {
 		s.writeDeployError(w, r, err)
 		return
 	}
-	actor := userFrom(r.Context()).ID
 	s.audit(r, &deployment.SpaceID, "deployment.create", "deployment", deployment.ID.String(), "SUCCESS")
 	if s.deployAsync {
 		go s.executeDeployment(context.Background(), deployment, plan, spec, project, target, &actor, true)
@@ -391,7 +391,7 @@ func (s *Server) autoRollback(ctx context.Context, failed model.Deployment, acto
 }
 
 func (s *Server) handleRollbackDeployment(w http.ResponseWriter, r *http.Request) {
-	deployment, project, user, ok := s.authorizeDeployment(w, r, authz.DeploymentRollback, "deployment.rollback")
+	deployment, project, actor, ok := s.authorizeDeployment(w, r, authz.DeploymentRollback, "deployment.rollback")
 	if !ok {
 		return
 	}
@@ -430,7 +430,7 @@ func (s *Server) handleRollbackDeployment(w http.ResponseWriter, r *http.Request
 		s.writeStoreError(w, r, err)
 		return
 	}
-	plan, err := s.createRollbackPlan(r.Context(), project, target, previous, previousSpec, &user.ID)
+	plan, err := s.createRollbackPlan(r.Context(), project, target, previous, previousSpec, &actor)
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
@@ -451,7 +451,7 @@ func (s *Server) handleRollbackDeployment(w http.ResponseWriter, r *http.Request
 		})
 		return
 	}
-	rollbackDeployment, err := s.createDeploymentRecord(r.Context(), project, previousSpec, plan, target, &deployment.ID, nil, nil, user.ID)
+	rollbackDeployment, err := s.createDeploymentRecord(r.Context(), project, previousSpec, plan, target, &deployment.ID, nil, nil, actor)
 	if err != nil {
 		s.writeDeployError(w, r, err)
 		return
@@ -464,11 +464,11 @@ func (s *Server) handleRollbackDeployment(w http.ResponseWriter, r *http.Request
 		"target_revision":   previous.Revision,
 	}
 	if s.deployAsync {
-		go s.executeDeployment(context.Background(), rollbackDeployment, plan, previousSpec, project, target, &user.ID, false)
+		go s.executeDeployment(context.Background(), rollbackDeployment, plan, previousSpec, project, target, &actor, false)
 		writeJSON(w, http.StatusAccepted, response)
 		return
 	}
-	s.executeDeployment(r.Context(), rollbackDeployment, plan, previousSpec, project, target, &user.ID, false)
+	s.executeDeployment(r.Context(), rollbackDeployment, plan, previousSpec, project, target, &actor, false)
 	if latest, err := s.store.GetDeployment(r.Context(), rollbackDeployment.ID); err == nil {
 		rollbackDeployment = latest
 	}
@@ -543,7 +543,7 @@ type retryDeploymentRequest struct {
 // handleRetryDeployment 沿用失败部署的同一 spec 重新生成 plan 并执行。
 // PATCH spec 会生成新 revision，因此重试必须走这里而不是让用户改 spec。
 func (s *Server) handleRetryDeployment(w http.ResponseWriter, r *http.Request) {
-	deployment, project, user, ok := s.authorizeDeployment(w, r, authz.DeploymentCreate, "deployment.retry")
+	deployment, project, actor, ok := s.authorizeDeployment(w, r, authz.DeploymentCreate, "deployment.retry")
 	if !ok {
 		return
 	}
@@ -615,7 +615,7 @@ func (s *Server) handleRetryDeployment(w http.ResponseWriter, r *http.Request) {
 			"spec 已不满足当前校验，请修正后重试", issueDetails(validation.Issues)...)
 		return
 	}
-	plan, err := s.planForSpec(r.Context(), user.ID, spec, project, target, deployment.Namespace, current)
+	plan, err := s.planForSpec(r.Context(), actor, spec, project, target, deployment.Namespace, current)
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
@@ -647,8 +647,8 @@ func (s *Server) handleRetryDeployment(w http.ResponseWriter, r *http.Request) {
 	}
 	// 受审批保护的环境：失败部署重试同样需要审批，审批通过后按同一 spec 重新生成 plan 并部署。
 	if approvalRequired {
-		uid := user.ID
-		approval, err := s.requestEnvironmentApproval(r.Context(), project, env, spec, plan.ImageDigest, nil, "", &uid, user.ID)
+		uid := actor
+		approval, err := s.requestEnvironmentApproval(r.Context(), project, env, spec, plan.ImageDigest, nil, "", &uid, actor)
 		if err != nil {
 			s.writeStoreError(w, r, err)
 			return
@@ -662,18 +662,18 @@ func (s *Server) handleRetryDeployment(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	retried, err := s.createDeploymentRecord(r.Context(), project, spec, plan, target, nil, nil, nil, user.ID)
+	retried, err := s.createDeploymentRecord(r.Context(), project, spec, plan, target, nil, nil, nil, actor)
 	if err != nil {
 		s.writeDeployError(w, r, err)
 		return
 	}
 	s.audit(r, &retried.SpaceID, "deployment.retry", "deployment", retried.ID.String(), "SUCCESS")
 	if s.deployAsync {
-		go s.executeDeployment(context.Background(), retried, plan, spec, project, target, &user.ID, true)
+		go s.executeDeployment(context.Background(), retried, plan, spec, project, target, &actor, true)
 		writeJSON(w, http.StatusAccepted, map[string]any{"deployment": retried, "plan": plan})
 		return
 	}
-	s.executeDeployment(r.Context(), retried, plan, spec, project, target, &user.ID, true)
+	s.executeDeployment(r.Context(), retried, plan, spec, project, target, &actor, true)
 	if latest, err := s.store.GetDeployment(r.Context(), retried.ID); err == nil {
 		retried = latest
 	}
@@ -938,67 +938,90 @@ func (s *Server) handleListDeployments(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user := userFrom(r.Context())
-	allowed, err := s.hasSpacePermission(r.Context(), sid, user.ID, authz.DeploymentRead)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
-			return
-		}
-		s.writeStoreError(w, r, err)
-		return
-	}
-	if !allowed {
-		writePermissionForbidden(w, r, "deployment.list", []string{authz.DeploymentRead}, "当前角色无权执行该操作")
+	if err := s.checkSpaceAccess(r.Context(), sid, pid, "", false, authz.DeploymentRead); err != nil {
+		s.writeAccessError(w, r, err, "deployment.list", []string{authz.DeploymentRead})
 		return
 	}
 	if _, err := s.store.GetProject(r.Context(), sid, pid); err != nil {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	items, err := s.store.ListDeploymentsByProject(r.Context(), pid, 50)
+	token := agentTokenFrom(r.Context())
+	envQuery := strings.TrimSpace(r.URL.Query().Get("environment"))
+	if token != nil && envQuery != "" && !tokenAllowsEnv(token, envQuery) {
+		writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+		return
+	}
+	statusQuery := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("status")))
+	limit, ok := pageLimit(w, r)
+	if !ok {
+		return
+	}
+	offset, ok := pageOffset(w, r)
+	if !ok {
+		return
+	}
+	items, err := s.store.ListDeploymentsByProject(r.Context(), pid, 200)
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	for i := range items {
-		items[i] = s.enrichDeploymentBuild(r.Context(), items[i])
+	filtered := make([]model.Deployment, 0, len(items))
+	for _, item := range items {
+		if envQuery != "" && item.Environment != envQuery {
+			continue
+		}
+		if statusQuery != "" && item.Status != statusQuery {
+			continue
+		}
+		if token != nil && len(token.EnvironmentNames) > 0 && !tokenAllowsEnv(token, item.Environment) {
+			continue
+		}
+		filtered = append(filtered, item)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	if offset > len(filtered) {
+		offset = len(filtered)
+	}
+	end := offset + limit
+	nextCursor := ""
+	if end < len(filtered) {
+		nextCursor = encodeOffsetCursor(end)
+	} else {
+		end = len(filtered)
+	}
+	page := filtered[offset:end]
+	for i := range page {
+		page[i] = s.enrichDeploymentBuild(r.Context(), page[i])
+	}
+	resp := map[string]any{"items": page}
+	if nextCursor != "" {
+		resp["next_cursor"] = nextCursor
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
-// authorizeDeployment 校验部署所属空间角色。
-func (s *Server) authorizeDeployment(w http.ResponseWriter, r *http.Request, perm, action string) (model.Deployment, model.Project, *model.User, bool) {
+// authorizeDeployment 校验部署所属空间角色/Token 权限与约束，并返回写入审计所需的账户 ID。
+func (s *Server) authorizeDeployment(w http.ResponseWriter, r *http.Request, perm, action string) (model.Deployment, model.Project, uuid.UUID, bool) {
 	id, err := uuid.Parse(chi.URLParam(r, "did"))
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
-		return model.Deployment{}, model.Project{}, nil, false
+		return model.Deployment{}, model.Project{}, uuid.Nil, false
 	}
 	deployment, err := s.store.GetDeployment(r.Context(), id)
 	if err != nil {
 		s.writeStoreError(w, r, err)
-		return model.Deployment{}, model.Project{}, nil, false
+		return model.Deployment{}, model.Project{}, uuid.Nil, false
 	}
 	project, err := s.store.GetProject(r.Context(), deployment.SpaceID, deployment.ProjectID)
 	if err != nil {
 		s.writeStoreError(w, r, err)
-		return model.Deployment{}, model.Project{}, nil, false
+		return model.Deployment{}, model.Project{}, uuid.Nil, false
 	}
-	user := userFrom(r.Context())
-	allowed, err := s.hasSpacePermission(r.Context(), deployment.SpaceID, user.ID, perm)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
-			return model.Deployment{}, model.Project{}, nil, false
-		}
-		s.writeStoreError(w, r, err)
-		return model.Deployment{}, model.Project{}, nil, false
+	if err := s.checkSpaceAccess(r.Context(), deployment.SpaceID, deployment.ProjectID, deployment.Environment, true, perm); err != nil {
+		s.writeAccessError(w, r, err, action, []string{perm})
+		return model.Deployment{}, model.Project{}, uuid.Nil, false
 	}
-	if !allowed {
-		writePermissionForbidden(w, r, action, []string{perm}, "当前角色无权执行该操作")
-		return model.Deployment{}, model.Project{}, nil, false
-	}
-	return deployment, project, user, true
+	return deployment, project, s.accountID(r.Context()), true
 }
 
 func (s *Server) createRollbackPlan(ctx context.Context, project model.Project, target model.Target, previous model.Deployment, previousSpec model.DeploymentSpec, actor *uuid.UUID) (model.DeployPlan, error) {

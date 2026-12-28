@@ -5,6 +5,21 @@
 
 ## [Unreleased]
 
+## [0.1.47] - 2026-12-28
+
+### Added
+
+- **Agent Token 与最小权限认证**：新增 `fcag_<uuid>_<secret>` 机器身份（`agent_tokens` 表仅存加盐 SHA-256 哈希，明文仅创建时返回一次），支持 scope、绑定角色（禁止 owner）、`project_ids` / `environment_names` 资源约束、过期与撤销、`last_used_at`；人类会话可通过 `GET/POST /api/v1/spaces/{sid}/agent-tokens` 与 `POST .../{tid}/revoke` 管理，Agent Token 自身不可管理 Token。所有 Agent 请求按「scope ∩ 角色权限 ∩ 项目/环境约束」判定，越权或不存在的资源统一返回 404 不泄露存在性，审批接口返回 `403 AGENT_APPROVAL_FORBIDDEN`，撤销/过期分别返回 `401 AGENT_TOKEN_REVOKED` / `AGENT_TOKEN_EXPIRED`。
+- **OpenAPI 3.1 契约**：新增 `api/openapi.yaml` 并通过 `GET /api/v1/openapi.yaml`（及 `/openapi.yaml`）公开，覆盖 P0 全部 32 个操作，声明 `x-agent`（scope / mutating / danger / approval / idempotent / cli）、Bearer 认证、错误 Envelope、分页与幂等参数；新增契约与 Agent 路由白名单一致性测试。
+- **Idempotency-Key 与审计增强**：写请求支持 `Idempotency-Key`（按 token + method + path + key 存储 24 小时），同键同请求体回放原响应并标记 `Idempotency-Replayed: true`，同键不同请求体返回 `409 IDEMPOTENCY_CONFLICT`，处理中返回 `409 IDEMPOTENCY_IN_PROGRESS`；审计事件新增 `actor_type=agent_token`、`token_id`、`token_name`、`operation_id`、`idempotency_key`、`replayed`，幂等重放额外记录 `agent.idempotency.replay`。审批记录新增 `requested_by_token_id`，Agent 仅可查看/取消自身发起的审批。
+- **Agent CLI**：复用 `fast-cicd` 二进制新增 `auth whoami`、`project list|get|envs|images`、`build list|trigger|get|wait|logs|cancel`、`deploy plan|show-plan|diff|apply|promote|list|get|status|wait|diagnostics|logs|pods|pod-logs|manifest|rollback|retry`、`approval list|cancel`；支持 flag > 环境变量 > `~/.config/fast-cicd/config.yaml` 配置优先级、`--json` 单文档稳定输出、`--quiet`、稳定退出码（2/3/4/5/6/7/8/9/10/11）、自动生成并复用 `Idempotency-Key`、SSE 日志归一化为 `{"logs":"..."}`、`--wait` 轮询终态；兼容各接口实体直出或以 `build` / `deployment` / `project` / `approval` 包裹的响应形态。
+- **分页与列表**：新增 `GET /spaces/{sid}/projects/{pid}/builds`（`ref` / `status` 过滤与 `limit` / `cursor` 分页）；`deployments` 列表支持分页过滤并对 Agent 按环境约束过滤；响应头补充 `X-Request-Id` 与 `X-Server-Version`。
+
+### Fixed
+
+- **Agent 路由白名单匹配**：修复嵌套路由（`/spaces/{sid}/...`）在分组鉴权中间件中仅能拿到 chi 挂载通配 pattern 导致白名单误拒的问题，改为按预编译路径模板匹配请求路径，并在上下文中携带 `operationId` 供审计使用。
+- **Agent CLI 响应解析与等待逻辑**：修复 `build trigger`、`build get/wait`、`deploy get/status/apply/promote/rollback/retry --wait` 等命令在真实 API 使用 `{build}` / `{deployment}` / `{project}` / `{approval}` 响应包裹时无法提取实体 ID 与终态的问题；`--quiet` 输出恢复正确 ID，`--wait` 不再因包裹状态为空而超时，并修复 `deploy list` 的数值 `revision` 与 `deploy pods` 的布尔 `ready` 人类可读输出。
+
 ## [0.1.46] - 2026-12-28
 
 ### Fixed

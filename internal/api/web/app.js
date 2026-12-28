@@ -68,6 +68,67 @@ function sourceLabel(kind) {
   return { github: "GitHub", gitlab: "自建 GitLab", ssh_path: "SSH 路径", demo: "内置示例" }[kind] || kind || "—";
 }
 
+// sourceCommitUrl 生成代码平台的提交页面地址；来源不支持或信息不足时返回空串。
+function sourceCommitUrl(project, sourceConnection, sha) {
+  const commit = String(sha || "").trim();
+  if (!commit || !/^[0-9a-f]{4,64}$/i.test(commit)) return "";
+  const kind = (sourceConnection && sourceConnection.kind) || (project && project.source_kind) || "";
+  if (kind !== "github" && kind !== "gitlab") return "";
+  let repo = String((project && project.repo_ref) || (sourceConnection && sourceConnection.path) || "").trim();
+  if (!repo) return "";
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(repo)) {
+    try {
+      repo = new URL(repo).pathname;
+    } catch (_) {
+      return "";
+    }
+  }
+  repo = repo.replace(/\.git$/i, "").replace(/^\/+|\/+$/g, "");
+  const segments = repo ? repo.split("/") : [];
+  if (!segments.length || segments.some((segment) => !segment || segment === "." || segment === "..")) return "";
+  const repoPath = segments.map(encodeURIComponent).join("/");
+  const endpoint = String((sourceConnection && sourceConnection.endpoint) || "").trim();
+  let base = "";
+  if (kind === "github") {
+    base = "https://github.com";
+    if (endpoint) {
+      try {
+        const url = new URL(endpoint);
+        if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+        if (url.hostname === "github.com" || url.hostname === "www.github.com" || url.hostname === "api.github.com") {
+          base = "https://github.com";
+        } else {
+          base = `${url.origin}${url.pathname.replace(/\/api\/v3\/?$/i, "").replace(/\/+$/, "")}`;
+        }
+      } catch (_) {
+        return "";
+      }
+    }
+  } else {
+    if (!endpoint) return "";
+    try {
+      const url = new URL(endpoint);
+      if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+      base = `${url.origin}${url.pathname.replace(/\/api\/v4\/?$/i, "").replace(/\/+$/, "")}`;
+    } catch (_) {
+      return "";
+    }
+  }
+  base = base.replace(/\/+$/, "");
+  return kind === "github"
+    ? `${base}/${repoPath}/commit/${encodeURIComponent(commit)}`
+    : `${base}/${repoPath}/-/commit/${encodeURIComponent(commit)}`;
+}
+
+function sourceCommitLinkHtml(project, sourceConnection, sha, className = "", label = "") {
+  const url = sourceCommitUrl(project, sourceConnection, sha);
+  if (!url) return "";
+  const kind = (sourceConnection && sourceConnection.kind) || (project && project.source_kind) || "";
+  const full = String(sha || "").trim();
+  const cls = className ? ` class="${className}"` : "";
+  return `<a${cls} href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="在 ${esc(sourceLabel(kind))} 查看提交 ${esc(full)}">${esc(label || full.slice(0, 8))}</a>`;
+}
+
 // ---------- 帮助层 ----------
 const HELP_CONCEPTS = [
   ["空间", "团队协作的边界：成员、凭证、target、项目都属于某个空间。", "不用填，登录后已选好；左上角切换。"],
@@ -1303,7 +1364,7 @@ function allBuilds() {
   for (const project of state.projects) {
     const data = detailOf(project.id);
     for (const build of (data && data.builds) || []) {
-      rows.push({ ...build, _project: project });
+      rows.push({ ...build, _project: project, _source_connection: (data && data.source_connection) || null });
     }
   }
   return rows.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
@@ -1631,13 +1692,19 @@ function renderOverview() {
     <div class="kpi"><div class="k-label">部署记录</div><div class="k-value">${deps.length}</div><div class="k-note">含回滚产生的新 revision</div></div>
   </div>`;
 
-  const buildRows = builds.slice(0, 6).map((build) => [
-    td(`<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build._project.name)}</div>`),
-    td(badge(build.status)),
-    td(esc(build.ref || "—"), "mono col-optional"),
-    td(esc(fmtDuration(build.started_at || build.created_at, build.finished_at)), "col-optional"),
-    td(esc(fmtTime(build.created_at)), "col-optional"),
-  ]);
+  const buildRows = builds.slice(0, 6).map((build) => {
+    const commitLink = sourceCommitLinkHtml(build._project, build._source_connection, build.commit_sha, "cell-title");
+    const commitCell = commitLink
+      ? `${commitLink}<div class="cell-sub">${esc(build._project.name)} · <a href="#/builds/${build.id}">${esc(build.id.slice(0, 8))}</a></div>`
+      : `<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build._project.name)}</div>`;
+    return [
+      td(commitCell),
+      td(badge(build.status)),
+      td(esc(build.ref || "—"), "mono col-optional"),
+      td(esc(fmtDuration(build.started_at || build.created_at, build.finished_at)), "col-optional"),
+      td(esc(fmtTime(build.created_at)), "col-optional"),
+    ];
+  });
   const depRows = deps.slice(0, 6).map((dep) => [
     td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a><div class="cell-sub">${esc(dep._project.name)}</div>`),
     td(badge(dep.status)),
@@ -1877,8 +1944,12 @@ function projectOverviewTab(project, detail, builds, deps) {
       : build.status === "SUCCEEDED"
         ? `<span class="hint">未被当前部署使用</span>`
         : `<span class="hint">—</span>`;
+    const commitLink = sourceCommitLinkHtml(project, sc, build.commit_sha, "cell-title");
+    const commitCell = commitLink
+      ? `${commitLink}<div class="cell-sub">${esc(build.ref || "—")} · <a href="#/builds/${build.id}">${esc(build.id.slice(0, 8))}</a></div>`
+      : `<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.ref || "—")}</div>`;
     return [
-      td(`<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.ref || "—")}</div>`),
+      td(commitCell),
       td(`${badge(build.status)}<div class="cell-sub">${esc(fmtTime(build.created_at))}</div>`),
       td(deployCell),
     ];
@@ -2459,8 +2530,12 @@ function projectBuildsTab(projectId, builds, project, detail) {
       : build.status === "SUCCEEDED"
         ? `<span class="hint">未被当前部署使用</span>`
         : `<span class="hint">—</span>`;
+    const commitLink = sourceCommitLinkHtml(project, detail && detail.source_connection, build.commit_sha, "cell-title");
+    const commitCell = commitLink
+      ? `${commitLink}<div class="cell-sub"><a href="#/builds/${build.id}">${esc(build.id)}</a></div>`
+      : `<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.id)}</div>`;
     return [
-      td(`<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.id)}</div>`),
+      td(commitCell),
       td(esc(build.ref || "—"), "mono"),
       td(version ? `<span class="mono">${esc(version)}</span>` : "—", "col-optional"),
       td(`${badge(build.status)}${build.error_code ? `<div class="cell-sub mono">${esc(build.error_code)}</div>` : ""}`),
@@ -3580,8 +3655,12 @@ function renderBuilds() {
     const cancelAction = active && can("build.cancel")
       ? `<button class="btn sm danger" type="button" data-action="cancel-build" data-id="${build.id}">取消</button>`
       : "";
+    const commitLink = sourceCommitLinkHtml(build._project, build._source_connection, build.commit_sha, "cell-title");
+    const commitCell = commitLink
+      ? `${commitLink}<div class="cell-sub mono"><a href="#/builds/${build.id}">${esc(build.id.slice(0, 8))}</a></div>`
+      : `<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub mono">${esc(build.id.slice(0, 8))}</div>`;
     return [
-      td(`<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub mono">${esc(build.id.slice(0, 8))}</div>`),
+      td(commitCell),
       td(`<a href="#/projects/${build._project.id}/builds">${esc(build._project.name)}</a>`, "col-optional"),
       td(esc(build.ref || "—"), "mono col-optional"),
       td(`${badge(build.status)}${build.error_code ? `<div class="cell-sub mono">${esc(build.error_code)}</div>` : ""}`),
@@ -3626,6 +3705,13 @@ function renderBuild(route) {
   const project = data.project;
   const artifacts = data.artifacts || [];
   const timeline = data.timeline || [];
+  const sourceConnection = data.source_connection || (project && detailOf(project.id) && detailOf(project.id).source_connection) || null;
+  const commitHeader = build.commit_sha
+    ? (sourceCommitLinkHtml(project, sourceConnection, build.commit_sha, "mono", build.commit_sha) || `<span class="mono">${esc(build.commit_sha)}</span>`)
+    : `<span class="mono">—</span>`;
+  const commitMeta = build.commit_sha
+    ? (sourceCommitLinkHtml(project, sourceConnection, build.commit_sha, "mono", build.commit_sha) || esc(build.commit_sha))
+    : "—";
   const active = ["QUEUED", "BUILDING", "PUSHING"].includes(build.status);
   const buildArgsText = Object.entries(parseBuildArgsObject(build.build_args)).map(([key, value]) => `${key}=${value}`).join(" · ");
   const autoDeploy = data.auto_deploy;
@@ -3663,7 +3749,7 @@ function renderBuild(route) {
     td(esc(item.to_state || "—")),
     td(esc(fmtTime(item.created_at)), "col-optional"),
   ]);
-  return `${pageHead(`构建 ${esc(build.id.slice(0, 8))}`, `${esc(project ? project.name : "—")} · <span class="mono">${esc(build.commit_sha || "—")}</span>`, `
+  return `${pageHead(`构建 ${esc(build.id.slice(0, 8))}`, `${esc(project ? project.name : "—")} · ${commitHeader}`, `
       <span id="build-live" class="badge ${statusTone(build.status)}">${esc(build.status)}${build.error_code ? ` · ${esc(build.error_code)}` : ""}</span>
       <button class="btn" type="button" data-action="refresh">刷新</button>
       ${active ? `<button class="btn danger" type="button" data-action="cancel-build" data-id="${build.id}" ${disabledAttr(can("build.cancel"), "build.cancel")}>取消构建</button>` : ""}
@@ -3684,7 +3770,7 @@ function renderBuild(route) {
             <div class="meta-item"><div class="m-label">项目</div><div class="m-value">${esc(project ? project.name : "—")}</div></div>
             <div class="meta-item"><div class="m-label">分支 / Ref</div><div class="m-value">${esc(build.ref || "—")}</div></div>
             <div class="meta-item"><div class="m-label">构建参数</div><div class="m-value mono-wrap">${esc(buildArgsText || "—")}</div></div>
-            <div class="meta-item"><div class="m-label">提交</div><div class="m-value">${esc(build.commit_sha || "—")}</div></div>
+            <div class="meta-item"><div class="m-label">提交</div><div class="m-value">${commitMeta}</div></div>
             <div class="meta-item"><div class="m-label">Runner</div><div class="m-value">${esc(build.runner_id || "—")}</div></div>
             <div class="meta-item"><div class="m-label">认领 / 取消</div><div class="m-value">${esc(String(build.claim_count || 0))} 次${build.cancel_requested ? " · 已请求取消" : ""}</div></div>
             <div class="meta-item"><div class="m-label">租约到期</div><div class="m-value">${esc(fmtTime(build.lease_expires_at))}</div></div>

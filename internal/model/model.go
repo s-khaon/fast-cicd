@@ -332,15 +332,40 @@ type OnboardingState struct {
 
 // AuditEvent 对应 audit_event 表（append-only）。
 type AuditEvent struct {
-	ID           uuid.UUID  `json:"id"`
-	SpaceID      *uuid.UUID `json:"space_id,omitempty"`
-	ActorID      *uuid.UUID `json:"actor_id,omitempty"`
-	Action       string     `json:"action"`
-	ResourceType string     `json:"resource_type"`
-	ResourceID   string     `json:"resource_id"`
-	Result       string     `json:"result"`
-	RequestID    string     `json:"request_id"`
-	CreatedAt    time.Time  `json:"created_at"`
+	ID             uuid.UUID  `json:"id"`
+	SpaceID        *uuid.UUID `json:"space_id,omitempty"`
+	ActorID        *uuid.UUID `json:"actor_id,omitempty"`
+	ActorType      string     `json:"actor_type,omitempty"`
+	TokenID        *uuid.UUID `json:"token_id,omitempty"`
+	TokenName      string     `json:"token_name,omitempty"`
+	OperationID    string     `json:"operation_id,omitempty"`
+	IdempotencyKey string     `json:"idempotency_key,omitempty"`
+	Replayed       bool       `json:"replayed,omitempty"`
+	Action         string     `json:"action"`
+	ResourceType   string     `json:"resource_type"`
+	ResourceID     string     `json:"resource_id"`
+	Result         string     `json:"result"`
+	RequestID      string     `json:"request_id"`
+	CreatedAt      time.Time  `json:"created_at"`
+}
+
+// AgentToken 是机器身份元数据；明文密钥只在创建时返回一次，库中仅存加盐哈希。
+type AgentToken struct {
+	ID               uuid.UUID   `json:"id"`
+	SpaceID          uuid.UUID   `json:"space_id"`
+	Name             string      `json:"name"`
+	TokenPrefix      string      `json:"token_prefix"`
+	SecretHash       string      `json:"-"`
+	RoleID           uuid.UUID   `json:"role_id"`
+	Scopes           []string    `json:"scopes"`
+	ProjectIDs       []uuid.UUID `json:"project_ids"`
+	EnvironmentNames []string    `json:"environment_names"`
+	ExpiresAt        *time.Time  `json:"expires_at,omitempty"`
+	RevokedAt        *time.Time  `json:"revoked_at,omitempty"`
+	LastUsedAt       *time.Time  `json:"last_used_at,omitempty"`
+	CreatedBy        uuid.UUID   `json:"created_by"`
+	CreatedAt        time.Time   `json:"created_at"`
+	UpdatedAt        time.Time   `json:"updated_at"`
 }
 
 // Project 对应 project 表。
@@ -445,6 +470,7 @@ type PromotionApproval struct {
 	RequiredApprovals  int                     `json:"required_approvals"`
 	Status             string                  `json:"status"`
 	RequestedBy        *uuid.UUID              `json:"requested_by,omitempty"`
+	RequestedByTokenID *uuid.UUID              `json:"requested_by_token_id,omitempty"`
 	DecisionNote       string                  `json:"decision_note,omitempty"`
 	DeploymentID       *uuid.UUID              `json:"deployment_id,omitempty"`
 	ExecutionError     string                  `json:"execution_error,omitempty"`

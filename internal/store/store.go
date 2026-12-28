@@ -332,4 +332,31 @@ type Store interface {
 	// CreateDataTaskRun 创建执行记录；同一任务存在活动执行时返回 ErrDataTaskInProgress。
 	CreateDataTaskRun(ctx context.Context, run model.DataTaskRun) (model.DataTaskRun, error)
 	UpdateDataTaskRun(ctx context.Context, runID uuid.UUID, status, errorCode, errorDetail, logText string, started, finished bool) (model.DataTaskRun, error)
+
+	// Agent Token：机器身份元数据与撤销；密钥只存加盐哈希。
+	CreateAgentToken(ctx context.Context, token model.AgentToken) (model.AgentToken, error)
+	GetAgentToken(ctx context.Context, tokenID uuid.UUID) (model.AgentToken, error)
+	ListAgentTokens(ctx context.Context, spaceID uuid.UUID) ([]model.AgentToken, error)
+	RevokeAgentToken(ctx context.Context, spaceID, tokenID uuid.UUID, at time.Time) (model.AgentToken, error)
+	TouchAgentToken(ctx context.Context, tokenID uuid.UUID, at time.Time) error
+
+	// Agent 写操作幂等键：Begin 返回已存在的记录与是否新建；Complete 写回响应。
+	BeginIdempotency(ctx context.Context, rec IdempotencyRecord) (*IdempotencyRecord, bool, error)
+	CompleteIdempotency(ctx context.Context, tokenID uuid.UUID, method, path, key string, status int, contentType string, body []byte) error
+	DeleteIdempotency(ctx context.Context, tokenID uuid.UUID, method, path, key string) error
+}
+
+// IdempotencyRecord 是 Agent Token 写操作的幂等记录。
+type IdempotencyRecord struct {
+	TokenID             uuid.UUID
+	Method              string
+	Path                string
+	Key                 string
+	RequestHash         string
+	State               string
+	ResponseStatus      int
+	ResponseContentType string
+	ResponseBody        []byte
+	CreatedAt           time.Time
+	ExpiresAt           time.Time
 }

@@ -105,7 +105,6 @@ func normalizeBuildTags(raw []string) ([]string, error) {
 }
 
 func (s *Server) authorizeBuild(w http.ResponseWriter, r *http.Request, perm, action string) (model.Build, *model.User, bool) {
-	user := userFrom(r.Context())
 	bid, err := uuid.Parse(chi.URLParam(r, "bid"))
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
@@ -120,20 +119,68 @@ func (s *Server) authorizeBuild(w http.ResponseWriter, r *http.Request, perm, ac
 		s.writeStoreError(w, r, err)
 		return model.Build{}, nil, false
 	}
-	allowed, err := s.hasSpacePermission(r.Context(), build.SpaceID, user.ID, perm)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
-			return model.Build{}, nil, false
-		}
+	if err := s.checkSpaceAccess(r.Context(), build.SpaceID, build.ProjectID, "", false, perm); err != nil {
+		s.writeAccessError(w, r, err, action, []string{perm})
+		return model.Build{}, nil, false
+	}
+	return build, userFrom(r.Context()), true
+}
+
+// handleListProjectBuilds 返回项目构建列表（分页 + 可选 ref/status 过滤）。
+func (s *Server) handleListProjectBuilds(w http.ResponseWriter, r *http.Request) {
+	sid, ok := pathUUID(w, r, "sid", "资源不存在")
+	if !ok {
+		return
+	}
+	pid, ok := pathUUID(w, r, "pid", "资源不存在")
+	if !ok {
+		return
+	}
+	if _, err := s.store.GetProject(r.Context(), sid, pid); err != nil {
 		s.writeStoreError(w, r, err)
-		return model.Build{}, nil, false
+		return
 	}
-	if !allowed {
-		writePermissionForbidden(w, r, action, []string{perm}, "当前角色无权执行该操作")
-		return model.Build{}, nil, false
+	limit, ok := pageLimit(w, r)
+	if !ok {
+		return
 	}
-	return build, user, true
+	offset, ok := pageOffset(w, r)
+	if !ok {
+		return
+	}
+	ref := strings.TrimSpace(r.URL.Query().Get("ref"))
+	status := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("status")))
+	builds, err := s.store.ListBuildsByProject(r.Context(), pid, 100)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	filtered := make([]model.Build, 0, len(builds))
+	for _, b := range builds {
+		if ref != "" && b.Ref != ref {
+			continue
+		}
+		if status != "" && b.Status != status {
+			continue
+		}
+		filtered = append(filtered, b)
+	}
+	if offset > len(filtered) {
+		offset = len(filtered)
+	}
+	end := offset + limit
+	nextCursor := ""
+	if end < len(filtered) {
+		nextCursor = encodeOffsetCursor(end)
+	} else {
+		end = len(filtered)
+	}
+	items := filtered[offset:end]
+	resp := map[string]any{"items": items}
+	if nextCursor != "" {
+		resp["next_cursor"] = nextCursor
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // buildTriggerError 是触发构建时的可分类错误（校验类）。
@@ -502,13 +549,17 @@ func (s *Server) handleGetBuild(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("load auto deploy attempt failed", "build_id", build.ID, "error", err)
 	}
 	artifacts = s.enrichArtifactAttestationStatus(artifacts, build)
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"build":       build,
 		"project":     project,
 		"artifacts":   artifacts,
 		"timeline":    timeline,
 		"auto_deploy": autoDeploy,
-	})
+	}
+	if sc, err := s.store.GetSourceConnection(r.Context(), build.ProjectID); err == nil {
+		resp["source_connection"] = sc
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleCancelBuild(w http.ResponseWriter, r *http.Request) {

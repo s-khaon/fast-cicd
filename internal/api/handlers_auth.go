@@ -231,6 +231,36 @@ type createSpaceRequest struct {
 }
 
 func (s *Server) handleListSpaces(w http.ResponseWriter, r *http.Request) {
+	if token := agentTokenFrom(r.Context()); token != nil {
+		if err := s.checkSpaceAccess(r.Context(), token.SpaceID, uuid.Nil, "", false, authz.ProjectRead); err != nil {
+			s.writeAccessError(w, r, err, "space.list", []string{authz.ProjectRead})
+			return
+		}
+		space, err := s.store.GetSpace(r.Context(), token.SpaceID)
+		if err != nil {
+			s.writeStoreError(w, r, err)
+			return
+		}
+		role, err := s.store.GetRole(r.Context(), token.SpaceID, token.RoleID)
+		if err != nil {
+			s.writeStoreError(w, r, err)
+			return
+		}
+		effective := make([]string, 0, len(role.Permissions))
+		for _, perm := range role.Permissions {
+			if hasAny([]string{perm}, token.Scopes) {
+				effective = append(effective, perm)
+			}
+		}
+		item := model.SpaceWithRole{
+			Space:       space,
+			Role:        role.Name,
+			RoleID:      role.ID,
+			Permissions: effective,
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": []model.SpaceWithRole{item}})
+		return
+	}
 	user := userFrom(r.Context())
 	spaces, err := s.store.ListSpacesForUser(r.Context(), user.ID)
 	if err != nil {

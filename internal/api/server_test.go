@@ -41,6 +41,14 @@ type fakeStore struct {
 	// notifications 是通知渠道的内存实现；nil 时按空列表处理。
 	notifications map[uuid.UUID]model.NotificationChannel
 	resetTokens   map[string]model.PasswordResetToken
+
+	// Agent Token / 幂等 / 项目与审批测试用内存数据。
+	agentTokens       map[uuid.UUID]model.AgentToken
+	idempotency       map[string]store.IdempotencyRecord
+	projects          map[uuid.UUID]model.Project
+	projectsList      []model.Project
+	approvals         map[uuid.UUID]model.PromotionApproval
+	cancelApprovalCnt int
 }
 
 func (f *fakeStore) VerifyRunnerToken(context.Context, string, time.Time) (model.Runner, error) {

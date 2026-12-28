@@ -122,6 +122,15 @@ func (s *Server) handleListEnvironments(w http.ResponseWriter, r *http.Request) 
 		s.writeStoreError(w, r, err)
 		return
 	}
+	if token := agentTokenFrom(r.Context()); token != nil && len(token.EnvironmentNames) > 0 {
+		filtered := make([]model.ProjectEnvironment, 0, len(envs))
+		for _, env := range envs {
+			if tokenAllowsEnv(token, env.Name) {
+				filtered = append(filtered, env)
+			}
+		}
+		envs = filtered
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items":             envs,
 		"primary_target_id": project.TargetID,

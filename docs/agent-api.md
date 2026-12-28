@@ -1,6 +1,6 @@
 # Agent API（OpenAPI）与 Agent CLI 接口规范
 
-状态：设计稿（待评审）
+状态：已实现（P0）
 版本：v0.1
 日期：2026-12-28
 
@@ -223,7 +223,7 @@ Token 的操作审计复用现有 `/audit-events`，按 `actor_type=agent_token`
     "expires_at": "2027-03-01T00:00:00Z"
   },
   "server": {
-    "version": "v0.1.46",
+    "version": "v0.1.47",
     "api_version": "v1",
     "openapi": "/api/v1/openapi.yaml"
   }
@@ -356,7 +356,7 @@ Token 不允许写入命令行日志或 JSON 输出；CLI 必须把 `Authorizati
   "meta": {
     "request_id": "01J...",
     "server": "https://cicd.petpat.top",
-    "server_version": "v0.1.46"
+    "server_version": "v0.1.47"
   }
 }
 ```
@@ -424,12 +424,13 @@ fast-cicd build trigger --project <project-id> --ref <branch-or-tag> \
   [--build-arg KEY=VALUE ...] [--credential <credential-id>] \
   [--idempotency-key <key>] [--wait] [--json]
 fast-cicd build get <build-id> [--json]
+fast-cicd build wait <build-id> [--json]
 fast-cicd build logs <build-id> [--tail N] [--json]
 fast-cicd build cancel <build-id> [--idempotency-key <key>] [--json]
 ```
 
 - `build trigger` 默认直接调用 `triggerBuild`；成功返回 201 或 200（`deduplicated=true`）。
-- `--wait` 轮询 `getBuild` 直到终态（`SUCCEEDED` / `FAILED` / `CANCELED`）；成功退出 0，失败/取消退出 11。
+- `--wait` 轮询 `getBuild` 直到终态（`SUCCEEDED` / `FAILED` / `TIMEOUT` / `CANCELED`）；成功退出 0，失败/超时/取消退出 11。`build wait` 对已存在的构建执行同样的等待逻辑。
 - 未传 `--idempotency-key` 时 CLI 为本次写入生成 UUID，并在内部网络重试时复用；重复执行同一命令可能会生成新构建，Agent 应显式传入稳定 key。
 
 #### 部署计划与执行
@@ -470,6 +471,7 @@ fast-cicd deploy list <project-id> [--environment <env>] [--status <status>] \
   [--limit 50] [--cursor CURSOR] [--json]
 fast-cicd deploy get <deployment-id> [--json]
 fast-cicd deploy status <deployment-id> [--wait] [--json]
+fast-cicd deploy wait <deployment-id> [--json]
 fast-cicd deploy diagnostics <deployment-id> [--json]
 fast-cicd deploy logs <deployment-id> [--tail N] [--json]
 fast-cicd deploy pods <deployment-id> [--json]
@@ -479,8 +481,8 @@ fast-cicd deploy manifest <deployment-id> [--live] [--json]
 ```
 
 - `deploy manifest` 默认读取保存的渲染清单；`--live` 读取集群实时 YAML（服务端已隐藏 `status`、`metadata.managedFields`，Secret 值脱敏为 `<redacted>`）。
-- `deploy logs` / `build logs` 的文本输出直接写 stdout；`--json` 时包装为 `{"ok":true,"data":{"logs":"..."}}` 或按行数组 `{"lines":[...]}`（实现时二选一并固定）。
-- `--wait` 支持 `deploy status`、`deploy apply`、`deploy promote`、`deploy rollback`、`deploy retry`、`build trigger`。
+- `deploy logs` / `build logs` 的文本输出直接写 stdout；`--json` 时固定包装为 `{"ok":true,"data":{"logs":"..."}}`。
+- `--wait` 支持 `deploy status`、`deploy apply`、`deploy promote`、`deploy rollback`、`deploy retry`、`build trigger`；`deploy wait` 等待部署进入终态并返回成功结果，失败退出 11。
 
 #### 回滚、重试与审批查询
 
@@ -509,7 +511,7 @@ fast-cicd approval cancel <approval-id> --project <project-id> \
 | `project images` | `listProjectImages` |
 | `build list` | `listProjectBuilds` |
 | `build trigger` | `triggerBuild`（`--wait` 追加 `getBuild` 轮询） |
-| `build get` | `getBuild` |
+| `build get` / `wait` | `getBuild` |
 | `build logs` | `getBuildLogs` |
 | `build cancel` | `cancelBuild` |
 | `deploy plan` | `generateSpec` →（可选 `patchSpec`）→ `confirmSpec` |
@@ -518,7 +520,7 @@ fast-cicd approval cancel <approval-id> --project <project-id> \
 | `deploy promote` | `promoteEnvironment` |
 | `deploy list` | `listDeployments` |
 | `deploy get` | `getDeployment` |
-| `deploy status` | `getDeploymentStatus` |
+| `deploy status` / `wait` | `getDeploymentStatus` |
 | `deploy diagnostics` | `getDeploymentDiagnostics` |
 | `deploy logs` | `getDeploymentLogs` |
 | `deploy manifest` | `getDeploymentManifest` / `getDeploymentLiveManifest` |
@@ -551,7 +553,7 @@ fast-cicd approval cancel <approval-id> --project <project-id> \
   "meta": {
     "request_id": "01J...",
     "server": "https://cicd.petpat.top",
-    "server_version": "v0.1.46"
+    "server_version": "v0.1.47"
   }
 }
 ```

@@ -306,15 +306,18 @@ func (s *Server) handlePromoteEnvironment(w http.ResponseWriter, r *http.Request
 		s.writeStoreError(w, r, err)
 		return
 	}
-	user := userFrom(r.Context())
+	if err := s.checkSpaceAccess(r.Context(), sid, pid, envName, true, authz.DeploymentCreate); err != nil {
+		s.writeAccessError(w, r, err, "deployment.promote", []string{authz.DeploymentCreate})
+		return
+	}
+	actor := s.accountID(r.Context())
 	if req.Apply {
-		allowed, err := s.hasSpacePermission(r.Context(), sid, user.ID, authz.DeploymentConfirm)
-		if err != nil {
-			s.writeStoreError(w, r, err)
-			return
-		}
-		if !allowed {
-			writePermissionForbidden(w, r, "deployment.promote", []string{authz.DeploymentConfirm}, "直接执行晋级需要 deployment.confirm 权限")
+		if accessErr := s.checkSpaceAccess(r.Context(), sid, pid, envName, true, authz.DeploymentConfirm); accessErr != nil {
+			if errors.Is(accessErr, errAccessPermissionDenied) && agentTokenFrom(r.Context()) == nil {
+				writePermissionForbidden(w, r, "deployment.promote", []string{authz.DeploymentConfirm}, "直接执行晋级需要 deployment.confirm 权限")
+			} else {
+				s.writeAccessError(w, r, accessErr, "deployment.promote", []string{authz.DeploymentConfirm})
+			}
 			return
 		}
 	}
@@ -327,7 +330,7 @@ func (s *Server) handlePromoteEnvironment(w http.ResponseWriter, r *http.Request
 		}
 		fromDeploymentID = did
 	}
-	result, err := s.promoteEnvironment(r.Context(), project, envName, fromDeploymentID, req.Apply, req.IngressHost, user.ID)
+	result, err := s.promoteEnvironment(r.Context(), project, envName, fromDeploymentID, req.Apply, req.IngressHost, actor)
 	if err != nil {
 		s.writePromotionError(w, r, err)
 		return

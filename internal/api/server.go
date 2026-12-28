@@ -53,6 +53,9 @@ const (
 	ctxUser ctxKey = iota
 	ctxMembership
 	ctxRole
+	ctxPrincipal
+	ctxIdempotencyKey
+	ctxReplayed
 )
 
 // BuildInfo 由 main 注入 ldflags 信息。
@@ -300,6 +303,7 @@ func (s *Server) Handler() http.Handler {
 	r.Get("/metrics", s.handleMetrics)
 	r.Get("/healthz", s.handleHealthz)
 	r.Get("/readyz", s.handleReadyz)
+	r.Get("/openapi.yaml", s.handleOpenAPIYAML)
 	r.Get("/", s.handleConsoleAsset("web/index.html", "text/html; charset=utf-8"))
 	r.Get("/app.js", s.handleConsoleAsset("web/app.js", "application/javascript; charset=utf-8"))
 	r.Get("/app.css", s.handleConsoleAsset("web/app.css", "text/css; charset=utf-8"))
@@ -318,6 +322,7 @@ func (s *Server) Handler() http.Handler {
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Use(s.requireJSON)
 		r.Get("/version", s.handleVersion)
+		r.Get("/openapi.yaml", s.handleOpenAPIYAML)
 		r.Get("/supply-chain/public-key", s.handleSupplyChainPublicKey)
 		r.Post("/auth/login", s.handleLogin)
 		r.With(s.rateLimit("register", 10, time.Minute)).Post("/auth/register", s.handleRegister)
@@ -334,6 +339,7 @@ func (s *Server) Handler() http.Handler {
 			r.Post("/auth/logout", s.handleLogout)
 			r.With(s.rateLimitActor("password-change", 5, time.Minute)).Post("/me/password", s.handleChangePassword)
 			r.Get("/me", s.handleMe)
+			r.Get("/agent/me", s.handleAgentMe)
 			r.Get("/ai/status", s.handleAIStatus)
 
 			r.Get("/spaces", s.handleListSpaces)
@@ -343,6 +349,9 @@ func (s *Server) Handler() http.Handler {
 				r.With(s.requirePermission(authz.SpaceRead, "permissions.read")).Get("/permissions", s.handleGetPermissions)
 				r.With(s.requirePermission(authz.SpaceTransfer, "space.transfer")).Post("/transfer", s.handleTransferSpace)
 				r.With(s.requirePermission(authz.RoleRead, "role.list")).Get("/roles", s.handleListRoles)
+				r.With(s.requirePermission(authz.AgentTokenRead, "agent_token.list")).Get("/agent-tokens", s.handleListAgentTokens)
+				r.With(s.requirePermission(authz.AgentTokenManage, "agent_token.create")).Post("/agent-tokens", s.handleCreateAgentToken)
+				r.With(s.requirePermission(authz.AgentTokenManage, "agent_token.revoke")).Post("/agent-tokens/{tid}/revoke", s.handleRevokeAgentToken)
 				r.With(s.requirePermission(authz.RoleManage, "role.create")).Post("/roles", s.handleCreateRole)
 				r.With(s.requirePermission(authz.RoleManage, "role.update")).Patch("/roles/{rid}", s.handleUpdateRole)
 				r.With(s.requirePermission(authz.RoleManage, "role.delete")).Delete("/roles/{rid}", s.handleDeleteRole)
@@ -419,6 +428,7 @@ func (s *Server) Handler() http.Handler {
 				r.With(s.requirePermission(authz.DataTaskRun, "data_task.run")).Post("/projects/{pid}/data-tasks/{tid}/run", s.handleRunDataTask)
 				r.With(s.requirePermission(authz.DataTaskRead, "data_task.run.read")).Get("/projects/{pid}/data-tasks/{tid}/runs/{rid}", s.handleGetDataTaskRun)
 				r.With(s.requirePermission(authz.DataTaskRun, "data_task.rollback")).Post("/projects/{pid}/data-tasks/{tid}/runs/{rid}/rollback", s.handleRollbackDataTaskRun)
+				r.With(s.requirePermission(authz.ProjectRead, "build.list")).Get("/projects/{pid}/builds", s.handleListProjectBuilds)
 				r.With(s.requirePermission(authz.BuildTrigger, "build.create")).Post("/projects/{pid}/builds", s.handleCreateBuild)
 				r.With(s.requirePermission(authz.ProjectBuild, "spec.generate")).Post("/projects/{pid}/specs/generate", s.handleGenerateSpec)
 
@@ -583,6 +593,12 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Content-Security-Policy",
 			"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		if reqID := middleware.GetReqID(r.Context()); reqID != "" {
+			w.Header().Set("X-Request-Id", reqID)
+		}
+		if s.build.Version != "" {
+			w.Header().Set("X-Server-Version", s.build.Version)
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -644,6 +660,15 @@ func (s *Server) requireRunner(next http.Handler) http.Handler {
 func (s *Server) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := bearerToken(r)
+		if token != "" && strings.HasPrefix(token, agentTokenPrefix) {
+			agentToken, status, code, msg := s.authenticateAgentToken(r, token)
+			if status != 0 {
+				writeError(w, r, status, code, msg)
+				return
+			}
+			s.withAgentAuth(next, agentToken).ServeHTTP(w, r)
+			return
+		}
 		if token == "" {
 			if c, err := r.Cookie(sessionCookie); err == nil {
 				token = c.Value
@@ -677,7 +702,9 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			writeError(w, r, http.StatusUnauthorized, CodeAuthRequired, "密码已修改，请重新登录")
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxUser, &user)))
+		ctx := context.WithValue(r.Context(), ctxUser, &user)
+		ctx = context.WithValue(ctx, ctxPrincipal, &principal{user: &user, method: r.Method})
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -689,14 +716,80 @@ func (s *Server) requirePermission(perm, action string) func(http.Handler) http.
 func (s *Server) requireAnyPermission(perms []string, action string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			user := userFrom(r.Context())
-			if user == nil {
+			p := principalFrom(r.Context())
+			if p == nil {
 				writeError(w, r, http.StatusUnauthorized, CodeAuthRequired, "请先登录")
 				return
 			}
 			sid, err := uuid.Parse(chi.URLParam(r, "sid"))
 			if err != nil {
 				writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+				return
+			}
+			if p.isAgent() {
+				token := p.token
+				if token.SpaceID != sid {
+					writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+					return
+				}
+				if !hasAny(perms, token.Scopes) {
+					writeJSON(w, http.StatusForbidden, errorEnvelope{Error: errorBody{
+						Code:                CodeAgentScopeDenied,
+						Message:             "Agent Token 缺少所需 scope",
+						Action:              action,
+						RequiredPermissions: perms,
+						RequestID:           middleware.GetReqID(r.Context()),
+					}})
+					return
+				}
+				role, err := s.store.GetRole(r.Context(), sid, token.RoleID)
+				if err != nil {
+					if errors.Is(err, store.ErrNotFound) {
+						writePermissionForbidden(w, r, action, perms, "当前角色无权执行该操作")
+						return
+					}
+					s.writeStoreError(w, r, err)
+					return
+				}
+				allowed := false
+				for _, perm := range perms {
+					if authz.Has(role, perm) {
+						allowed = true
+						break
+					}
+				}
+				if !allowed {
+					writePermissionForbidden(w, r, action, perms, "当前角色无权执行该操作")
+					return
+				}
+				if pidStr := chi.URLParam(r, "pid"); pidStr != "" {
+					pid, err := uuid.Parse(pidStr)
+					if err != nil || !tokenAllowsProject(token, pid) {
+						writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+						return
+					}
+				}
+				pattern := ""
+				if rctx := chi.RouteContext(r.Context()); rctx != nil {
+					pattern = rctx.RoutePattern()
+				}
+				if strings.Contains(pattern, "/environments/{name}") {
+					name := chi.URLParam(r, "name")
+					if !tokenAllowsEnv(token, name) {
+						writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+						return
+					}
+				}
+				cp := *p
+				cp.role = &role
+				ctx := context.WithValue(r.Context(), ctxPrincipal, &cp)
+				ctx = context.WithValue(ctx, ctxRole, &role)
+				next.ServeHTTP(w, r.WithContext(ctx))
+				return
+			}
+			user := userFrom(r.Context())
+			if user == nil {
+				writeError(w, r, http.StatusUnauthorized, CodeAuthRequired, "请先登录")
 				return
 			}
 			m, err := s.store.GetMembership(r.Context(), sid, user.ID)
@@ -765,6 +858,17 @@ func roleFrom(ctx context.Context) *model.Role {
 
 // hasSpacePermission 用于全局资源（build/spec/plan/deployment）按所属空间做权限判定。
 func (s *Server) hasSpacePermission(ctx context.Context, spaceID, userID uuid.UUID, perm string) (bool, error) {
+	if p := principalFrom(ctx); p != nil && p.isAgent() {
+		err := s.checkSpaceAccess(ctx, spaceID, uuid.Nil, "", false, perm)
+		switch {
+		case err == nil:
+			return true, nil
+		case errors.Is(err, errAccessPermissionDenied), errors.Is(err, errAccessScopeDenied), errors.Is(err, errAccessHidden):
+			return false, nil
+		default:
+			return false, err
+		}
+	}
 	m, err := s.store.GetMembership(ctx, spaceID, userID)
 	if err != nil {
 		return false, err
@@ -851,6 +955,7 @@ func (s *Server) auditAs(r *http.Request, actor, spaceID *uuid.UUID, action, res
 		Result:       result,
 		RequestID:    middleware.GetReqID(r.Context()),
 	}
+	applyAgentAudit(r.Context(), &event)
 	if err := s.store.InsertAuditEvent(r.Context(), event); err != nil {
 		// 审计写入失败不应改变主流程结果，但必须留下错误日志。
 		s.log.Error("write audit event failed", "action", action, "error", err)
@@ -867,6 +972,7 @@ func (s *Server) auditContext(ctx context.Context, actor, spaceID *uuid.UUID, ac
 		ResourceID:   resourceID,
 		Result:       result,
 	}
+	applyAgentAudit(ctx, &event)
 	if err := s.store.InsertAuditEvent(ctx, event); err != nil {
 		s.log.Error("write audit event failed", "action", action, "error", err)
 	}

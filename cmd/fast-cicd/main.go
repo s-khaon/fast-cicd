@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/fast-cicd/fast-cicd/internal/agentcli"
 	"github.com/fast-cicd/fast-cicd/internal/api"
 	"github.com/fast-cicd/fast-cicd/internal/auth"
 	"github.com/fast-cicd/fast-cicd/internal/config"
@@ -35,7 +36,7 @@ import (
 )
 
 var (
-	version = "0.1.46"
+	version = "0.1.47"
 	commit  = "dev"
 )
 
@@ -77,8 +78,10 @@ func main() {
 			fmt.Fprintln(os.Stderr, "fast-cicd maintenance:", err)
 			os.Exit(1)
 		}
+	case "auth", "project", "build", "deploy", "approval":
+		os.Exit(agentcli.Run(os.Args[1:], os.Stdout, os.Stderr))
 	default:
-		fmt.Fprintf(os.Stderr, "usage: fast-cicd [serve|migrate|version|deploy-check|self-upgrade|maintenance]\n")
+		fmt.Fprintf(os.Stderr, "usage: fast-cicd [serve|migrate|version|deploy-check|self-upgrade|maintenance|auth|project|build|deploy|approval]\n")
 		os.Exit(2)
 	}
 }

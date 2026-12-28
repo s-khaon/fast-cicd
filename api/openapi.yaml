@@ -1,0 +1,1346 @@
+# SPDX-License-Identifier: Apache-2.0
+openapi: 3.1.0
+info:
+  title: fast-cicd Agent API
+  version: v0.1.47
+  description: |
+    fast-cicd P0 Agent API 契约。认证使用 `Authorization: Bearer <fcag_token>`。
+    所有写操作支持 `Idempotency-Key`，受保护环境返回 `202 pending_approval`。
+servers:
+  - url: /api/v1
+security:
+  - bearerAuth: []
+paths:
+  /version:
+    get:
+      operationId: getVersion
+      summary: 控制面版本与连通性检查
+      security: []
+      x-agent:
+        scope: public
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: version
+      responses:
+        "200":
+          description: 版本信息
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version:
+                    type: string
+                  commit:
+                    type: string
+  /agent/me:
+    get:
+      operationId: getAgentMe
+      summary: 当前 Token 自检与能力发现
+      x-agent:
+        scope: project.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: auth whoami
+      responses:
+        "200":
+          description: Token 主体与服务端信息
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentMe"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /spaces:
+    get:
+      operationId: listSpaces
+      summary: 列出 Token 所属空间
+      x-agent:
+        scope: project.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: project list
+      responses:
+        "200":
+          description: 空间列表（Agent 仅返回所属空间）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SpaceWithRole"
+  /spaces/{sid}/projects:
+    parameters:
+      - $ref: "#/components/parameters/SpaceID"
+    get:
+      operationId: listProjects
+      summary: 列出空间内 Token 可访问的项目
+      x-agent:
+        scope: project.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: project list
+      responses:
+        "200":
+          description: 项目列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Project"
+  /spaces/{sid}/projects/{pid}:
+    parameters:
+      - $ref: "#/components/parameters/SpaceID"
+      - $ref: "#/components/parameters/ProjectID"
+    get:
+      operationId: getProject
+      summary: 项目详情（保留内嵌 builds）
+      x-agent:
+        scope: project.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: project get
+      responses:
+        "200":
+          description: 项目详情
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Project"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /spaces/{sid}/projects/{pid}/builds:
+    parameters:
+      - $ref: "#/components/parameters/SpaceID"
+      - $ref: "#/components/parameters/ProjectID"
+    get:
+      operationId: listProjectBuilds
+      summary: 项目构建列表（分页与过滤）
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+        - name: ref
+          in: query
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            type: string
+      x-agent:
+        scope: project.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: build list
+      responses:
+        "200":
+          description: 构建列表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BuildPage"
+    post:
+      operationId: triggerBuild
+      summary: 触发构建
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TriggerBuildRequest"
+      x-agent:
+        scope: build.trigger
+        mutating: true
+        danger: medium
+        approval: none
+        idempotent: true
+        cli: build trigger
+      responses:
+        "201":
+          description: 新构建
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Build"
+        "200":
+          description: 命中内容幂等，返回既有构建
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Build"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /spaces/{sid}/projects/{pid}/environments:
+    parameters:
+      - $ref: "#/components/parameters/SpaceID"
+      - $ref: "#/components/parameters/ProjectID"
+    get:
+      operationId: listProjectEnvironments
+      summary: 项目环境与审批配置
+      x-agent:
+        scope: project.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: project envs
+      responses:
+        "200":
+          description: 环境列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ProjectEnvironment"
+                  primary_target_id:
+                    type: string
+                  max_environments:
+                    type: integer
+  /spaces/{sid}/projects/{pid}/images:
+    parameters:
+      - $ref: "#/components/parameters/SpaceID"
+      - $ref: "#/components/parameters/ProjectID"
+    get:
+      operationId: listProjectImages
+      summary: 项目镜像与 digest
+      x-agent:
+        scope: project.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: project images
+      responses:
+        "200":
+          description: 镜像列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+  /spaces/{sid}/projects/{pid}/specs/generate:
+    parameters:
+      - $ref: "#/components/parameters/SpaceID"
+      - $ref: "#/components/parameters/ProjectID"
+    post:
+      operationId: generateSpec
+      summary: 基于构建产物生成部署 spec
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                build_id:
+                  type: string
+                artifact_id:
+                  type: string
+                ai_provider:
+                  type: string
+                ingress_host:
+                  type: string
+                environment:
+                  type: string
+                sync_cluster:
+                  type: boolean
+      x-agent:
+        scope: project.build
+        mutating: true
+        danger: medium
+        approval: none
+        idempotent: true
+        cli: deploy plan
+      responses:
+        "201":
+          description: 生成的 spec 与校验结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  spec:
+                    $ref: "#/components/schemas/DeploymentSpec"
+                  validation:
+                    type: object
+                  environment:
+                    type: string
+  /spaces/{sid}/projects/{pid}/environments/{name}/promote:
+    parameters:
+      - $ref: "#/components/parameters/SpaceID"
+      - $ref: "#/components/parameters/ProjectID"
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      operationId: promoteEnvironment
+      summary: 晋级到目标环境（apply=false 预览，apply=true 执行/走审批）
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                from_deployment_id:
+                  type: string
+                apply:
+                  type: boolean
+                ingress_host:
+                  type: string
+      x-agent:
+        scope: deployment.create
+        extra_scopes:
+          - deployment.confirm
+        mutating: true
+        danger: high
+        approval: environment
+        idempotent: true
+        cli: deploy promote
+      responses:
+        "201":
+          description: apply=false 晋级预览
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PromotionResponse"
+        "202":
+          description: pending_approval 或已接受异步部署
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PromotionResponse"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /spaces/{sid}/projects/{pid}/deployments:
+    parameters:
+      - $ref: "#/components/parameters/SpaceID"
+      - $ref: "#/components/parameters/ProjectID"
+    get:
+      operationId: listDeployments
+      summary: 项目部署列表（筛选与分页）
+      parameters:
+        - name: environment
+          in: query
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            type: string
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      x-agent:
+        scope: deployment.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: deploy list
+      responses:
+        "200":
+          description: 部署列表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeploymentPage"
+  /spaces/{sid}/projects/{pid}/approvals:
+    parameters:
+      - $ref: "#/components/parameters/SpaceID"
+      - $ref: "#/components/parameters/ProjectID"
+    get:
+      operationId: listApprovals
+      summary: 查看 Token 自己发起的审批状态
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [PENDING, APPROVED, REJECTED, CANCELED, EXPIRED]
+      x-agent:
+        scope: deployment.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: approval list
+      responses:
+        "200":
+          description: 审批列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/PromotionApproval"
+  /spaces/{sid}/projects/{pid}/approvals/{aid}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/SpaceID"
+      - $ref: "#/components/parameters/ProjectID"
+      - name: aid
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      operationId: cancelApproval
+      summary: 取消 Token 自己发起的待审批请求
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                comment:
+                  type: string
+      x-agent:
+        scope: deployment.create
+        mutating: true
+        danger: medium
+        approval: none
+        idempotent: true
+        cli: approval cancel
+      responses:
+        "200":
+          description: 取消结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                  approval:
+                    $ref: "#/components/schemas/PromotionApproval"
+  /builds/{bid}:
+    parameters:
+      - name: bid
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getBuild
+      summary: 构建详情
+      x-agent:
+        scope: build.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: build get
+      responses:
+        "200":
+          description: 构建
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Build"
+  /builds/{bid}/logs:
+    parameters:
+      - name: bid
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getBuildLogs
+      summary: 构建日志（SSE 流，CLI 归一化为文本/JSON）
+      x-agent:
+        scope: build.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: build logs
+      responses:
+        "200":
+          description: 日志事件流
+          content:
+            text/event-stream:
+              schema:
+                type: string
+  /builds/{bid}/cancel:
+    parameters:
+      - name: bid
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      operationId: cancelBuild
+      summary: 取消构建
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      x-agent:
+        scope: build.cancel
+        mutating: true
+        danger: medium
+        approval: none
+        idempotent: true
+        cli: build cancel
+      responses:
+        "200":
+          description: 取消后的构建
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Build"
+  /specs/{spec_id}:
+    parameters:
+      - name: spec_id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getSpec
+      summary: 部署 spec 详情
+      x-agent:
+        scope: deployment.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: deploy plan
+      responses:
+        "200":
+          description: spec
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeploymentSpec"
+    patch:
+      operationId: patchSpec
+      summary: 修改 AppSpec 字段
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [app_spec]
+              properties:
+                app_spec:
+                  type: object
+                note:
+                  type: string
+      x-agent:
+        scope: deployment.create
+        mutating: true
+        danger: medium
+        approval: none
+        idempotent: true
+        cli: deploy plan
+      responses:
+        "200":
+          description: 更新后的 spec
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeploymentSpec"
+  /specs/{spec_id}/confirm:
+    parameters:
+      - name: spec_id
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      operationId: confirmSpec
+      summary: 确认 spec 并生成 DeployPlan
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                target_id:
+                  type: string
+                namespace:
+                  type: string
+                ingress_host:
+                  type: string
+      x-agent:
+        scope: deployment.confirm
+        mutating: true
+        danger: high
+        approval: none
+        idempotent: true
+        cli: deploy plan
+      responses:
+        "201":
+          description: 生成的 plan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  plan:
+                    $ref: "#/components/schemas/DeployPlan"
+                  spec:
+                    $ref: "#/components/schemas/DeploymentSpec"
+                  manifest:
+                    type: string
+                  diff:
+                    type: string
+                  state:
+                    type: string
+  /plans/{plan_hash}:
+    parameters:
+      - name: plan_hash
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getPlan
+      summary: 查看部署计划
+      x-agent:
+        scope: deployment.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: deploy show-plan
+      responses:
+        "200":
+          description: plan 与 manifest
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  plan:
+                    $ref: "#/components/schemas/DeployPlan"
+                  spec:
+                    $ref: "#/components/schemas/DeploymentSpec"
+                  project:
+                    $ref: "#/components/schemas/Project"
+                  manifest:
+                    type: string
+                  state:
+                    type: string
+  /plans/{plan_hash}/manifest:
+    parameters:
+      - name: plan_hash
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getPlanManifest
+      summary: 查看部署计划清单
+      x-agent:
+        scope: deployment.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: deploy diff
+      responses:
+        "200":
+          description: 渲染清单 YAML
+          content:
+            text/plain:
+              schema:
+                type: string
+  /plans/{plan_hash}/deploy:
+    parameters:
+      - name: plan_hash
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      operationId: deployPlan
+      summary: 按 plan 创建部署（受保护环境返回 202 pending_approval）
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rollback_of:
+                  type: string
+      x-agent:
+        scope: deployment.create
+        mutating: true
+        danger: high
+        approval: environment
+        idempotent: true
+        cli: deploy apply
+      responses:
+        "202":
+          description: pending_approval 或异步部署已接受
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                  approval:
+                    $ref: "#/components/schemas/PromotionApproval"
+                  deployment:
+                    $ref: "#/components/schemas/Deployment"
+                  plan:
+                    $ref: "#/components/schemas/DeployPlan"
+                  required_approvals:
+                    type: integer
+        "200":
+          description: 同步部署完成
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deployment:
+                    $ref: "#/components/schemas/Deployment"
+                  plan:
+                    $ref: "#/components/schemas/DeployPlan"
+  /deployments/{did}:
+    parameters:
+      - name: did
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getDeployment
+      summary: 部署详情
+      x-agent:
+        scope: deployment.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: deploy get
+      responses:
+        "200":
+          description: 部署
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Deployment"
+  /deployments/{did}/status:
+    parameters:
+      - name: did
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getDeploymentStatus
+      summary: 部署实时状态（Pods / Events / 配置）
+      x-agent:
+        scope: deployment.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: deploy status
+      responses:
+        "200":
+          description: 工作负载状态
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: object
+                  dry_run:
+                    type: boolean
+  /deployments/{did}/diagnostics:
+    parameters:
+      - name: did
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getDeploymentDiagnostics
+      summary: 部署诊断
+      x-agent:
+        scope: deployment.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: deploy diagnostics
+      responses:
+        "200":
+          description: 诊断结果
+          content:
+            application/json:
+              schema:
+                type: object
+  /deployments/{did}/manifest:
+    parameters:
+      - name: did
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getDeploymentManifest
+      summary: 保存的渲染清单
+      x-agent:
+        scope: deployment.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: deploy manifest
+      responses:
+        "200":
+          description: 清单文本
+          content:
+            text/plain:
+              schema:
+                type: string
+  /deployments/{did}/live-manifest:
+    parameters:
+      - name: did
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getDeploymentLiveManifest
+      summary: 集群实时对象清单（已脱敏）
+      x-agent:
+        scope: deployment.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: deploy manifest
+      responses:
+        "200":
+          description: 实时清单
+          content:
+            application/json:
+              schema:
+                type: object
+  /deployments/{did}/logs:
+    parameters:
+      - name: did
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getDeploymentLogs
+      summary: 部署事件流（SSE）
+      x-agent:
+        scope: deployment.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: deploy logs
+      responses:
+        "200":
+          description: 事件流
+          content:
+            text/event-stream:
+              schema:
+                type: string
+  /deployments/{did}/pods/{pod}/logs:
+    parameters:
+      - name: did
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: pod
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getPodLogs
+      summary: Pod 日志文本
+      parameters:
+        - name: container
+          in: query
+          schema:
+            type: string
+        - name: previous
+          in: query
+          schema:
+            type: boolean
+        - name: tail
+          in: query
+          schema:
+            type: integer
+      x-agent:
+        scope: deployment.read
+        mutating: false
+        danger: low
+        approval: none
+        idempotent: false
+        cli: deploy pod-logs
+      responses:
+        "200":
+          description: Pod 日志
+          content:
+            text/plain:
+              schema:
+                type: string
+  /deployments/{did}/rollback:
+    parameters:
+      - name: did
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      operationId: rollbackDeployment
+      summary: 回滚部署（apply=false 预览，apply=true 执行）
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                apply:
+                  type: boolean
+                target_revision:
+                  type: integer
+      x-agent:
+        scope: deployment.rollback
+        mutating: true
+        danger: high
+        approval: environment
+        idempotent: true
+        cli: deploy rollback
+      responses:
+        "200":
+          description: 预览或已完成
+          content:
+            application/json:
+              schema:
+                type: object
+        "202":
+          description: 已接受或 pending_approval
+          content:
+            application/json:
+              schema:
+                type: object
+  /deployments/{did}/retry:
+    parameters:
+      - name: did
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      operationId: retryDeployment
+      summary: 重试部署（apply=false 预览，apply=true 执行）
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                apply:
+                  type: boolean
+      x-agent:
+        scope: deployment.create
+        mutating: true
+        danger: high
+        approval: environment
+        idempotent: true
+        cli: deploy retry
+      responses:
+        "200":
+          description: 预览或已完成
+          content:
+            application/json:
+              schema:
+                type: object
+        "202":
+          description: 已接受或 pending_approval
+          content:
+            application/json:
+              schema:
+                type: object
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: fcag_<token_id>_<secret>
+  parameters:
+    SpaceID:
+      name: sid
+      in: path
+      required: true
+      schema:
+        type: string
+    ProjectID:
+      name: pid
+      in: path
+      required: true
+      schema:
+        type: string
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+    Cursor:
+      name: cursor
+      in: query
+      schema:
+        type: string
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema:
+        type: string
+        maxLength: 200
+  responses:
+    Unauthorized:
+      description: 未认证或 Token 无效/过期/撤销
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    Forbidden:
+      description: scope 或角色权限不足
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    NotFound:
+      description: 资源不存在或不在约束范围内
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+  schemas:
+    ErrorBody:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        details:
+          type: array
+          items:
+            type: string
+        action:
+          type: string
+        required_permissions:
+          type: array
+          items:
+            type: string
+        request_id:
+          type: string
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          $ref: "#/components/schemas/ErrorBody"
+    AgentMe:
+      type: object
+      required: [principal, server]
+      properties:
+        principal:
+          type: object
+          required: [type, token_id, token_name, space_id, role_id, scopes, project_ids, environment_names]
+          properties:
+            type:
+              type: string
+              const: agent_token
+            token_id:
+              type: string
+            token_name:
+              type: string
+            space_id:
+              type: string
+            role_id:
+              type: string
+            scopes:
+              type: array
+              items:
+                type: string
+            project_ids:
+              type: array
+              items:
+                type: string
+            environment_names:
+              type: array
+              items:
+                type: string
+            expires_at:
+              type: string
+              format: date-time
+        server:
+          type: object
+          properties:
+            version:
+              type: string
+            api_version:
+              type: string
+            openapi:
+              type: string
+    SpaceWithRole:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        slug:
+          type: string
+        role:
+          type: string
+        role_id:
+          type: string
+        permissions:
+          type: array
+          items:
+            type: string
+    Project:
+      type: object
+      properties:
+        id:
+          type: string
+        space_id:
+          type: string
+        name:
+          type: string
+        builds:
+          type: array
+          items:
+            $ref: "#/components/schemas/Build"
+    ProjectEnvironment:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        target_id:
+          type: string
+        approval_required:
+          type: boolean
+        approval_count:
+          type: integer
+    Build:
+      type: object
+      properties:
+        id:
+          type: string
+        space_id:
+          type: string
+        project_id:
+          type: string
+        ref:
+          type: string
+        status:
+          type: string
+        commit_sha:
+          type: string
+        image_digest:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    BuildPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Build"
+        next_cursor:
+          type: string
+    TriggerBuildRequest:
+      type: object
+      required: [ref]
+      properties:
+        ref:
+          type: string
+        registry_credential_id:
+          type: string
+        image_repository:
+          type: string
+        dockerfile_paths:
+          type: array
+          items:
+            type: string
+        build_args:
+          type: object
+          additionalProperties:
+            type: string
+        tags:
+          type: array
+          items:
+            type: string
+        timeout_seconds:
+          type: integer
+    DeploymentSpec:
+      type: object
+      properties:
+        id:
+          type: string
+        project_id:
+          type: string
+        build_id:
+          type: string
+        app_spec_json:
+          type: object
+        status:
+          type: string
+        environment:
+          type: string
+    DeployPlan:
+      type: object
+      properties:
+        plan_hash:
+          type: string
+        spec_id:
+          type: string
+        environment:
+          type: string
+        image_digest:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+        manifest_yaml:
+          type: string
+        diff_yaml:
+          type: string
+    Deployment:
+      type: object
+      properties:
+        id:
+          type: string
+        project_id:
+          type: string
+        spec_id:
+          type: string
+        plan_hash:
+          type: string
+        environment:
+          type: string
+        status:
+          type: string
+        revision:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+    DeploymentPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Deployment"
+        next_cursor:
+          type: string
+    PromotionApproval:
+      type: object
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+        target_environment:
+          type: string
+        required_approvals:
+          type: integer
+        requested_by:
+          type: string
+        requested_by_token_id:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+    PromotionResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        plan:
+          $ref: "#/components/schemas/DeployPlan"
+        approval:
+          $ref: "#/components/schemas/PromotionApproval"
+        deployment:
+          $ref: "#/components/schemas/Deployment"
+        required_approvals:
+          type: integer

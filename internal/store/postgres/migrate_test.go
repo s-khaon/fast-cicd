@@ -31,7 +31,7 @@ func TestMigrationsEmbedAllTables(t *testing.T) {
 		"deploy_plan", "deployment", "audit_event", "proxy_config", "state_transition",
 		"invitation",
 		"system_setting", "runner", "project_environment", "environment_approval", "environment_approval_vote",
-		"project_data_task", "data_task_run",
+		"project_data_task", "data_task_run", "agent_tokens", "agent_idempotency",
 	}
 	for _, table := range tables {
 		if !strings.Contains(sql, "CREATE TABLE IF NOT EXISTS "+table) {

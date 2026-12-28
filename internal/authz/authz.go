@@ -71,7 +71,34 @@ const (
 	NotificationManage = "notification.manage"
 
 	AuditRead = "audit.read"
+
+	// Agent Token 管理权限仅授予人类角色，永不出现在 Agent Token 可申请的 scope 中。
+	AgentTokenRead   = "agent_token.read"
+	AgentTokenManage = "agent_token.manage"
 )
+
+// AgentScopes 是 P0 允许授予 Agent Token 的 scope 目录，与权限名保持一致。
+var AgentScopes = []string{
+	ProjectRead,
+	BuildRead,
+	DeploymentRead,
+	BuildTrigger,
+	BuildCancel,
+	ProjectBuild,
+	DeploymentCreate,
+	DeploymentConfirm,
+	DeploymentRollback,
+}
+
+// IsAgentScope 判断权限是否可作为 Agent Token scope。
+func IsAgentScope(perm string) bool {
+	for _, p := range AgentScopes {
+		if p == perm {
+			return true
+		}
+	}
+	return false
+}
 
 // PermissionDef 描述一个权限的展示信息。
 type PermissionDef struct {
@@ -159,6 +186,10 @@ var Catalog = []Group{
 	}},
 	{Key: "audit", Label: "审计", Permissions: []PermissionDef{
 		{AuditRead, "查看/导出审计事件", "查看审计事件并按时间范围导出 CSV"},
+	}},
+	{Key: "agent_token", Label: "Agent Token", Permissions: []PermissionDef{
+		{AgentTokenRead, "查看 Agent Token", "查看 Token 元数据（不含密钥）"},
+		{AgentTokenManage, "管理 Agent Token", "创建与撤销 Agent Token；仅 owner 默认可用"},
 	}},
 }
 

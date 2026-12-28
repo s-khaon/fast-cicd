@@ -15,7 +15,16 @@ import (
 	"github.com/fast-cicd/fast-cicd/internal/store"
 )
 
-func (f *fakeStore) ListProjects(context.Context, uuid.UUID) ([]model.Project, error) {
+func (f *fakeStore) ListProjects(_ context.Context, spaceID uuid.UUID) ([]model.Project, error) {
+	if f.projectsList != nil {
+		out := make([]model.Project, 0, len(f.projectsList))
+		for _, p := range f.projectsList {
+			if p.SpaceID == spaceID {
+				out = append(out, p)
+			}
+		}
+		return out, nil
+	}
 	return []model.Project{}, nil
 }
 

@@ -50,6 +50,14 @@ func (s *Server) requestEnvironmentApproval(ctx context.Context, project model.P
 	if ttlMinutes < 5 {
 		ttlMinutes = defaultApprovalTTLMinutes
 	}
+	requestedByToken := (*uuid.UUID)(nil)
+	if token := agentTokenFrom(ctx); token != nil {
+		// Agent 发起的审批不记录为某个人类用户，避免误触发“发起人不能审批自己”；
+		// 人类创建人可以审批 Agent 发起的请求。
+		requestedBy = nil
+		id := token.ID
+		requestedByToken = &id
+	}
 	created, err := s.store.CreatePromotionApproval(ctx, model.PromotionApproval{
 		ID:                 uuid.New(),
 		SpaceID:            project.SpaceID,
@@ -63,6 +71,7 @@ func (s *Server) requestEnvironmentApproval(ctx context.Context, project model.P
 		RequiredApprovals:  required,
 		Status:             model.ApprovalPending,
 		RequestedBy:        requestedBy,
+		RequestedByTokenID: requestedByToken,
 		ExpiresAt:          s.now().Add(time.Duration(ttlMinutes) * time.Minute),
 	})
 	if err != nil {
@@ -189,6 +198,20 @@ func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
+	}
+	if token := agentTokenFrom(r.Context()); token != nil {
+		filtered := make([]model.PromotionApproval, 0, len(items))
+		for _, item := range items {
+			// Agent 只能查看自身发起的审批，且受环境约束。
+			if item.RequestedByTokenID == nil || *item.RequestedByTokenID != token.ID {
+				continue
+			}
+			if len(token.EnvironmentNames) > 0 && !tokenAllowsEnv(token, item.TargetEnvironment) {
+				continue
+			}
+			filtered = append(filtered, item)
+		}
+		items = filtered
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -349,6 +372,21 @@ func (s *Server) handleCancelApproval(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.store.GetProject(r.Context(), sid, pid); err != nil {
 		s.writeStoreError(w, r, err)
 		return
+	}
+	if token := agentTokenFrom(r.Context()); token != nil {
+		approval, err := s.store.GetPromotionApproval(r.Context(), sid, pid, aid)
+		if err != nil {
+			s.writeStoreError(w, r, err)
+			return
+		}
+		if len(token.EnvironmentNames) > 0 && !tokenAllowsEnv(token, approval.TargetEnvironment) {
+			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+			return
+		}
+		if approval.RequestedByTokenID == nil || *approval.RequestedByTokenID != token.ID {
+			writeError(w, r, http.StatusForbidden, CodeForbidden, "只能取消当前 Token 发起的审批请求")
+			return
+		}
 	}
 	updated, err := s.store.CancelPromotionApproval(r.Context(), sid, pid, aid, strings.TrimSpace(req.Comment), s.now())
 	if err != nil {

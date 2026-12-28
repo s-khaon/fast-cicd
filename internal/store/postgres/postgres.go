@@ -944,16 +944,32 @@ func (p *Postgres) DeleteTarget(ctx context.Context, spaceID, targetID uuid.UUID
 }
 
 func (p *Postgres) InsertAuditEvent(ctx context.Context, e model.AuditEvent) error {
+	actorType := e.ActorType
+	if actorType == "" {
+		actorType = "user"
+	}
 	_, err := p.pool.Exec(ctx, `
-		INSERT INTO audit_event (space_id, actor_id, action, resource_type, resource_id, result, request_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-		e.SpaceID, e.ActorID, e.Action, e.ResourceType, e.ResourceID, e.Result, e.RequestID)
+		INSERT INTO audit_event (space_id, actor_id, actor_type, token_id, token_name, operation_id, idempotency_key, replayed,
+			action, resource_type, resource_id, result, request_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+		e.SpaceID, e.ActorID, actorType, e.TokenID, e.TokenName, e.OperationID, e.IdempotencyKey, e.Replayed,
+		e.Action, e.ResourceType, e.ResourceID, e.Result, e.RequestID)
 	return mapErr(err)
+}
+
+const auditEventColumns = `id, space_id, actor_id, actor_type, token_id, token_name, operation_id, idempotency_key, replayed,
+	action, resource_type, resource_id, result, request_id, created_at`
+
+func scanAuditEvent(row pgx.Row) (model.AuditEvent, error) {
+	var e model.AuditEvent
+	err := row.Scan(&e.ID, &e.SpaceID, &e.ActorID, &e.ActorType, &e.TokenID, &e.TokenName, &e.OperationID, &e.IdempotencyKey, &e.Replayed,
+		&e.Action, &e.ResourceType, &e.ResourceID, &e.Result, &e.RequestID, &e.CreatedAt)
+	return e, err
 }
 
 func (p *Postgres) ListAuditEvents(ctx context.Context, spaceID uuid.UUID, limit int) ([]model.AuditEvent, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT id, space_id, actor_id, action, resource_type, resource_id, result, request_id, created_at
+		SELECT `+auditEventColumns+`
 		FROM audit_event WHERE space_id = $1 ORDER BY created_at DESC LIMIT $2`, spaceID, limit)
 	if err != nil {
 		return nil, mapErr(err)
@@ -962,8 +978,8 @@ func (p *Postgres) ListAuditEvents(ctx context.Context, spaceID uuid.UUID, limit
 
 	out := []model.AuditEvent{}
 	for rows.Next() {
-		var e model.AuditEvent
-		if err := rows.Scan(&e.ID, &e.SpaceID, &e.ActorID, &e.Action, &e.ResourceType, &e.ResourceID, &e.Result, &e.RequestID, &e.CreatedAt); err != nil {
+		e, err := scanAuditEvent(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -976,7 +992,7 @@ func (p *Postgres) ListAuditEventsForExport(ctx context.Context, spaceID uuid.UU
 		limit = 10000
 	}
 	rows, err := p.pool.Query(ctx, `
-		SELECT id, space_id, actor_id, action, resource_type, resource_id, result, request_id, created_at
+		SELECT `+auditEventColumns+`
 		FROM audit_event
 		WHERE space_id = $1 AND created_at >= $2 AND created_at < $3
 		ORDER BY created_at ASC, id ASC
@@ -988,8 +1004,8 @@ func (p *Postgres) ListAuditEventsForExport(ctx context.Context, spaceID uuid.UU
 
 	out := []model.AuditEvent{}
 	for rows.Next() {
-		var e model.AuditEvent
-		if err := rows.Scan(&e.ID, &e.SpaceID, &e.ActorID, &e.Action, &e.ResourceType, &e.ResourceID, &e.Result, &e.RequestID, &e.CreatedAt); err != nil {
+		e, err := scanAuditEvent(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -1708,7 +1724,7 @@ func (p *Postgres) ReplaceProjectEnvironments(ctx context.Context, spaceID, proj
 // ---------- 环境审批 ----------
 
 const approvalColumns = `id, space_id, project_id, source_deployment_id, from_environment,
-	target_environment, target_id, spec_id, image_digest, required_approvals, status, requested_by,
+	target_environment, target_id, spec_id, image_digest, required_approvals, status, requested_by, requested_by_token_id,
 	decision_note, deployment_id, execution_error, decided_at, expires_at,
 	last_reminded_at, reminder_count, expiry_reminded_at, created_at, updated_at`
 
@@ -1716,7 +1732,7 @@ func scanApproval(row pgx.Row) (model.PromotionApproval, error) {
 	var a model.PromotionApproval
 	err := row.Scan(&a.ID, &a.SpaceID, &a.ProjectID, &a.SourceDeploymentID, &a.FromEnvironment,
 		&a.TargetEnvironment, &a.TargetID, &a.SpecID, &a.ImageDigest, &a.RequiredApprovals, &a.Status,
-		&a.RequestedBy, &a.DecisionNote, &a.DeploymentID, &a.ExecutionError, &a.DecidedAt, &a.ExpiresAt,
+		&a.RequestedBy, &a.RequestedByTokenID, &a.DecisionNote, &a.DeploymentID, &a.ExecutionError, &a.DecidedAt, &a.ExpiresAt,
 		&a.LastRemindedAt, &a.ReminderCount, &a.ExpiryRemindedAt, &a.CreatedAt, &a.UpdatedAt)
 	if err != nil {
 		return model.PromotionApproval{}, mapErr(err)
@@ -1766,12 +1782,12 @@ func (p *Postgres) CreatePromotionApproval(ctx context.Context, a model.Promotio
 	}
 	row := p.pool.QueryRow(ctx, `
 		INSERT INTO environment_approval (id, space_id, project_id, source_deployment_id, from_environment,
-			target_environment, target_id, spec_id, image_digest, required_approvals, status, requested_by, expires_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+			target_environment, target_id, spec_id, image_digest, required_approvals, status, requested_by, requested_by_token_id, expires_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 		ON CONFLICT (spec_id, target_environment) WHERE status = 'PENDING' DO NOTHING
 		RETURNING `+approvalColumns,
 		a.ID, a.SpaceID, a.ProjectID, a.SourceDeploymentID, a.FromEnvironment, a.TargetEnvironment,
-		a.TargetID, a.SpecID, a.ImageDigest, a.RequiredApprovals, a.Status, a.RequestedBy, a.ExpiresAt)
+		a.TargetID, a.SpecID, a.ImageDigest, a.RequiredApprovals, a.Status, a.RequestedBy, a.RequestedByTokenID, a.ExpiresAt)
 	created, err := scanApproval(row)
 	if errors.Is(err, store.ErrNotFound) {
 		row = p.pool.QueryRow(ctx, `SELECT `+approvalColumns+`

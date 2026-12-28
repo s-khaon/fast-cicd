@@ -94,6 +94,10 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	if token := agentTokenFrom(r.Context()); token != nil && !tokenAllowsEnv(token, environment) {
+		writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+		return
+	}
 	sc, err := s.store.GetSourceConnection(r.Context(), project.ID)
 	if err != nil {
 		s.writeStoreError(w, r, err)
@@ -106,7 +110,7 @@ func (s *Server) handleGenerateSpec(w http.ResponseWriter, r *http.Request) {
 	}
 	live := s.readLiveStateForSpec(r.Context(), project, target, hasTarget, req.SyncCluster)
 	gen, err := s.generateSpec(r.Context(), project, build, artifact, files, target, hasTarget,
-		req.IngressHost, req.AIProvider, environment, userFrom(r.Context()).ID, live)
+		req.IngressHost, req.AIProvider, environment, s.accountID(r.Context()), live)
 	if err != nil {
 		s.writeSpecError(w, r, err)
 		return
@@ -575,7 +579,7 @@ func (s *Server) handleGetSpec(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePatchSpec(w http.ResponseWriter, r *http.Request) {
-	spec, project, user, ok := s.authorizeSpec(w, r, authz.DeploymentCreate, "spec.update")
+	spec, project, _, ok := s.authorizeSpec(w, r, authz.DeploymentCreate, "spec.update")
 	if !ok {
 		return
 	}
@@ -655,7 +659,7 @@ func (s *Server) handlePatchSpec(w http.ResponseWriter, r *http.Request) {
 		if latest, err := s.store.LatestDeploymentSpec(r.Context(), project.ID); err == nil && latest.Revision >= revision {
 			revision = latest.Revision + 1
 		}
-		createdBy := user.ID
+		createdBy := s.accountID(r.Context())
 		created := updated
 		created.ID = uuid.Nil
 		created.Revision = revision
@@ -783,7 +787,7 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	plan, err := s.planForSpec(r.Context(), userFrom(r.Context()).ID, spec, project, target, namespace, current)
+	plan, err := s.planForSpec(r.Context(), s.accountID(r.Context()), spec, project, target, namespace, current)
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
@@ -932,21 +936,11 @@ func (s *Server) authorizeSpec(w http.ResponseWriter, r *http.Request, perm, act
 		s.writeStoreError(w, r, err)
 		return model.DeploymentSpec{}, model.Project{}, nil, false
 	}
-	user := userFrom(r.Context())
-	allowed, err := s.hasSpacePermission(r.Context(), spec.SpaceID, user.ID, perm)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
-			return model.DeploymentSpec{}, model.Project{}, nil, false
-		}
-		s.writeStoreError(w, r, err)
+	if err := s.checkSpaceAccess(r.Context(), spec.SpaceID, spec.ProjectID, spec.Environment, true, perm); err != nil {
+		s.writeAccessError(w, r, err, action, []string{perm})
 		return model.DeploymentSpec{}, model.Project{}, nil, false
 	}
-	if !allowed {
-		writePermissionForbidden(w, r, action, []string{perm}, "当前角色无权执行该操作")
-		return model.DeploymentSpec{}, model.Project{}, nil, false
-	}
-	return spec, project, user, true
+	return spec, project, userFrom(r.Context()), true
 }
 
 func (s *Server) authorizePlan(w http.ResponseWriter, r *http.Request, perm, action string) (model.DeployPlan, model.DeploymentSpec, model.Project, bool) {
@@ -970,18 +964,12 @@ func (s *Server) authorizePlan(w http.ResponseWriter, r *http.Request, perm, act
 		s.writeStoreError(w, r, err)
 		return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
 	}
-	user := userFrom(r.Context())
-	allowed, err := s.hasSpacePermission(r.Context(), spec.SpaceID, user.ID, perm)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
-			return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
-		}
-		s.writeStoreError(w, r, err)
-		return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
+	envName := spec.Environment
+	if plan.Environment != "" {
+		envName = plan.Environment
 	}
-	if !allowed {
-		writePermissionForbidden(w, r, action, []string{perm}, "当前角色无权执行该操作")
+	if err := s.checkSpaceAccess(r.Context(), spec.SpaceID, spec.ProjectID, envName, true, perm); err != nil {
+		s.writeAccessError(w, r, err, action, []string{perm})
 		return model.DeployPlan{}, model.DeploymentSpec{}, model.Project{}, false
 	}
 	return plan, spec, project, true
