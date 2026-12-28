@@ -16,7 +16,9 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" \
     -o /out/fast-cicd ./cmd/fast-cicd
 
-FROM gcr.io/distroless/static-debian12:nonroot
+# 运行阶段使用 Docker Hub 的 alpine（可走 registry mirror），避免 gcr.io 在受限网络下无法拉取。
+FROM docker.io/library/alpine:3.21
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/fast-cicd /fast-cicd
 USER 65532:65532
 EXPOSE 8080

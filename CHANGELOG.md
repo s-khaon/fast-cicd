@@ -10,6 +10,7 @@
 ### Fixed
 
 - **项目「构建」标签页无法加载**：修复 `projectBuildsTab` 将 `state.deps` 缓存对象误当作部署数组传给 `currentDeploymentsForBuild` 导致的渲染异常，页面不再停留在骨架屏。
+- **控制面镜像基础层改为 Docker Hub Alpine**：避免 `gcr.io/distroless` 在受限网络/代理异常时无法拉取导致自构建失败，同时保留 CA 证书与内嵌时区数据。
 
 ## [0.1.46] - 2026-12-28
 
