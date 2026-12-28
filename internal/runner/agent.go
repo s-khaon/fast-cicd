@@ -648,9 +648,11 @@ func buildctlArgsForTarget(socket string, task *Task, target TaskTarget, secretA
 	args = append(args, extras.args...)
 	names := make([]string, 0, len(target.Tags))
 	for _, tag := range target.Tags {
-		names = append(names, "name="+task.Registry+"/"+target.Repository+":"+tag)
+		names = append(names, task.Registry+"/"+target.Repository+":"+tag)
 	}
-	args = append(args, "--output", "type=image,"+strings.Join(names, ",")+",push=true")
+	// 多个 tag 必须合并进单个 name 属性并按 CSV 规则整体加引号，
+	// 否则 buildctl 会把它拆成多个 name 键，只有最后一个生效。
+	args = append(args, "--output", `type=image,"name=`+strings.Join(names, ",")+`",push=true`)
 	args = append(args, "--metadata-file", metaFile, "--progress", "plain")
 	return args
 }

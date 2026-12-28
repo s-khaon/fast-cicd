@@ -140,6 +140,34 @@ func TestBuildctlArgsInjectBuildProxy(t *testing.T) {
 	}
 }
 
+func TestBuildctlArgsMultiTagOutput(t *testing.T) {
+	task := &Task{
+		Registry:       "harbor.example.com",
+		Repository:     "team/app",
+		Tags:           []string{"main-abc1234", "abc1234"},
+		DockerfilePath: "Dockerfile",
+	}
+	args := buildctlArgs("/run/buildkit.sock", task, nil, "/tmp/meta.json", buildExtras{})
+	want := `type=image,"name=harbor.example.com/team/app:main-abc1234,harbor.example.com/team/app:abc1234",push=true`
+	found := false
+	for i, arg := range args {
+		if arg == "--output" && i+1 < len(args) {
+			if args[i+1] != want {
+				t.Fatalf("output 参数 = %q, want %q", args[i+1], want)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("缺少 --output 参数: %v", args)
+	}
+	for i, arg := range args {
+		if arg == "--output" && i+1 < len(args) && strings.Count(args[i+1], "name=") != 1 {
+			t.Fatalf("name 属性只应出现一次: %q", args[i+1])
+		}
+	}
+}
+
 func TestProxyBuildArgsAddMirrorHostsToNoProxy(t *testing.T) {
 	for _, key := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
 		t.Setenv(key, "")
