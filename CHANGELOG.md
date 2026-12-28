@@ -5,7 +5,13 @@
 
 ## [Unreleased]
 
-## [0.1.45] - 2026-12-28
+## [0.1.46] - 2026-12-28
+
+### Fixed
+
+- **项目「构建」标签页无法加载**：修复 `projectBuildsTab` 将 `state.deps` 缓存对象误当作部署数组传给 `currentDeploymentsForBuild` 导致的渲染异常，页面不再停留在骨架屏。
+
+## [0.1.46] - 2026-12-28
 
 ### Added
 

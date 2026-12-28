@@ -2433,7 +2433,7 @@ function projectBuildsTab(projectId, builds, project, detail) {
   const key = `pbuilds:${projectId}`;
   const ls = listState(key);
   const query = (ls.q || "").trim().toLowerCase();
-  const projectDeps = state.deps[projectId] || [];
+  const projectDeps = (state.deps[projectId] && state.deps[projectId].items) || [];
   const statuses = [...new Set(builds.map((build) => build.status))];
   const filtered = builds.filter((build) => {
     if (ls.status && build.status !== ls.status) return false;
