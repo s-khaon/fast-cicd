@@ -1,0 +1,2 @@
+# 截图不进入 git archive / GitHub tarball 快照，避免源码快照下载过慢
+docs/screenshots export-ignore

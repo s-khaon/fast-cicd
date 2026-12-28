@@ -63,7 +63,7 @@ func newGitLab(cfg Config) (Provider, error) {
 		apiBase: endpoint + "/api/v4",
 		repo:    url.PathEscape(repo),
 		token:   p.Token,
-		client:  guard.NewHTTPClient(90 * time.Second),
+		client:  guard.NewHTTPClient(5 * time.Minute),
 	}, nil
 }
 

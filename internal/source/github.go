@@ -77,7 +77,7 @@ func newGitHub(cfg Config) (Provider, error) {
 		apiBase: apiBase,
 		repo:    repo,
 		payload: p,
-		client:  guard.NewHTTPClient(90 * time.Second),
+		client:  guard.NewHTTPClient(5 * time.Minute),
 		guard:   guard,
 	}, nil
 }
