@@ -182,6 +182,28 @@ func requireFlag(v, name, usage string) *CodedError {
 	return nil
 }
 
+// mergeSpecPatch 将局部 AppSpec 补丁合并到生成结果上：对象递归合并、数组与标量整体替换、null 删除字段。
+func mergeSpecPatch(base, patch map[string]any) map[string]any {
+	out := make(map[string]any, len(base)+len(patch))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range patch {
+		if v == nil {
+			delete(out, k)
+			continue
+		}
+		if pm, ok := v.(map[string]any); ok {
+			if bm, ok := out[k].(map[string]any); ok {
+				out[k] = mergeSpecPatch(bm, pm)
+				continue
+			}
+		}
+		out[k] = v
+	}
+	return out
+}
+
 func mapOf(v any) map[string]any {
 	m, _ := v.(map[string]any)
 	if m == nil {
@@ -662,14 +684,27 @@ func runDeployPlan(a *App, f *Flags, _ []string, idem func(bool) (string, error)
 		if jerr := json.Unmarshal(raw, &patchObj); jerr != nil {
 			return a.failUsage("--spec-file 必须是合法 JSON 对象")
 		}
-		patchBody := map[string]any{}
+		// --spec-file 允许只写要修改的字段（如 config_maps / secrets / env_from / env），
+		// 在刚生成的完整 AppSpec 上做合并补丁，避免覆盖新构建产物或丢失其他配置。
+		baseSpec := mapOf(mapOf(mapOf(genData)["spec"])["app_spec"])
+		patchSpec := patchObj
+		note := ""
 		if inner, ok := patchObj["app_spec"]; ok {
-			patchBody["app_spec"] = inner
-			if note, ok := patchObj["note"]; ok {
-				patchBody["note"] = note
+			if m, ok := inner.(map[string]any); ok {
+				patchSpec = m
+			} else {
+				return a.failUsage("--spec-file 的 app_spec 必须是 JSON 对象")
 			}
-		} else {
-			patchBody["app_spec"] = patchObj
+			if rawNote, ok := patchObj["note"]; ok {
+				note, _ = rawNote.(string)
+			}
+		}
+		if len(baseSpec) == 0 {
+			return a.emitTaskFailure("INVALID_RESPONSE", "生成 spec 响应缺少 app_spec，无法应用 --spec-file", nil, meta)
+		}
+		patchBody := map[string]any{"app_spec": mergeSpecPatch(baseSpec, patchSpec)}
+		if note != "" {
+			patchBody["note"] = note
 		}
 		key2, _ := idem(true)
 		patchData, pmeta, pce := a.doJSON(ctx, http.MethodPatch, "/specs/"+url.PathEscape(specID), nil, patchBody, key2)

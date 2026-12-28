@@ -248,6 +248,40 @@ func TestBuildTriggerWaitFailureExit11AndIdempotency(t *testing.T) {
 	}
 }
 
+func TestMergeSpecPatchKeepsGeneratedFields(t *testing.T) {
+	base := map[string]any{
+		"name": "influencer-hub",
+		"image": map[string]any{
+			"repository": "ccr.example.com/app",
+			"digest":     "sha256:new",
+		},
+		"env":  []any{map[string]any{"name": "DATABASE_URL", "value": "sqlite:///data/app.db"}},
+		"logs": map[string]any{"dir": "/data/logs"},
+	}
+	patch := map[string]any{
+		"env":      []any{},
+		"env_from": []any{map[string]any{"secret_ref": "influencer-hub-secret"}},
+		"logs":     map[string]any{"dir": "/var/log/app"},
+		"replicas": nil,
+		"secrets":  []any{map[string]any{"name": "influencer-hub-secret", "string_data": map[string]any{"DATABASE_URL": "mysql+pymysql://u:p@h:3306/db"}}},
+	}
+	merged := mergeSpecPatch(base, patch)
+	image := mapOf(merged["image"])
+	if image["digest"] != "sha256:new" {
+		t.Fatalf("expected generated image digest kept, got %#v", merged["image"])
+	}
+	if envs, ok := merged["env"].([]any); !ok || len(envs) != 0 {
+		t.Fatalf("expected env cleared, got %#v", merged["env"])
+	}
+	if _, ok := merged["replicas"]; ok {
+		t.Fatalf("expected null field removed, got %#v", merged["replicas"])
+	}
+	// 原始 base 不应被修改
+	if len(base["env"].([]any)) != 1 {
+		t.Fatalf("base mutated: %#v", base["env"])
+	}
+}
+
 func TestDeployApplyPreviewDoesNotPost(t *testing.T) {
 	cleanEnv(t)
 	posts := 0

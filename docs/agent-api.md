@@ -223,7 +223,7 @@ Token 的操作审计复用现有 `/audit-events`，按 `actor_type=agent_token`
     "expires_at": "2027-03-01T00:00:00Z"
   },
   "server": {
-    "version": "v0.1.48",
+    "version": "v0.1.49",
     "api_version": "v1",
     "openapi": "/api/v1/openapi.yaml"
   }
@@ -356,7 +356,7 @@ Token 不允许写入命令行日志或 JSON 输出；CLI 必须把 `Authorizati
   "meta": {
     "request_id": "01J...",
     "server": "https://cicd.petpat.top",
-    "server_version": "v0.1.48"
+    "server_version": "v0.1.49"
   }
 }
 ```
@@ -457,7 +457,24 @@ fast-cicd deploy promote --project <project-id> --to <env> \
 
 约定：
 
-- `deploy plan` 内部顺序调用 `generateSpec` →（可选 `patchSpec`）→ `confirmSpec`；任一失败非零退出。需要修改 AppSpec 时通过 `--spec-file` 传入 patch，或直接调用 REST `patchSpec`。
+- `deploy plan` 内部顺序调用 `generateSpec` →（可选 `patchSpec`）→ `confirmSpec`；任一失败非零退出。需要修改 AppSpec 时通过 `--spec-file` 传入局部补丁，或直接调用 REST `patchSpec`。
+- `--spec-file` 支持完整 AppSpec 或 `{"app_spec": {...}, "note": "..."}` 包装，也支持只写要变更的字段：CLI 会将其与刚生成的完整 AppSpec 合并（对象递归合并、数组/标量整体替换、`null` 删除字段），因此不会覆盖新构建镜像，也无需复制整份 spec。例如只改为 ConfigMap/Secret 注入并清空明文 env：
+
+```json
+{
+  "env": [],
+  "env_from": [
+    {"config_map_ref": "influencer-hub-config"},
+    {"secret_ref": "influencer-hub-secret"}
+  ],
+  "config_maps": [
+    {"name": "influencer-hub-config", "data": {"APP_ENV": "production"}}
+  ],
+  "secrets": [
+    {"name": "influencer-hub-secret", "string_data": {"DATABASE_URL": "mysql+pymysql://..."}}
+  ]
+}
+```
 - `deploy plan` 需要 `project.build`（生成 spec）与 `deployment.confirm`（确认 spec 生成 plan）两个 scope。
 - `deploy apply` 必须带 `--apply` 才真正部署；不带 `--apply` 时等价于校验 plan 并打印将要执行的内容（`--dry-run` 语义）。
 - `deploy promote` 默认不加 `--apply` 时只预览，不产生部署；`--apply` 需要 `deployment.confirm` scope 且环境要求审批时返回 `pending_approval`。
@@ -553,7 +570,7 @@ fast-cicd approval cancel <approval-id> --project <project-id> \
   "meta": {
     "request_id": "01J...",
     "server": "https://cicd.petpat.top",
-    "server_version": "v0.1.48"
+    "server_version": "v0.1.49"
   }
 }
 ```

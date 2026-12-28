@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+## [0.1.49] - 2026-12-28
+
+### Changed
+
+- **`deploy plan --spec-file` 支持局部合并补丁**：CLI 先读取刚生成的完整 AppSpec，再将 `--spec-file` 内容按“对象递归合并、数组/标量整体替换、`null` 删除字段”合并后提交 `patchSpec`。可直接只写 `config_maps` / `secrets` / `env_from` / `env` 等需要变更的字段，不会覆盖新构建镜像或丢失其他已生成配置；同时支持完整 AppSpec 与 `{"app_spec": {...}, "note": "..."}` 包装。
+- 控制台「CLI 接入 → 常用命令速查」补充 `--spec-file` 用法与合并语义说明。
+
 ## [0.1.48] - 2026-12-28
 
 ### Added

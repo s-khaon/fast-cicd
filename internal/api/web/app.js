@@ -6263,7 +6263,7 @@ function renderCliAccess() {
   const canRead = can("agent_token.read");
   const canManage = can("agent_token.manage");
   const serverUrl = location.origin;
-  const version = state.serverVersion || "0.1.48";
+  const version = state.serverVersion || "0.1.49";
   const installScript = `VERSION="${version}"   # 与当前平台版本一致；其他版本见 GitHub Releases
 OS="$(uname -s)"     # Linux / Darwin
 ARCH="$(uname -m)"   # x86_64 / arm64
@@ -6291,6 +6291,7 @@ fast-cicd project envs <project-id>
 fast-cicd build trigger --project <project-id> --ref main --wait --json
 fast-cicd build logs <build-id> --tail 100
 fast-cicd deploy plan --project <project-id> --environment <env> --build <build-id> --json
+fast-cicd deploy plan --project <project-id> --environment <env> --build <build-id> --spec-file patch.json --json
 fast-cicd deploy apply <plan-hash> --apply --wait --json
 fast-cicd deploy list <project-id> --environment <env> --json
 fast-cicd deploy status <deployment-id> --wait --json
@@ -6367,7 +6368,7 @@ fast-cicd approval list --project <project-id> --status PENDING --json`;
       </div>
       <div class="card-body">
         ${cliSnippet("常用命令", usageScript)}
-        <p class="hint">部署相关写操作默认只预览，需要显式追加 <span class="mono">--apply</span> 才会执行；<span class="mono">--wait</span> 等待终态，异步任务失败或超时退出码 11，等待人工审批退出码 10。完整命令与错误码见 <a href="/api/v1/openapi.yaml" target="_blank" rel="noopener noreferrer">OpenAPI 契约</a> 与仓库 <span class="mono">docs/agent-api.md</span>。</p>
+        <p class="hint"><span class="mono">--spec-file</span> 可只写需要变更的字段（如 <span class="mono">config_maps</span> / <span class="mono">secrets</span> / <span class="mono">env_from</span> / <span class="mono">env</span>），CLI 会合并到刚生成的完整 AppSpec 上。部署相关写操作默认只预览，需要显式追加 <span class="mono">--apply</span> 才会执行；<span class="mono">--wait</span> 等待终态，异步任务失败或超时退出码 11，等待人工审批退出码 10。完整命令与错误码见 <a href="/api/v1/openapi.yaml" target="_blank" rel="noopener noreferrer">OpenAPI 契约</a> 与仓库 <span class="mono">docs/agent-api.md</span>。</p>
       </div>
     </div>
     <div class="card">

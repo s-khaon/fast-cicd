@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # syntax=docker/dockerfile:1
-# v0.1.48 构建 Runner：rootless BuildKit + fast-cicd-runner（pull 模型领取任务）。
+# v0.1.49 构建 Runner：rootless BuildKit + fast-cicd-runner（pull 模型领取任务）。
 
 FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
 WORKDIR /src
@@ -9,7 +9,7 @@ COPY go.mod go.sum ./
 ARG GOPROXY=https://goproxy.cn,direct
 RUN go mod download
 COPY . .
-ARG VERSION=0.1.48
+ARG VERSION=0.1.49
 ARG COMMIT=dev
 ARG TARGETOS=linux
 ARG TARGETARCH
