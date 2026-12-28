@@ -347,6 +347,12 @@ func fieldValue(spec AppSpec, path string) (string, bool) {
 func MarkUserEdits(oldSpec, newSpec AppSpec, ev *Evidence) {
 	oldFlat := FlattenSpec(oldSpec)
 	newFlat := FlattenSpec(newSpec)
+	// 删除已不存在的字段证据（例如清空 env、改用 env_from），避免旧必填项继续参与校验。
+	for path := range ev.Fields {
+		if _, ok := newFlat[path]; !ok {
+			delete(ev.Fields, path)
+		}
+	}
 	for path, newValue := range newFlat {
 		oldValue, existed := oldFlat[path]
 		if existed && oldValue == newValue {

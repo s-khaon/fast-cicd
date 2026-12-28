@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+## [0.1.50] - 2026-12-28
+
+### Fixed
+
+- **PATCH spec 清理已删除字段的陈旧证据**：当用户通过 PATCH 删除 `env` 或改用 `env_from` 等整组变更时，`MarkUserEdits` 会移除不再存在的字段证据，避免旧的 `env[*].value` 必填证据继续参与校验导致 `SPEC_NOT_CONFIRMABLE`。
+- **CLI 接入页安装教程**：默认安装方式改为从源码构建，避免仓库尚未发布 GitHub Releases 资产时下载 404；同时保留预编译包下载命令并明确需对应版本已发布资产。
+
 ## [0.1.49] - 2026-12-28
 
 ### Changed

@@ -6263,14 +6263,22 @@ function renderCliAccess() {
   const canRead = can("agent_token.read");
   const canManage = can("agent_token.manage");
   const serverUrl = location.origin;
-  const version = state.serverVersion || "0.1.49";
-  const installScript = `VERSION="${version}"   # 与当前平台版本一致；其他版本见 GitHub Releases
+  const version = state.serverVersion || "0.1.50";
+  const installScript = `VERSION="${version}"   # 与当前平台版本一致
+# 需要本机已安装 git、make、Go（Linux / macOS；Windows 建议在 WSL 中执行）
+TMP="$(mktemp -d)"
+git clone --depth 1 --branch "v\${VERSION}" https://github.com/s-khaon/fast-cicd.git "\${TMP}/fast-cicd"
+make -C "\${TMP}/fast-cicd" build
+mkdir -p ~/.local/bin
+install -m 0755 "\${TMP}/fast-cicd/bin/fast-cicd" ~/.local/bin/fast-cicd
+export PATH="$HOME/.local/bin:$PATH"
+fast-cicd version`;
+
+  const releaseAssetScript = `VERSION="${version}"
 OS="$(uname -s)"     # Linux / Darwin
 ARCH="$(uname -m)"   # x86_64 / arm64
 case "$ARCH" in x86_64|amd64) ARCH="amd64" ;; arm64|aarch64) ARCH="arm64" ;; esac
-
 ASSET="fast-cicd_\${VERSION}_\${OS}_\${ARCH}.tar.gz"
-mkdir -p ~/.local/bin
 curl -fL "https://github.com/s-khaon/fast-cicd/releases/download/v\${VERSION}/\${ASSET}" -o "/tmp/\${ASSET}"
 tar -xzf "/tmp/\${ASSET}" -C /tmp fast-cicd
 install -m 0755 /tmp/fast-cicd ~/.local/bin/fast-cicd
@@ -6348,8 +6356,9 @@ fast-cicd approval list --project <project-id> --status PENDING --json`;
         <div class="right"><span class="badge outline">v${esc(version)}</span></div>
       </div>
       <div class="card-body">
-        ${cliSnippet("Linux / macOS 安装脚本", installScript)}
-        <p class="hint">发布包与 <span class="mono">checksums.txt</span> 一同发布，macOS 可用 <span class="mono">shasum -a 256</span>、Linux 可用 <span class="mono">sha256sum</span> 校验。Windows 请从 GitHub Releases 下载 <span class="mono">fast-cicd_&lt;version&gt;_Windows_amd64.zip</span>，解压后把 <span class="mono">fast-cicd.exe</span> 加入 PATH。</p>
+        ${cliSnippet("从源码构建安装（Linux / macOS，直接可用）", installScript)}
+        ${cliSnippet("从 GitHub Releases 下载预编译包（需对应版本已发布资产）", releaseAssetScript)}
+        <p class="hint">源码构建需要 Go 工具链；预编译包与 <span class="mono">checksums.txt</span> 由仓库 release 流水线发布，macOS 可用 <span class="mono">shasum -a 256</span>、Linux 可用 <span class="mono">sha256sum</span> 校验。若 Release 尚无对应版本资产，请使用源码构建方式。Windows 可下载 <span class="mono">fast-cicd_&lt;version&gt;_Windows_amd64.zip</span>，或使用 WSL 执行上述脚本。</p>
       </div>
     </div>
     <div class="card">

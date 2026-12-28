@@ -440,6 +440,33 @@ func TestMarkUserEditsClearsLowConfidence(t *testing.T) {
 	}
 }
 
+func TestMarkUserEditsPrunesRemovedEnv(t *testing.T) {
+	base := baselineFor(map[string][]byte{
+		"Dockerfile":   []byte("FROM node:20\nEXPOSE 3000\n"),
+		".env.example": []byte("API_KEY=\nDB_URL=\n"),
+	}, testOptions("web"))
+	if len(base.Spec.Env) == 0 {
+		t.Fatal("expected baseline env")
+	}
+	edited := base.Spec
+	edited.Env = nil
+	edited.EnvFrom = []EnvFromSource{{ConfigMapRef: "web-config"}}
+
+	ev := base.Evidence
+	MarkUserEdits(base.Spec, edited, &ev)
+	for path := range ev.Fields {
+		if strings.HasPrefix(path, "env[") {
+			t.Fatalf("stale env evidence kept: %s", path)
+		}
+	}
+	validation := Validate(ValidationInput{Spec: edited, Evidence: ev, AllowedDigests: []string{testDigest}, RawJSON: mustJSON(edited)})
+	for _, issue := range validation.Issues {
+		if strings.HasPrefix(issue.Field, "env[") {
+			t.Fatalf("stale env issue: %+v", issue)
+		}
+	}
+}
+
 func TestSchemaJSONIsValid(t *testing.T) {
 	var schema map[string]any
 	if err := json.Unmarshal([]byte(SchemaJSON), &schema); err != nil {
