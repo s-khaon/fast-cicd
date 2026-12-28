@@ -5,6 +5,17 @@
 
 ## [Unreleased]
 
+## [0.1.48] - 2026-12-28
+
+### Added
+
+- **控制台「CLI 接入」页面**：在「设置与审计 → CLI 接入」新增 Agent CLI 安装教程、连接当前平台的配置示例、常用命令速查与 OpenAPI 入口，并提供 Agent Token 授权管理（列表、创建、仅显示一次的明文复制、撤销）；创建 Token 时可配置绑定角色、Agent Scopes、项目/环境限制与过期时间。
+- **Agent Token 角色权限组**：前端自定义角色编辑补充 `agent_token.read` / `agent_token.manage` 权限项，与后端权限定义保持一致。
+
+### Fixed
+
+- **部署环境「当前生效」重复标记**：项目概览与部署列表统一通过 `deploymentEnvName` 解析环境名，并在 `currentDeploymentsByEnv` 中归一 `default`/`默认` 别名；项目已配置环境时，无法归属的空 `environment` 历史记录不再被当作独立环境，避免同一环境出现两个「当前生效」标记。
+
 ## [0.1.47] - 2026-12-28
 
 ### Added

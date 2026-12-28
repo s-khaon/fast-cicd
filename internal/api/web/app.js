@@ -163,6 +163,7 @@ const PERMISSION_GROUPS = [
   { key: "deployment", label: "部署", items: [["deployment.read", "查看"], ["deployment.create", "创建"], ["deployment.confirm", "确认"], ["deployment.rollback", "回滚"], ["deployment.approve", "审批"]] },
   { key: "data_task", label: "数据任务", items: [["data_task.read", "查看任务与日志"], ["data_task.run", "执行与回滚"], ["data_task.manage", "创建 / 修改 / 删除"]] },
   { key: "runner", label: "Runner", items: [["runner.read", "查看"], ["runner.manage", "管理"]] },
+  { key: "agent_token", label: "Agent Token", items: [["agent_token.read", "查看"], ["agent_token.manage", "管理（创建 / 撤销）"]] },
   { key: "audit", label: "审计", items: [["audit.read", "查看"]] },
 ];
 const PERMISSION_LABELS = Object.fromEntries(PERMISSION_GROUPS.flatMap((g) => g.items));
@@ -477,6 +478,9 @@ const state = {
   projectWebhooks: {},
   webhookSecret: null,
   runnerTokenSecret: null,
+  agentTokens: null,
+  agentTokenSecret: null,
+  serverVersion: "",
   projectEnvironments: {},
   projectAutoDeployRules: {},
   dataTasks: {},
@@ -913,7 +917,10 @@ async function loadMe() {
   $("#logout").hidden = false;
   $("#change-password").hidden = false;
   const version = await api("/version").catch(() => null);
-  if (version && version.version) $("#version").textContent = `v${version.version}`;
+  if (version && version.version) {
+    state.serverVersion = version.version;
+    $("#version").textContent = `v${version.version}`;
+  }
   const navUsers = $("#nav-users");
   if (navUsers) navUsers.hidden = !(state.user && state.user.is_platform_admin);
   const navPlatform = $("#nav-platform");
@@ -1062,6 +1069,7 @@ function requiredPermission(route) {
   if (route.name === "resources") return canAny(["credential.read", "target.read"]) ? null : (route.tab === "targets" ? "target.read" : "credential.read");
   if (route.name === "settings") {
     if (route.tab === "platform" || route.tab === "system" || route.tab === "users") return "__platform_admin__";
+    if (route.tab === "cli") return canAny(["agent_token.read", "agent_token.manage"]) ? null : "agent_token.read";
     return {
       members: "member.read", roles: "role.read", runners: "runner.read",
       audit: "audit.read", space: "space.read", notifications: "notification.read",
@@ -1139,7 +1147,7 @@ function setCrumbs(route) {
   if (route.name === "deployment") parts = ["部署", route.id.slice(0, 8)];
   if (route.name === "deploy") parts = ["部署", "新建部署"];
   if (route.name === "resources") parts = ["资源", route.tab === "targets" ? "K8s 目标" : "凭证与仓库"];
-  if (route.name === "settings") parts = ["设置与审计", { members: "成员", roles: "角色", runners: "执行器", audit: "审计", notifications: "通知", space: "空间设置", users: "用户", platform: "平台升级", system: "系统配置" }[route.tab] || route.tab];
+  if (route.name === "settings") parts = ["设置与审计", { members: "成员", roles: "角色", runners: "执行器", cli: "CLI 接入", audit: "审计", notifications: "通知", space: "空间设置", users: "用户", platform: "平台升级", system: "系统配置" }[route.tab] || route.tab];
   $("#crumbs").innerHTML = crumb(parts);
 }
 
@@ -1238,6 +1246,7 @@ async function loadRouteData(route) {
   if (route.name === "settings" && route.tab === "users" && state.user && state.user.is_platform_admin) { await loadAdminUsers(); }
   if (route.name === "settings" && route.tab === "runners" && can("runner.read")) { await loadRunners(); }
   if (route.name === "settings" && route.tab === "notifications" && can("notification.read")) { await loadNotifications(); }
+  if (route.name === "settings" && route.tab === "cli" && can("agent_token.read")) { await loadAgentTokens(); }
 }
 
 function renderCurrent() {
@@ -1955,7 +1964,7 @@ function projectOverviewTab(project, detail, builds, deps) {
     ];
   });
   const recentDeps = deps.slice(0, 5).map((dep) => [
-    td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a>${currentIds.has(dep.id) ? ` <span class="badge ok">当前生效</span>` : ""}<div class="cell-sub">${esc(dep.environment || "默认")} · ${esc(shortDigest(dep.image_digest))}</div>`),
+    td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a>${currentIds.has(dep.id) ? ` <span class="badge ok">当前生效</span>` : ""}<div class="cell-sub">${esc(deploymentEnvName(project, dep))} · ${esc(shortDigest(dep.image_digest))}</div>`),
     td(`${badge(dep.status)}<div class="cell-sub">${esc(fmtTime(dep.created_at))}</div>`),
     td(deploymentBuildText(dep)),
   ]);
@@ -2018,6 +2027,23 @@ function latestEnvDeployment(deps, env) {
   return best;
 }
 
+// 部署所属环境：优先使用显式 environment；旧记录为空时按 target_id 归属到已配置环境。
+function deploymentEnvName(project, dep) {
+  const name = String((dep && dep.environment) || "").trim();
+  if (name) return name;
+  const envs = projectEnvList(project && project.id);
+  const targetID = dep && dep.target_id;
+  if (targetID) {
+    const matched = envs.find((env) => env.target_id === targetID);
+    if (matched && matched.name) return matched.name;
+    if (project && project.target_id === targetID) {
+      const fallback = envs.find((env) => env.name === "default") || (envs.length === 1 ? envs[0] : null);
+      if (fallback && fallback.name) return fallback.name;
+    }
+  }
+  return "默认";
+}
+
 // 环境当前生效部署：最近一次 SUCCEEDED 的部署（失败/进行中的尝试不会改变线上版本）。
 function latestSucceededEnvDeployment(deps, env) {
   let best = null;
@@ -2069,18 +2095,22 @@ function deploymentBuildText(dep) {
 function currentDeploymentsByEnv(project, deps) {
   const out = [];
   const seen = new Set();
-  for (const env of projectEnvList(project.id)) {
+  const envs = projectEnvList(project.id);
+  for (const env of envs) {
     const current = latestSucceededEnvDeployment(deps, env);
     const latest = latestEnvDeployment(deps, env);
-    const name = env.name || (latest && latest.environment) || "默认";
+    const name = env.name || (latest && deploymentEnvName(project, latest)) || "默认";
     seen.add(name);
     out.push({ env: name, current, latest });
   }
   const sorted = [...(deps || [])].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
   const extra = new Map();
   for (const dep of sorted) {
-    const name = dep.environment || "默认";
+    let name = deploymentEnvName(project, dep);
+    if (name === "默认" && (seen.has("default") || extra.has("default"))) name = "default";
     if (seen.has(name)) continue;
+    // 已配置明确环境时，无法归属到任何环境的历史空环境记录不再单独算作当前生效环境。
+    if (!dep.environment && envs.length) continue;
     if (!extra.has(name)) extra.set(name, { env: name, current: null, latest: dep });
     const entry = extra.get(name);
     if (dep.status === "SUCCEEDED" && (!entry.current || dep.revision > entry.current.revision)) entry.current = dep;
@@ -2831,8 +2861,9 @@ function projectDepsTab(projectId, deps) {
   const key = `pdeps:${projectId}`;
   const ls = listState(key);
   const query = (ls.q || "").trim().toLowerCase();
-  const envName = (dep) => dep.environment || "默认";
-  const currentIds = currentDeploymentIds({ id: projectId }, deps);
+  const project = projectOf(projectId) || { id: projectId };
+  const envName = (dep) => deploymentEnvName(project, dep);
+  const currentIds = currentDeploymentIds(project, deps);
   const statuses = [...new Set(deps.map((dep) => dep.status))];
   const envs = [...new Set(deps.map(envName))];
   const filtered = deps.filter((dep) => {
@@ -2845,7 +2876,7 @@ function projectDepsTab(projectId, deps) {
   const body = rows.map((dep) => [
     td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a>${currentIds.has(dep.id) ? ` <span class="badge ok">当前生效</span>` : ""}<div class="cell-sub">${esc(dep.id.slice(0, 8))}</div>`),
     td(badge(dep.status)),
-    td(`<span class="cell-title">${esc(dep.environment || "默认")}</span><div class="cell-sub mono">${esc(dep.namespace || "—")}</div>`),
+    td(`<span class="cell-title">${esc(envName(dep))}</span><div class="cell-sub mono">${esc(dep.namespace || "—")}</div>`),
     td(deploymentBuildText(dep)),
     td(`<span class="mono">${esc(shortDigest(dep.image_digest))}</span>`, "col-optional"),
     td(esc(dep.error_code || "—"), "col-optional"),
@@ -3826,7 +3857,7 @@ function renderDeployments() {
   const ls = listState("deployments");
   const deps = allDeps();
   const query = ls.q.trim().toLowerCase();
-  const envName = (dep) => dep.environment || "默认";
+  const envName = (dep) => deploymentEnvName(dep._project, dep);
   const filtered = deps.filter((dep) => {
     if (ls.project && dep._project.id !== ls.project) return false;
     if (ls.status && dep.status !== ls.status) return false;
@@ -4036,7 +4067,7 @@ function renderDeployment(route) {
             <div class="meta-item"><div class="m-label">镜像 digest</div><div class="m-value">${esc(dep.image_digest || "—")}</div></div>
             <div class="meta-item"><div class="m-label">来源构建</div><div class="m-value">${deploymentBuildText(dep)}</div></div>
             <div class="meta-item"><div class="m-label">应用名</div><div class="m-value">${esc(dep.app_name || "—")}</div></div>
-            <div class="meta-item"><div class="m-label">部署环境</div><div class="m-value">${esc(dep.environment || "默认")}</div></div>
+            <div class="meta-item"><div class="m-label">部署环境</div><div class="m-value">${esc(deploymentEnvName(project || { id: dep.project_id }, dep))}</div></div>
             <div class="meta-item"><div class="m-label">目标</div><div class="m-value">${esc(targetLabel(dep.target_id))}</div></div>
             <div class="meta-item"><div class="m-label">Plan</div><div class="m-value">${esc(data.plan && data.plan.plan_hash ? data.plan.plan_hash.slice(0, 18) : "—")}</div></div>
             <div class="meta-item"><div class="m-label">开始</div><div class="m-value">${esc(fmtTime(dep.started_at))}</div></div>
@@ -5490,14 +5521,15 @@ function renderTargets() {
 // ---------- 设置与审计 ----------
 function renderSettings(route) {
   const isAdmin = !!(state.user && state.user.is_platform_admin);
-  const tab = ["members", "roles", "runners", "audit", "notifications", "space", "users", "platform", "system"].includes(route.tab) ? route.tab : "members";
-  const labels = { members: "成员", roles: "角色", runners: "执行器", audit: "审计", space: "空间设置" };
-  if (can("member.read") === false) delete labels.members;
-  if (can("role.read") === false) delete labels.roles;
-  if (can("runner.read") === false) delete labels.runners;
-  if (can("audit.read") === false) delete labels.audit;
-  if (can("space.read") === false) delete labels.space;
+  const tab = ["members", "roles", "runners", "cli", "audit", "notifications", "space", "users", "platform", "system"].includes(route.tab) ? route.tab : "members";
+  const labels = {};
+  if (can("member.read")) labels.members = "成员";
+  if (can("role.read")) labels.roles = "角色";
+  if (can("runner.read")) labels.runners = "执行器";
+  if (canAny(["agent_token.read", "agent_token.manage"])) labels.cli = "CLI 接入";
+  if (can("audit.read")) labels.audit = "审计";
   if (can("notification.read")) labels.notifications = "通知";
+  if (can("space.read")) labels.space = "空间设置";
   if (isAdmin) {
     labels.users = "用户";
     labels.system = "系统配置";
@@ -5515,6 +5547,7 @@ function renderSettings(route) {
   } else if (tab === "members") body = renderMembers();
   else if (tab === "roles") body = renderRoles();
   else if (tab === "runners") body = renderRunners();
+  else if (tab === "cli") body = renderCliAccess();
   else if (tab === "audit") body = renderAudit();
   else if (tab === "notifications") body = renderNotifications();
   else body = renderSpaceSettings();
@@ -6187,6 +6220,266 @@ async function revokeRunnerToken(runnerId, button) {
     closeModal();
     toast("Runner Token 已吊销，旧 Token 立即失效", "ok");
     await loadRunners();
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
+}
+
+// ---------- CLI 接入与 Agent Token ----------
+const AGENT_SCOPES = [
+  ["project.read", "查看项目、环境与镜像"],
+  ["project.build", "生成 / 确认 AppSpec"],
+  ["build.read", "查看构建与构建日志"],
+  ["build.trigger", "触发构建"],
+  ["build.cancel", "取消构建"],
+  ["deployment.read", "查看部署、状态、日志与清单"],
+  ["deployment.create", "生成部署计划并执行部署"],
+  ["deployment.confirm", "确认部署计划与晋级环境"],
+  ["deployment.rollback", "回滚与重试部署"],
+];
+
+async function loadAgentTokens() {
+  state.agentTokens = null;
+  if (!state.space || !can("agent_token.read")) return;
+  const data = await api(`/spaces/${state.space.id}/agent-tokens`);
+  state.agentTokens = data.items || [];
+}
+
+function agentTokenRoleOptions() {
+  return (state.roles || []).filter((role) => !(role.is_system && role.name === "owner"));
+}
+
+function cliSnippet(label, code) {
+  const dataText = esc(code).replace(/\n/g, "&#10;");
+  return `<div class="cli-snippet">
+    <div class="row between"><span class="hint">${esc(label)}</span><button class="btn sm" type="button" data-action="copy-cli" data-label="${esc(label)}" data-text="${dataText}">复制</button></div>
+    <pre class="cli-code">${esc(code)}</pre>
+  </div>`;
+}
+
+function renderCliAccess() {
+  const canRead = can("agent_token.read");
+  const canManage = can("agent_token.manage");
+  const serverUrl = location.origin;
+  const version = state.serverVersion || "0.1.48";
+  const installScript = `VERSION="${version}"   # 与当前平台版本一致；其他版本见 GitHub Releases
+OS="$(uname -s)"     # Linux / Darwin
+ARCH="$(uname -m)"   # x86_64 / arm64
+case "$ARCH" in x86_64|amd64) ARCH="amd64" ;; arm64|aarch64) ARCH="arm64" ;; esac
+
+ASSET="fast-cicd_\${VERSION}_\${OS}_\${ARCH}.tar.gz"
+mkdir -p ~/.local/bin
+curl -fL "https://github.com/s-khaon/fast-cicd/releases/download/v\${VERSION}/\${ASSET}" -o "/tmp/\${ASSET}"
+tar -xzf "/tmp/\${ASSET}" -C /tmp fast-cicd
+install -m 0755 /tmp/fast-cicd ~/.local/bin/fast-cicd
+export PATH="$HOME/.local/bin:$PATH"
+fast-cicd version`;
+
+  const configScript = `mkdir -p ~/.config/fast-cicd
+cat > ~/.config/fast-cicd/config.yaml <<'YAML'
+server: ${serverUrl}
+token: <AGENT_TOKEN>
+YAML
+chmod 600 ~/.config/fast-cicd/config.yaml
+fast-cicd auth whoami`;
+
+  const usageScript = `fast-cicd auth whoami
+fast-cicd project list
+fast-cicd project envs <project-id>
+fast-cicd build trigger --project <project-id> --ref main --wait --json
+fast-cicd build logs <build-id> --tail 100
+fast-cicd deploy plan --project <project-id> --environment <env> --build <build-id> --json
+fast-cicd deploy apply <plan-hash> --apply --wait --json
+fast-cicd deploy list <project-id> --environment <env> --json
+fast-cicd deploy status <deployment-id> --wait --json
+fast-cicd deploy diagnostics <deployment-id> --json
+fast-cicd approval list --project <project-id> --status PENDING --json`;
+
+  const rows = (state.agentTokens || []).map((token) => {
+    const scopes = token.scopes || [];
+    const scopeText = scopes.length
+      ? scopes.map((scope) => `<code>${esc(scope)}</code>`).join(" ")
+      : `<span class="hint">—</span>`;
+    const projectNames = (token.project_ids || []).map((id) => (projectOf(id) || {}).name || String(id).slice(0, 8));
+    const envNames = token.environment_names || [];
+    const limitText = `<div>项目：${esc(projectNames.length ? projectNames.join("、") : "全部")}</div><div class="cell-sub">环境：${esc(envNames.length ? envNames.join("、") : "全部")}</div>`;
+    const revoked = Boolean(token.revoked_at);
+    const expired = !revoked && token.expires_at && new Date(token.expires_at).getTime() <= Date.now();
+    const statusHtml = revoked
+      ? `<span class="badge muted">已撤销</span><div class="cell-sub">${esc(fmtTime(token.revoked_at))}</div>`
+      : expired
+        ? `<span class="badge warn">已过期</span>`
+        : `<span class="badge ok">有效</span>`;
+    const actions = revoked || !canManage
+      ? "—"
+      : `<button class="btn sm danger" type="button" data-action="agent-token-revoke" data-id="${esc(token.id)}">撤销</button>`;
+    return [
+      td(`<span class="cell-title">${esc(token.name)}</span><div class="cell-sub mono">${esc(token.token_prefix || "")}…</div>`),
+      td(esc(roleNameByID(token.role_id, String(token.role_id || "").slice(0, 8)))),
+      td(scopeText, "col-optional"),
+      td(limitText, "col-optional"),
+      td(esc(token.expires_at ? fmtTime(token.expires_at) : "长期有效"), "col-optional"),
+      td(esc(token.last_used_at ? fmtTime(token.last_used_at) : "尚未使用"), "col-optional"),
+      td(statusHtml),
+      td(actions, "right"),
+    ];
+  });
+
+  const createBtn = canManage
+    ? `<button class="btn primary" type="button" data-action="agent-token-create">+ 创建 Agent Token</button>`
+    : `<span class="tip" title="${esc(permissionTip("agent_token.manage"))}">创建 Token 需要 agent_token.manage</span>`;
+
+  let tokenBody = "";
+  if (!canRead) {
+    tokenBody = `<div class="card-body">${notice("warn", '当前角色缺少 <span class="mono">agent_token.read</span>，无法查看已有 Agent Token 列表。')}</div>`;
+  } else if (state.agentTokens === null) {
+    tokenBody = `<div class="card-body"><div class="row between"><span class="hint">Agent Token 列表暂未加载或加载失败。</span><button class="btn sm" type="button" data-action="refresh">重新加载</button></div></div>`;
+  } else {
+    tokenBody = `<div class="card-body tight">${table([th("名称"), th("角色"), th("Scopes", "col-optional"), th("项目 / 环境限制", "col-optional"), th("过期时间", "col-optional"), th("最近使用", "col-optional"), th("状态"), th("", "right")], rows, "还没有 Agent Token。创建后即可在 CLI 或 CI 中连接当前平台。")}</div>`;
+  }
+
+  return `<div class="stack">
+    <div class="card">
+      <div class="card-head">
+        <div><div class="card-title">安装 Agent CLI</div><div class="card-sub">复用 fast-cicd 二进制；支持 Linux / macOS / Windows 的 amd64 与 arm64</div></div>
+        <div class="right"><span class="badge outline">v${esc(version)}</span></div>
+      </div>
+      <div class="card-body">
+        ${cliSnippet("Linux / macOS 安装脚本", installScript)}
+        <p class="hint">发布包与 <span class="mono">checksums.txt</span> 一同发布，macOS 可用 <span class="mono">shasum -a 256</span>、Linux 可用 <span class="mono">sha256sum</span> 校验。Windows 请从 GitHub Releases 下载 <span class="mono">fast-cicd_&lt;version&gt;_Windows_amd64.zip</span>，解压后把 <span class="mono">fast-cicd.exe</span> 加入 PATH。</p>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <div><div class="card-title">连接当前平台</div><div class="card-sub">认证优先级：命令行参数 &gt; 环境变量 &gt; 配置文件</div></div>
+        <div class="right"><a class="btn sm" href="/api/v1/openapi.yaml" target="_blank" rel="noopener noreferrer">OpenAPI 契约</a></div>
+      </div>
+      <div class="card-body">
+        ${cliSnippet("写入配置文件（推荐）", configScript)}
+        <p class="hint">把 <span class="mono">&lt;AGENT_TOKEN&gt;</span> 替换为下方创建的 Token 明文。也可以使用环境变量 <span class="mono">FAST_CICD_URL</span> 与 <span class="mono">FAST_CICD_TOKEN</span>（或 <span class="mono">FAST_CICD_TOKEN_FILE</span> 指向 Token 文件，适合 CI 密钥挂载）。</p>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <div><div class="card-title">常用命令速查</div><div class="card-sub">默认非交互；<span class="mono">--json</span> 输出单个 JSON 文档，<span class="mono">--quiet</span> 只输出资源 ID / plan hash</div></div>
+      </div>
+      <div class="card-body">
+        ${cliSnippet("常用命令", usageScript)}
+        <p class="hint">部署相关写操作默认只预览，需要显式追加 <span class="mono">--apply</span> 才会执行；<span class="mono">--wait</span> 等待终态，异步任务失败或超时退出码 11，等待人工审批退出码 10。完整命令与错误码见 <a href="/api/v1/openapi.yaml" target="_blank" rel="noopener noreferrer">OpenAPI 契约</a> 与仓库 <span class="mono">docs/agent-api.md</span>。</p>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <div><div class="card-title">Agent Token 授权</div><div class="card-sub">为 CLI 与自动化创建独立机器身份；只显示一次明文，可限制角色、Scopes、项目、环境与有效期</div></div>
+        <div class="right">${createBtn}</div>
+      </div>
+      ${tokenBody}
+      <div class="card-body">${notice("info", "Agent Token 只能使用 Agent Scopes，不能调用审批、成员、角色、凭证等管理接口；审批仍需人类在控制台完成。创建者只能授予自己拥有的 scope 与所绑定角色的权限，且禁止绑定 owner 角色。")}</div>
+    </div>
+  </div>`;
+}
+
+function openAgentTokenCreate() {
+  const roles = agentTokenRoleOptions();
+  const projects = state.projects || [];
+  const roleOptions = roles.map((role) => `<option value="${esc(role.id)}">${esc(role.name)}${role.is_system ? "（系统角色）" : ""}</option>`).join("");
+  const scopeItems = AGENT_SCOPES.map(([key, label]) => `<label class="perm-item"><input type="checkbox" name="scopes" value="${esc(key)}" checked><span>${esc(label)}</span><code>${esc(key)}</code></label>`).join("");
+  const projectItems = projects.length
+    ? projects.map((project) => `<label class="perm-item"><input type="checkbox" name="project_ids" value="${esc(project.id)}"><span>${esc(project.name)}</span><code>${esc(project.id)}</code></label>`).join("")
+    : `<span class="hint">没有可选项目（或缺少 project.read）；留空表示不限制项目。</span>`;
+  const roleField = roles.length
+    ? `<select name="role_id" required>${roleOptions}</select>`
+    : `<select name="role_id" disabled><option value="">没有可绑定的非 owner 角色</option></select>`;
+  const roleHint = roles.length
+    ? "Token 的有效权限 = 角色权限 ∩ 勾选的 Scopes ∩ 项目/环境限制；不能绑定 owner 角色。"
+    : "当前没有可绑定的非 owner 角色，请先到「角色」页创建角色（或确认具有 role.read 权限查看角色）。";
+  openModal("创建 Agent Token", `
+    <form id="agent-token-form" data-form="agent-token" class="stack-form">
+      <label class="field"><span class="label">名称<span class="req-badge">必填</span></span><input name="name" type="text" maxlength="100" placeholder="例如 ci-release-agent" required></label>
+      <label class="field"><span class="label">绑定角色<span class="req-badge">必填</span></span>${roleField}<span class="hint">${esc(roleHint)}</span></label>
+      <div class="field"><span class="label">Scopes<span class="req-badge">至少 1 项</span></span><div class="perm-grid">${scopeItems}</div></div>
+      <div class="field"><span class="label">项目限制（可选）</span><div class="perm-grid">${projectItems}</div><span class="hint">不勾选表示允许访问空间内全部项目。</span></div>
+      <label class="field"><span class="label">环境限制（可选）</span><input name="environment_names" type="text" placeholder="例如 default, staging, prod（逗号或空格分隔）"><span class="hint">留空表示不限制环境；填写后 Token 只能操作这些环境名的部署。</span></label>
+      <label class="field"><span class="label">过期时间（可选）</span><input name="expires_at" type="datetime-local"><span class="hint">留空表示不自动过期；建议为 CI 或临时任务设置有效期。</span></label>
+    </form>`, `
+    <button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn primary" type="submit" form="agent-token-form" ${roles.length ? "" : "disabled"}>创建 Token</button>`);
+}
+
+function showAgentTokenSecretModal(data) {
+  const token = data.token || {};
+  const secret = data.secret || "";
+  state.agentTokenSecret = secret;
+  openModal("Agent Token 已创建", `
+    <p>请立即复制并保存 Token <b>${esc(token.name || "")}</b>。关闭后无法再次查看；数据库只保存哈希与前缀。</p>
+    ${notice("warn", "明文只显示这一次。请配置到 CLI 配置文件或 CI 密钥中，不要提交到代码仓库。")}
+    <label class="field"><span class="label">Token 明文<span class="req-badge">仅显示一次</span></span><textarea id="agent-token-output" class="mono" rows="2" readonly>${esc(secret)}</textarea></label>
+  `, `<button class="btn" type="button" data-action="close-modal">我已保存，关闭</button>
+    <button class="btn primary" type="button" data-action="copy-agent-token">复制 Token</button>`);
+}
+
+async function submitAgentToken(form) {
+  const nameInput = form.querySelector('[name="name"]');
+  const roleSelect = form.querySelector('[name="role_id"]');
+  const name = nameInput ? nameInput.value.trim() : "";
+  const roleId = roleSelect ? roleSelect.value : "";
+  const scopes = [...form.querySelectorAll('input[name="scopes"]:checked')].map((input) => input.value);
+  const projectIds = [...form.querySelectorAll('input[name="project_ids"]:checked')].map((input) => input.value);
+  const envInput = form.querySelector('[name="environment_names"]');
+  const envRaw = envInput ? envInput.value.trim() : "";
+  const environmentNames = envRaw ? [...new Set(envRaw.split(/[,，\s]+/).map((item) => item.trim()).filter(Boolean))] : [];
+  if (!name) {
+    toast("请填写 Token 名称", "warn");
+    if (nameInput) nameInput.focus();
+    return;
+  }
+  if (!roleId) {
+    toast("请选择绑定角色", "warn");
+    return;
+  }
+  if (!scopes.length) {
+    toast("至少选择一个 scope", "warn");
+    return;
+  }
+  const body = { name, role_id: roleId, scopes, project_ids: projectIds, environment_names: environmentNames };
+  const expiresInput = form.querySelector('[name="expires_at"]');
+  const expiresRaw = expiresInput ? expiresInput.value.trim() : "";
+  if (expiresRaw) {
+    const expires = new Date(expiresRaw);
+    if (Number.isNaN(expires.getTime()) || expires.getTime() <= Date.now()) {
+      toast("过期时间必须晚于当前时间", "warn");
+      if (expiresInput) expiresInput.focus();
+      return;
+    }
+    body.expires_at = expires.toISOString();
+  }
+  const data = await api(`/spaces/${state.space.id}/agent-tokens`, { method: "POST", body });
+  closeModal();
+  showAgentTokenSecretModal(data);
+  if (can("agent_token.read")) await loadAgentTokens().catch(() => {});
+  renderCurrent();
+  toast("Agent Token 已创建", "ok");
+}
+
+function confirmAgentTokenRevoke(id) {
+  const token = (state.agentTokens || []).find((item) => item.id === id);
+  if (!token) return;
+  openModal("撤销 Agent Token", `
+    <p>撤销 Token <b>${esc(token.name)}</b>（<span class="mono">${esc(token.token_prefix || "")}…</span>）。</p>
+    ${notice("warn", "撤销后立即失效，使用该 Token 的 CLI 与 CI 会收到 401；操作不可恢复，可重新创建新 Token。")}
+  `, `<button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn danger" type="button" data-action="do-agent-token-revoke" data-id="${esc(id)}">确认撤销</button>`);
+}
+
+async function revokeAgentToken(id, button) {
+  setBusy(button, true);
+  try {
+    await api(`/spaces/${state.space.id}/agent-tokens/${encodeURIComponent(id)}/revoke`, { method: "POST", body: {} });
+    closeModal();
+    toast("Agent Token 已撤销，旧 Token 立即失效", "ok");
+    await loadAgentTokens().catch(() => {});
     renderCurrent();
   } catch (err) {
     showApiError(err);
@@ -6977,6 +7270,7 @@ function closeModal() {
   if (!root || !root.children.length) return;
   root.replaceChildren();
   state.runnerTokenSecret = null;
+  state.agentTokenSecret = null;
   restoreFocus();
 }
 
@@ -9930,6 +10224,11 @@ async function handleAction(action, element) {
     case "runner-token-revoke": confirmRunnerTokenRevoke(element.dataset.id); break;
     case "do-runner-token-revoke": await revokeRunnerToken(element.dataset.id, element); break;
     case "copy-runner-token": await copyText(state.runnerTokenSecret || "", "Runner Token"); break;
+    case "agent-token-create": openAgentTokenCreate(); break;
+    case "agent-token-revoke": confirmAgentTokenRevoke(element.dataset.id); break;
+    case "do-agent-token-revoke": await revokeAgentToken(element.dataset.id, element); break;
+    case "copy-agent-token": await copyText(state.agentTokenSecret || "", "Agent Token"); break;
+    case "copy-cli": await copyText(element.dataset.text || "", element.dataset.label || "内容"); break;
     case "notify-create": openNotificationDrawer(null, element.dataset.project || ""); break;
     case "notify-edit": openNotificationDrawer(findNotificationChannel(element.dataset.id), element.dataset.project || ""); break;
     case "notify-test": await testNotificationChannel(element.dataset.id, element); break;
@@ -10016,6 +10315,7 @@ async function onSubmit(event) {
     else if (kind === "build") await submitBuild(form);
     else if (kind === "member") await submitMember(form);
     else if (kind === "role") await submitRole(form);
+    else if (kind === "agent-token") await submitAgentToken(form);
     else if (kind === "space") await submitSpace(form);
     else if (kind === "transfer") await submitTransfer(form);
     else if (kind === "self-plan") await submitSelfPlan(form);
