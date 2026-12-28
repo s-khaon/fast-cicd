@@ -13,7 +13,10 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/fast-cicd/fast-cicd/internal/kube"
@@ -238,6 +241,44 @@ func TestInspectListsManagedConfigResourcesWithoutSecretValues(t *testing.T) {
 	for _, forbidden := range []string{"super-secret-token", "another-secret", "other-token", "prod"} {
 		if strings.Contains(string(raw), forbidden) {
 			t.Fatalf("status leaked value %q: %s", forbidden, raw)
+		}
+	}
+}
+
+func TestLiveManifestReadsClusterObjectsAndRedactsSecret(t *testing.T) {
+	ctx := context.Background()
+	dep := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata": map[string]any{
+			"name":          "web",
+			"namespace":     "app-a",
+			"managedFields": []any{map[string]any{"manager": "fast-cicd"}},
+		},
+		"spec":   map[string]any{"replicas": int64(2)},
+		"status": map[string]any{"readyReplicas": int64(2)},
+	}}
+	secret := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Secret",
+		"metadata":   map[string]any{"name": "web-secret", "namespace": "app-a"},
+		"data":       map[string]any{"token": "c3VwZXItc2VjcmV0"},
+	}}
+	dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), dep, secret)
+	cluster := NewKubeClusterWithClients(kube.AuthPayload{}, fake.NewSimpleClientset(), dyn)
+	manifest := []byte("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: app-a\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: web-secret\n  namespace: app-a\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: web-config\n  namespace: app-a\n")
+	out, err := cluster.LiveManifest(ctx, "app-a", manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"kind: Deployment", "replicas: 2", "kind: Secret", "token: <redacted>", "ConfigMap/web-config 当前不在集群中"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("live manifest missing %q:\n%s", want, out)
+		}
+	}
+	for _, forbidden := range []string{"readyReplicas", "managedFields:", "c3VwZXItc2VjcmV0", "manager: fast-cicd"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("live manifest leaked %q:\n%s", forbidden, out)
 		}
 	}
 }

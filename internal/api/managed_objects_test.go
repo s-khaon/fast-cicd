@@ -86,6 +86,67 @@ func TestDeploymentPodLogs(t *testing.T) {
 	}
 }
 
+// TestDeploymentLiveManifest 校验读取集群实时 YAML 的接口与权限。
+func TestDeploymentLiveManifest(t *testing.T) {
+	st := newM2Store()
+	srv, token, spaceID, seeded, fake := newM3Server(t, st, map[string]string{
+		"Dockerfile": "FROM node:20\nEXPOSE 3000\n",
+	})
+	h := srv.Handler()
+	_, plan := preparePlan(t, h, token, spaceID, seeded.project.ID)
+	deployment := deployPlan(t, h, token, plan.PlanHash)
+	fake.LiveManifestText = "# 来自集群实时对象\nkind: Deployment\nmetadata:\n  name: demo\n"
+
+	rec := doRequest(t, h, http.MethodGet, "/api/v1/deployments/"+deployment.ID.String()+"/live-manifest", nil, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("live manifest = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "yaml") {
+		t.Fatalf("content-type = %q", ct)
+	}
+	if !strings.Contains(rec.Body.String(), "来自集群实时对象") || !strings.Contains(rec.Body.String(), "kind: Deployment") {
+		t.Fatalf("body = %q", rec.Body.String())
+	}
+	if fake.LiveManifestCalls != 1 {
+		t.Fatalf("live manifest calls = %d", fake.LiveManifestCalls)
+	}
+}
+
+// TestDeploymentListIncludesSourceBuild 校验部署列表会补充来源构建信息，便于前端展示构建 ↔ 部署对应关系。
+func TestDeploymentListIncludesSourceBuild(t *testing.T) {
+	st := newM2Store()
+	srv, token, spaceID, seeded, _ := newM3Server(t, st, map[string]string{
+		"Dockerfile": "FROM node:20\nEXPOSE 3000\n",
+	})
+	h := srv.Handler()
+	_, plan := preparePlan(t, h, token, spaceID, seeded.project.ID)
+	deployment := deployPlan(t, h, token, plan.PlanHash)
+
+	rec := doRequest(t, h, http.MethodGet, "/api/v1/spaces/"+spaceID.String()+"/projects/"+seeded.project.ID.String()+"/deployments", nil, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list deployments = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Items []model.Deployment `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range resp.Items {
+		if item.ID != deployment.ID {
+			continue
+		}
+		if item.BuildID == nil || *item.BuildID != seeded.build.ID {
+			t.Fatalf("build_id = %v, want %s", item.BuildID, seeded.build.ID)
+		}
+		if item.BuildCommit != seeded.build.CommitSHA || item.BuildRef != seeded.build.Ref {
+			t.Fatalf("build = %q/%q, want %q/%q", item.BuildCommit, item.BuildRef, seeded.build.CommitSHA, seeded.build.Ref)
+		}
+		return
+	}
+	t.Fatalf("deployment %s not found in list", deployment.ID)
+}
+
 // TestSpecSecretMaskingAndMerge 校验 Secret 值只写不读，且 PATCH 不会清空已保存的值。
 func TestSpecSecretMaskingAndMerge(t *testing.T) {
 	st := newM2Store()

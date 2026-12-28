@@ -751,6 +751,10 @@ type Deployment struct {
 	FinishedAt   *time.Time `json:"finished_at,omitempty"`
 	CreatedAt    time.Time  `json:"created_at"`
 	UpdatedAt    time.Time  `json:"updated_at"`
+	// 以下字段不落库，由 API 层按 DeploymentSpec 关联镜像构建后填充，用于展示构建 ↔ 部署对应关系。
+	BuildID     *uuid.UUID `json:"build_id,omitempty"`
+	BuildCommit string     `json:"build_commit,omitempty"`
+	BuildRef    string     `json:"build_ref,omitempty"`
 }
 
 // DeploymentEvent 是部署时间线与 Pod 日志快照。

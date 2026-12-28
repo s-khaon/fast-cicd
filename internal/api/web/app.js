@@ -386,6 +386,8 @@ const state = {
   deployment: null,
   depStatus: null,
   depDiagnostics: null,
+  deploymentYaml: null,
+  projectCluster: {},
   podLog: null,
   depTimer: null,
   depPolling: false,
@@ -1007,6 +1009,7 @@ function requiredPermission(route) {
   if (route.name === "project") {
     if (route.tab === "builds") return "build.read";
     if (route.tab === "deployments") return "deployment.read";
+    if (route.tab === "cluster") return "deployment.read";
     if (route.tab === "data_tasks") return "data_task.read";
     return "project.read";
   }
@@ -1067,7 +1070,7 @@ function setCrumbs(route) {
   if (route.name === "projects") parts = ["工作台", "项目"];
   if (route.name === "project") {
     const project = projectOf(route.id);
-    parts = ["项目", project ? project.name : "项目", { overview: "概览", builds: "构建", deployments: "部署", data_tasks: "数据任务", settings: "设置" }[route.tab] || route.tab];
+    parts = ["项目", project ? project.name : "项目", { overview: "概览", builds: "构建", deployments: "部署", cluster: "YAML / 日志", data_tasks: "数据任务", settings: "设置" }[route.tab] || route.tab];
   }
   if (route.name === "builds") parts = ["工作台", "构建"];
   if (route.name === "build") parts = ["构建", route.id.slice(0, 8)];
@@ -1350,7 +1353,7 @@ async function loadDeploymentStatus(id, force = false) {
     if (depStatusFor(id)) state.depStatus = { id, data: cur ? cur.data : null, error: err.message || "读取实时状态失败", pending: false, at: Date.now() };
     throw err;
   } finally {
-    if (state.route && state.route.name === "deployment" && state.route.id === id) renderCurrent();
+    if (isDeploymentContext(id)) renderCurrent();
   }
 }
 
@@ -1408,6 +1411,76 @@ async function fetchPodLogs(id, pod, container, previous) {
   return text;
 }
 
+// 读取纯文本接口（YAML 等），失败时解析 JSON 错误体。
+async function fetchText(path) {
+  const res = await fetch(`/api/v1${path}`, { credentials: "same-origin" });
+  const text = await res.text();
+  if (res.status === 401) {
+    showLogin();
+    throw new Error("登录已过期，请重新登录");
+  }
+  if (!res.ok) {
+    let message = `请求失败（HTTP ${res.status}）`;
+    try {
+      const data = JSON.parse(text);
+      if (data && data.error && data.error.message) message = data.error.message;
+    } catch { /* 纯文本错误体 */ }
+    throw new Error(message);
+  }
+  return text;
+}
+
+function isDeploymentContext(id) {
+  if (!state.route) return false;
+  if (state.route.name === "deployment" && state.route.id === id) return true;
+  if (state.route.name === "project" && state.route.tab === "cluster") {
+    const selected = state.projectCluster[state.route.id];
+    return Boolean(selected && selected.deploymentId === id);
+  }
+  return false;
+}
+
+function deploymentYamlFor(id) {
+  return state.deploymentYaml && state.deploymentYaml.id === id ? state.deploymentYaml : null;
+}
+
+function liveManifestUrl(id) {
+  return `/api/v1/deployments/${encodeURIComponent(id)}/live-manifest`;
+}
+
+// 读取部署 YAML：live 为集群当前对象（/live-manifest），manifest 为部署时保存的渲染清单（/manifest）。
+async function loadDeploymentYaml(id, mode, force = false) {
+  const cur = deploymentYamlFor(id);
+  const nextMode = mode || (cur && cur.mode) || "live";
+  if (!force && cur && cur.mode === nextMode && cur.pending) return cur.text;
+  if (!force && cur && cur.mode === nextMode && cur.at && Date.now() - cur.at < 10000) return cur.text;
+  const keepText = cur && cur.mode === nextMode ? cur.text : "";
+  state.deploymentYaml = { id, mode: nextMode, text: keepText, error: "", pending: true, at: cur ? cur.at : 0 };
+  renderCurrent();
+  try {
+    const path = nextMode === "live"
+      ? `/deployments/${encodeURIComponent(id)}/live-manifest`
+      : `/deployments/${encodeURIComponent(id)}/manifest`;
+    const text = await fetchText(path);
+    if (deploymentYamlFor(id)) state.deploymentYaml = { id, mode: nextMode, text, error: "", pending: false, at: Date.now() };
+    return text;
+  } catch (err) {
+    if (deploymentYamlFor(id)) {
+      state.deploymentYaml = { id, mode: nextMode, text: keepText, error: err.message || "读取 YAML 失败", pending: false, at: Date.now() };
+    }
+    throw err;
+  } finally {
+    if (isDeploymentContext(id)) renderCurrent();
+  }
+}
+
+function ensureDeploymentYaml(id, mode) {
+  const cur = deploymentYamlFor(id);
+  const nextMode = mode || (cur && cur.mode) || "live";
+  if (cur && cur.id === id && cur.mode === nextMode && (cur.pending || (cur.at && Date.now() - cur.at < 10000))) return;
+  loadDeploymentYaml(id, nextMode, false).catch(() => {});
+}
+
 // showArtifactAttestation 展示镜像产物的平台签名证明、验签结果与 SBOM。
 // 证明可用于审计追溯与外部离线验签（公钥由 /api/v1/supply-chain/public-key 提供）。
 async function showArtifactAttestation(buildId, artifactId) {
@@ -1437,9 +1510,106 @@ async function showArtifactAttestation(buildId, artifactId) {
 }
 
 async function showPodLogs(id, pod, container, previous) {
-  const text = await fetchPodLogs(id, pod, container, previous);
-  state.podLog = { deploymentId: id, pod, container, previous, text: text || "（该容器当前没有日志输出）", at: Date.now() };
+  try {
+    const text = await fetchPodLogs(id, pod, container, previous);
+    state.podLog = { deploymentId: id, pod, container, previous, error: "", text: text || "（该容器当前没有日志输出）", at: Date.now() };
+  } catch (err) {
+    state.podLog = { deploymentId: id, pod, container, previous, error: err.message || "读取日志失败", text: "", at: Date.now() };
+  }
   renderCurrent();
+}
+
+// 共用：每个 Pod 的日志入口按钮（按容器分别提供，重启过的 Pod 可看上一次崩溃日志）。
+function podLogButtons(depId, pod) {
+  const buttons = (pod.containers || []).map((c) => `<button class="btn sm primary" type="button" data-action="pod-logs" data-id="${esc(depId)}" data-pod="${esc(pod.name)}" data-container="${esc(c.name)}">查看日志 · ${esc(c.name)}</button>`);
+  if ((pod.restarts || 0) > 0 && (pod.containers || []).length) {
+    const first = pod.containers[0];
+    buttons.push(`<button class="btn sm" type="button" data-action="pod-logs" data-id="${esc(depId)}" data-pod="${esc(pod.name)}" data-container="${esc(first.name)}" data-previous="1">上次崩溃 · ${esc(first.name)}</button>`);
+  }
+  if (!buttons.length && pod.name) {
+    buttons.push(`<button class="btn sm primary" type="button" data-action="pod-logs" data-id="${esc(depId)}" data-pod="${esc(pod.name)}">查看日志</button>`);
+  }
+  return buttons.join(" ") || `<span class="hint">等待容器启动</span>`;
+}
+
+// 共用：集群 YAML 卡片（集群实时对象 / 部署时保存的渲染清单，可切换、刷新、复制、新窗口打开）。
+function deploymentYamlCard(dep) {
+  const yaml = deploymentYamlFor(dep.id);
+  const mode = (yaml && yaml.mode) || "live";
+  const pending = !!(yaml && yaml.pending);
+  const error = yaml && yaml.error ? yaml.error : "";
+  const text = yaml && yaml.text ? yaml.text : "";
+  const isLive = mode === "live";
+  const openUrl = isLive ? liveManifestUrl(dep.id) : `/api/v1/deployments/${encodeURIComponent(dep.id)}/manifest`;
+  const body = pending
+    ? `<p class="hint">正在读取${isLive ? "集群中的对象" : "部署时保存的渲染清单"}…</p>`
+    : error
+      ? `${notice("warn", `读取 YAML 失败：${esc(error)}`)}${text ? `<pre class="log tall">${esc(text)}</pre>` : ""}`
+      : text
+        ? `<pre class="log tall">${esc(text)}</pre>`
+        : `<p class="hint">点击「刷新」读取 YAML。</p>`;
+  return `<div class="card" id="dep-yaml">
+      <div class="card-head">
+        <div><div class="card-title">集群 YAML</div><div class="card-sub">${isLive ? "来自集群当前对象：已隐藏 status / metadata.managedFields，Secret 值脱敏只保留键名" : "部署时保存并应用的渲染清单（applied manifest）"}</div></div>
+        <div class="right">
+          <button class="btn sm ${isLive ? "primary" : ""}" type="button" data-action="dep-yaml-mode" data-id="${esc(dep.id)}" data-mode="live">集群实时</button>
+          <button class="btn sm ${!isLive ? "primary" : ""}" type="button" data-action="dep-yaml-mode" data-id="${esc(dep.id)}" data-mode="manifest">部署清单</button>
+          <button class="btn sm" type="button" data-action="dep-yaml-refresh" data-id="${esc(dep.id)}" ${pending ? "disabled" : ""}>${pending ? "读取中…" : "刷新"}</button>
+          <button class="btn sm" type="button" data-action="dep-yaml-copy" data-id="${esc(dep.id)}" ${text ? "" : "disabled"}>复制</button>
+          <a class="btn sm" href="${openUrl}" target="_blank" rel="noreferrer">新窗口打开</a>
+        </div>
+      </div>
+      <div class="card-body">${body}</div>
+    </div>`;
+}
+
+// 共用：Pod 表格 + 清晰日志入口 + 日志查看器。
+function deploymentPodsLogCard(dep, opts = {}) {
+  const statusState = depStatusFor(dep.id);
+  const live = statusState && statusState.data ? (statusState.data.status || null) : null;
+  const statusDryRun = Boolean(statusState && statusState.data && statusState.data.dry_run);
+  const statusPending = !!(statusState && statusState.pending);
+  const statusError = statusState && statusState.error ? statusState.error : "";
+  const pods = live && live.pods && live.pods.length ? live.pods : (dep.pods || []);
+  const rows = pods.map((pod) => [
+    td(esc(pod.name), "mono"),
+    td(esc(pod.phase || "—")),
+    td(pod.ready ? `<span class="badge ok">Ready</span>` : `<span class="badge muted">NotReady</span>`),
+    td(esc(String(pod.restarts || 0)), "col-optional"),
+    td(esc(pod.node || "—"), "col-optional"),
+    td(esc((pod.containers || []).map((c) => `${c.name}:${c.ready ? "ready" : (c.reason || "waiting")}${c.restart_count ? ` (重启 ${c.restart_count})` : ""}`).join(" · ") || "—"), "col-optional"),
+    td(`<div class="actions">${podLogButtons(dep.id, pod)}</div>`, "right"),
+  ]);
+  const empty = statusPending
+    ? "正在读取集群 Pod…"
+    : live && !live.found
+      ? "集群中还没有该 Deployment 的 Pod（可能尚未 apply 或已被删除）。"
+      : "暂无 Pod 信息。可点击「刷新 Pod」重新读取集群状态。";
+  const podLog = state.podLog && state.podLog.deploymentId === dep.id ? state.podLog : null;
+  const logCard = podLog ? `<div class="card" id="pod-log-viewer">
+      <div class="card-head">
+        <div><div class="card-title">Pod 日志 · <span class="mono">${esc(podLog.pod)}</span>${podLog.container ? ` / ${esc(podLog.container)}` : ""}</div><div class="card-sub">最近 500 行${podLog.previous ? " · 上一次容器实例" : ""} · ${esc(fmtTime(podLog.at))}</div></div>
+        <div class="right">
+          <button class="btn sm" type="button" data-action="pod-log-copy" data-id="${esc(dep.id)}" ${podLog.error || !podLog.text ? "disabled" : ""}>复制</button>
+          <button class="btn sm" type="button" data-action="pod-logs-close">关闭</button>
+        </div>
+      </div>
+      <div class="card-body">${podLog.error ? notice("warn", `读取日志失败：${esc(podLog.error)}`) : `<pre class="log tall">${esc(podLog.text)}</pre>`}</div>
+    </div>` : "";
+  return `<div class="card" id="dep-pod-logs-card">
+      <div class="card-head">
+        <div><div class="card-title">${esc(opts.title || "Pod 与日志")}</div><div class="card-sub">${esc(opts.subtitle || "当前集群 Pod；点每行右侧「查看日志」读取最近 500 行，重启过的 Pod 还可查看上次崩溃日志")}</div></div>
+        <div class="right">
+          ${live ? `<span class="badge outline">${esc(live.namespace || dep.namespace || "")}</span>` : ""}
+          <button class="btn sm" type="button" data-action="dep-status" data-id="${esc(dep.id)}" ${statusPending ? "disabled" : ""}>${statusPending ? "读取中…" : "刷新 Pod"}</button>
+        </div>
+      </div>
+      <div class="card-body tight">
+        ${statusDryRun ? notice("info", "dry-run 模式未访问集群，下面展示部署记录里的 Pod 快照。") : ""}
+        ${statusError ? notice("warn", `读取集群实时状态失败：${esc(statusError)}。下方展示部署记录里的历史快照。`) : ""}
+        ${table([th("Pod"), th("Phase"), th("Ready"), th("重启", "col-optional"), th("节点", "col-optional"), th("容器状态", "col-optional"), th("日志", "right")], rows, empty)}
+      </div>
+    </div>${logCard}`;
 }
 
 // ---------- 概览 ----------
@@ -1667,12 +1837,14 @@ function renderProject(route) {
     ${projectTab(route.id, "overview", "概览", tab)}
     ${can("build.read") ? projectTab(route.id, "builds", `构建 ${builds.length ? `(${builds.length})` : ""}`, tab) : ""}
     ${can("deployment.read") ? projectTab(route.id, "deployments", `部署 ${deps.length ? `(${deps.length})` : ""}`, tab) : ""}
+    ${can("deployment.read") ? projectTab(route.id, "cluster", "YAML / 日志", tab) : ""}
     ${can("data_task.read") ? projectTab(route.id, "data_tasks", "数据任务", tab) : ""}
     ${projectTab(route.id, "settings", "设置", tab)}
   </div>`;
   let body = "";
   if (tab === "builds") body = projectBuildsTab(route.id, builds, project, detail);
   else if (tab === "deployments") body = projectDepsTab(route.id, deps);
+  else if (tab === "cluster") body = projectClusterTab(project, deps, ensureProjectClusterSelection(project, deps, route.query));
   else if (tab === "data_tasks") body = projectDataTasksTab(route.id, project);
   else if (tab === "settings") body = projectSettingsTab(project, route.id, detail);
   else body = projectOverviewTab(project, detail, builds, deps);
@@ -1697,26 +1869,41 @@ function projectTab(id, tab, label, active) {
 
 function projectOverviewTab(project, detail, builds, deps) {
   const sc = (detail && detail.source_connection) || {};
-  const recentBuilds = builds.slice(0, 5).map((build) => [
-    td(`<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.ref || "—")}</div>`),
-    td(badge(build.status)),
-    td(esc(fmtTime(build.created_at)), "col-optional"),
-  ]);
+  const currentIds = currentDeploymentIds(project, deps);
+  const recentBuilds = builds.slice(0, 5).map((build) => {
+    const used = currentDeploymentsForBuild(project, deps, build);
+    const deployCell = used.length
+      ? used.map((item) => `<a class="badge ok" href="#/deployments/${item.dep.id}">${esc(item.env)} · rev ${item.dep.revision}</a>`).join(" ")
+      : build.status === "SUCCEEDED"
+        ? `<span class="hint">未被当前部署使用</span>`
+        : `<span class="hint">—</span>`;
+    return [
+      td(`<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.ref || "—")}</div>`),
+      td(`${badge(build.status)}<div class="cell-sub">${esc(fmtTime(build.created_at))}</div>`),
+      td(deployCell),
+    ];
+  });
   const recentDeps = deps.slice(0, 5).map((dep) => [
-    td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a><div class="cell-sub">${esc(shortDigest(dep.image_digest))}</div>`),
-    td(badge(dep.status)),
-    td(esc(fmtTime(dep.created_at)), "col-optional"),
+    td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a>${currentIds.has(dep.id) ? ` <span class="badge ok">当前生效</span>` : ""}<div class="cell-sub">${esc(dep.environment || "默认")} · ${esc(shortDigest(dep.image_digest))}</div>`),
+    td(`${badge(dep.status)}<div class="cell-sub">${esc(fmtTime(dep.created_at))}</div>`),
+    td(deploymentBuildText(dep)),
   ]);
   const images = projectImagesOf(project.id);
   const imageDeployReady = can("deployment.create") && project.status === "READY" && Boolean(project.target_id);
   const imageDeployHint = !can("deployment.create") ? permissionTip("deployment.create") : project.status !== "READY" ? "项目尚未通过校验（READY），请先重新校验" : "请先在项目设置中绑定部署目标";
-  const imageRows = images.map((img) => [
-    td(`<span class="cell-title mono">${esc(img.repository || "—")}</span><div class="cell-sub">Dockerfile ${esc(img.dockerfile_path || project.dockerfile_path || "—")}</div>`),
-    td(`<span class="mono">${esc(shortDigest(img.digest, 22))}</span>`),
-    td(esc((img.commit_sha || "").slice(0, 8) || "—"), "col-optional"),
-    td(esc(fmtTime(img.build_created_at || img.created_at)), "col-optional"),
-    td(`<div class="actions">${imageDeployReady ? `<a class="btn sm primary" href="#/deploy?project=${project.id}&build=${img.build_id}&artifact=${img.id}">部署此镜像</a>` : `<button class="btn sm" type="button" disabled title="${esc(imageDeployHint)}">部署此镜像</button>`}</div>`, "right"),
-  ]);
+  const envEntries = currentDeploymentsByEnv(project, deps);
+  const imageRows = images.map((img) => {
+    const usedBy = envEntries.filter((item) => item.current && (item.current.image_digest === img.digest || (img.build_id && deploymentBuildId(item.current) === img.build_id)));
+    const commit = (img.commit_sha || "").slice(0, 8);
+    return [
+      td(`<span class="cell-title mono">${esc(img.repository || "—")}</span><div class="cell-sub">Dockerfile ${esc(img.dockerfile_path || project.dockerfile_path || "—")}</div>`),
+      td(`<span class="mono">${esc(shortDigest(img.digest, 22))}</span>`),
+      td(img.build_id ? `<a href="#/builds/${esc(img.build_id)}">${esc(commit || img.build_id.slice(0, 8))}</a>` : esc(commit || "—"), "col-optional"),
+      td(usedBy.length ? usedBy.map((item) => `<a class="badge ok" href="#/deployments/${item.current.id}">${esc(item.env)} · rev ${item.current.revision}</a>`).join(" ") : `<span class="hint">未被当前部署使用</span>`, "col-optional"),
+      td(esc(fmtTime(img.build_created_at || img.created_at)), "col-optional"),
+      td(`<div class="actions">${imageDeployReady ? `<a class="btn sm primary" href="#/deploy?project=${project.id}&build=${img.build_id}&artifact=${img.id}">部署此镜像</a>` : `<button class="btn sm" type="button" disabled title="${esc(imageDeployHint)}">部署此镜像</button>`}</div>`, "right"),
+    ];
+  });
   return `<div class="card">
       <div class="card-head"><div><div class="card-title">项目信息</div><div class="card-sub">创建于 ${esc(fmtTime(project.created_at))}</div></div><div class="right"><span class="badge outline">${esc(project.id)}</span></div></div>
       <div class="card-body">
@@ -1735,16 +1922,16 @@ function projectOverviewTab(project, detail, builds, deps) {
     ${projectEnvironmentsOverviewCard(project, deps)}
     <div class="card">
       <div class="card-head"><div><div class="card-title">项目镜像</div><div class="card-sub">每个仓库 / Dockerfile 组合最近一次成功构建；部署时可直接按镜像选择</div></div><div class="right"><span class="badge outline">${images.length} 个</span></div></div>
-      <div class="card-body tight">${table([th("仓库 / Dockerfile"), th("Digest"), th("Commit", "col-optional"), th("构建时间", "col-optional"), th("", "right")], imageRows, "暂无成功构建的镜像。")}</div>
+      <div class="card-body tight">${table([th("仓库 / Dockerfile"), th("Digest"), th("Commit", "col-optional"), th("当前部署", "col-optional"), th("构建时间", "col-optional"), th("", "right")], imageRows, "暂无成功构建的镜像。")}</div>
     </div>
     <div class="grid g2">
       <div class="card">
-        <div class="card-head"><div class="card-title">最近构建</div><div class="right"><a class="btn sm" href="#/projects/${project.id}/builds">全部构建</a></div></div>
-        <div class="card-body tight">${table([th("构建"), th("状态"), th("时间", "col-optional")], recentBuilds, "暂无构建，先去构建页触发。")}</div>
+        <div class="card-head"><div><div class="card-title">最近构建</div><div class="card-sub">「当前部署」列出正在运行该构建镜像的环境与 revision</div></div><div class="right"><a class="btn sm" href="#/projects/${project.id}/builds">全部构建</a></div></div>
+        <div class="card-body tight">${table([th("构建"), th("状态"), th("当前部署")], recentBuilds, "暂无构建，先去构建页触发。")}</div>
       </div>
       <div class="card">
-        <div class="card-head"><div class="card-title">最近部署</div><div class="right"><a class="btn sm" href="#/projects/${project.id}/deployments">全部部署</a></div></div>
-        <div class="card-body tight">${table([th("Revision"), th("状态"), th("时间", "col-optional")], recentDeps, "暂无部署记录。")}</div>
+        <div class="card-head"><div><div class="card-title">最近部署</div><div class="card-sub">标注环境与对应的来源构建</div></div><div class="right"><a class="btn sm" href="#/projects/${project.id}/deployments">全部部署</a></div></div>
+        <div class="card-body tight">${table([th("部署"), th("状态"), th("来源构建")], recentDeps, "暂无部署记录。")}</div>
       </div>
     </div>`;
 }
@@ -1760,7 +1947,96 @@ function latestEnvDeployment(deps, env) {
   return best;
 }
 
-// 项目概览里的环境与晋级链卡片：每个环境展示 target、最近部署与发布策略，直接进入对应环境部署或配置。
+// 环境当前生效部署：最近一次 SUCCEEDED 的部署（失败/进行中的尝试不会改变线上版本）。
+function latestSucceededEnvDeployment(deps, env) {
+  let best = null;
+  for (const dep of deps || []) {
+    if (dep.status !== "SUCCEEDED") continue;
+    const matched = dep.environment === env.name || (!dep.environment && dep.target_id === env.target_id);
+    if (!matched) continue;
+    if (!best || dep.revision > best.revision || (dep.revision === best.revision && new Date(dep.created_at) > new Date(best.created_at))) best = dep;
+  }
+  return best;
+}
+
+function projectEnvList(projectId) {
+  return ((state.projectEnvironments[projectId] || {}).items) || [];
+}
+
+// 部署对应的来源构建：优先后端补充的 build_id，其次自动发布触发构建，再用 digest 匹配最近镜像。
+function deploymentBuildId(dep) {
+  if (!dep) return "";
+  if (dep.build_id) return dep.build_id;
+  if (dep.trigger_build_id) return dep.trigger_build_id;
+  const image = projectImagesOf(dep.project_id).find((img) => img.digest && img.digest === dep.image_digest);
+  return image ? image.build_id : "";
+}
+
+function deploymentBuildCommit(dep) {
+  if (!dep) return "";
+  if (dep.build_commit) return dep.build_commit;
+  const image = projectImagesOf(dep.project_id).find((img) => img.digest && img.digest === dep.image_digest);
+  return image ? image.commit_sha : "";
+}
+
+// 构建 ↔ 部署的展示文本：构建可点击，并标注晋级 / 回滚 / 自动发布 / 手动部署。
+function deploymentBuildText(dep) {
+  if (!dep) return "—";
+  const buildId = deploymentBuildId(dep);
+  const commit = (deploymentBuildCommit(dep) || "").slice(0, 8);
+  if (buildId) {
+    const label = commit || buildId.slice(0, 8);
+    const source = dep.promoted_from ? "晋级" : dep.rollback_of ? "回滚" : dep.trigger_build_id ? "自动发布" : "手动部署";
+    return `<a href="#/builds/${esc(buildId)}"><span class="mono">构建 ${esc(label)}</span></a>${dep.build_ref ? ` <span class="cell-sub">${esc(dep.build_ref)}</span>` : ""} <span class="cell-sub">· ${source}</span>`;
+  }
+  if (dep.promoted_from) return `<span class="hint">晋级部署（未关联到构建）</span>`;
+  if (dep.rollback_of) return `<span class="hint">回滚部署（未关联到构建）</span>`;
+  return `<span class="hint">手工部署（未关联到构建）</span>`;
+}
+
+// 每个环境的当前生效部署与最近尝试。
+function currentDeploymentsByEnv(project, deps) {
+  const out = [];
+  const seen = new Set();
+  for (const env of projectEnvList(project.id)) {
+    const current = latestSucceededEnvDeployment(deps, env);
+    const latest = latestEnvDeployment(deps, env);
+    const name = env.name || (latest && latest.environment) || "默认";
+    seen.add(name);
+    out.push({ env: name, current, latest });
+  }
+  const sorted = [...(deps || [])].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+  const extra = new Map();
+  for (const dep of sorted) {
+    const name = dep.environment || "默认";
+    if (seen.has(name)) continue;
+    if (!extra.has(name)) extra.set(name, { env: name, current: null, latest: dep });
+    const entry = extra.get(name);
+    if (dep.status === "SUCCEEDED" && (!entry.current || dep.revision > entry.current.revision)) entry.current = dep;
+  }
+  return out.concat([...extra.values()]);
+}
+
+function currentDeploymentIds(project, deps) {
+  const ids = new Set();
+  for (const entry of currentDeploymentsByEnv(project, deps)) {
+    if (entry.current) ids.add(entry.current.id);
+  }
+  return ids;
+}
+
+// 某构建当前被哪些环境使用（按当前生效部署匹配）。
+function currentDeploymentsForBuild(project, deps, build) {
+  const rows = [];
+  for (const entry of currentDeploymentsByEnv(project, deps)) {
+    const dep = entry.current;
+    if (!dep) continue;
+    if (dep.trigger_build_id === build.id || deploymentBuildId(dep) === build.id) rows.push({ env: entry.env, dep });
+  }
+  return rows;
+}
+
+// 项目概览里的环境与晋级链卡片：每个环境展示 target、当前生效部署与来源构建、发布策略，直接进入对应环境部署或配置。
 function projectEnvironmentsOverviewCard(project, deps) {
   const entry = state.projectEnvironments[project.id];
   if (!entry) return "";
@@ -1768,7 +2044,8 @@ function projectEnvironmentsOverviewCard(project, deps) {
   const canDeploy = can("deployment.create") && project.status === "READY";
   const rows = envs.map((env, index) => {
     const target = targetById(env.target_id);
-    const dep = latestEnvDeployment(deps, env);
+    const latest = latestEnvDeployment(deps, env);
+    const current = latestSucceededEnvDeployment(deps, env);
     const policies = [];
     if (index === 0) policies.push(`<span class="badge outline">主环境</span>`);
     if (env.virtual) policies.push(`<span class="badge outline">默认</span>`);
@@ -1777,16 +2054,24 @@ function projectEnvironmentsOverviewCard(project, deps) {
     const deployAction = canDeploy
       ? `<a class="btn sm primary" href="#/deploy?project=${project.id}&env=${encodeURIComponent(env.name)}">部署</a>`
       : `<button class="btn sm" type="button" disabled title="${esc(!can("deployment.create") ? permissionTip("deployment.create") : "项目尚未通过校验（READY），请先重新校验")}">部署</button>`;
+    const logDep = current || latest;
+    const logAction = logDep && can("deployment.read") ? `<a class="btn sm" href="#/projects/${project.id}/cluster?dep=${logDep.id}">YAML / 日志</a>` : "";
+    const currentCell = current
+      ? `<a class="cell-title" href="#/deployments/${current.id}">revision ${current.revision}</a> ${badge(current.status)} <span class="badge ok">当前生效</span><div class="cell-sub">${deploymentBuildText(current)} · ${esc(fmtTime(current.created_at))}</div>`
+      : `<span class="hint">还没有成功的部署</span>`;
+    const latestAttempt = latest && (!current || latest.id !== current.id)
+      ? `<div class="cell-sub">最近尝试：<a href="#/deployments/${latest.id}">revision ${latest.revision}</a> ${badge(latest.status)}${latest.error_code ? ` <span class="mono">${esc(latest.error_code)}</span>` : ""}${latest.created_at ? ` · ${esc(fmtTime(latest.created_at))}` : ""}</div>`
+      : "";
     return [
       td(`<span class="cell-title">${index + 1}. ${esc(env.name)}</span>${policies.length ? `<div class="cell-sub">${policies.join(" ")}</div>` : ""}`),
       td(`<span class="cell-title">${esc(target ? target.name : targetLabel(env.target_id))}</span><div class="cell-sub mono">${esc(target ? (target.namespace || "—") : "namespace 未读取")}</div>`, "col-optional"),
-      td(dep ? `<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a> ${badge(dep.status)}<div class="cell-sub">${esc(fmtTime(dep.created_at))}</div>` : `<span class="hint">暂无部署</span>`, "col-optional"),
-      td(`<div class="actions">${deployAction}<a class="btn sm" href="#/projects/${project.id}/settings">配置</a></div>`, "right"),
+      td(`${currentCell}${latestAttempt}`, "col-optional"),
+      td(`<div class="actions">${logAction}${deployAction}<a class="btn sm" href="#/projects/${project.id}/settings">配置</a></div>`, "right"),
     ];
   });
   return `<div class="card">
-      <div class="card-head"><div><div class="card-title">部署环境与晋级链</div><div class="card-sub">按顺序形成晋级链；最近部署取该环境最新 revision，打开可查看实时 ConfigMap / Secret</div></div><div class="right"><span class="badge ${envs.length ? "ok" : "muted"}">${envs.length} 个环境</span></div></div>
-      <div class="card-body tight">${table([th("环境 / 策略"), th("部署目标", "col-optional"), th("最近部署", "col-optional"), th("", "right")], rows, "还没有配置部署环境；到项目设置绑定 target 或添加 dev / staging / prod 晋级链。")}</div>
+      <div class="card-head"><div><div class="card-title">部署环境与晋级链</div><div class="card-sub">每个环境以最近一次 SUCCEEDED 部署为「当前生效」；失败或进行中的尝试单独标注来源构建。可进入「YAML / 日志」查看集群实际对象与 Pod 日志</div></div><div class="right"><span class="badge ${envs.length ? "ok" : "muted"}">${envs.length} 个环境</span></div></div>
+      <div class="card-body tight">${table([th("环境 / 策略"), th("部署目标", "col-optional"), th("当前生效部署 / 来源构建", "col-optional"), th("", "right")], rows, "还没有配置部署环境；到项目设置绑定 target 或添加 dev / staging / prod 晋级链。")}</div>
     </div>`;
 }
 
@@ -2148,6 +2433,7 @@ function projectBuildsTab(projectId, builds, project, detail) {
   const key = `pbuilds:${projectId}`;
   const ls = listState(key);
   const query = (ls.q || "").trim().toLowerCase();
+  const projectDeps = state.deps[projectId] || [];
   const statuses = [...new Set(builds.map((build) => build.status))];
   const filtered = builds.filter((build) => {
     if (ls.status && build.status !== ls.status) return false;
@@ -2167,11 +2453,18 @@ function projectBuildsTab(projectId, builds, project, detail) {
         ? `<a class="btn sm primary" href="#/deploy?project=${projectId}&build=${build.id}">部署</a>`
         : `<button class="btn sm" type="button" disabled title="${esc(permissionTip("deployment.create"))}">部署</button>`
       : "";
+    const used = currentDeploymentsForBuild({ id: projectId }, projectDeps, build);
+    const usedCell = used.length
+      ? used.map((item) => `<a class="badge ok" href="#/deployments/${item.dep.id}">${esc(item.env)} · rev ${item.dep.revision}</a>`).join(" ")
+      : build.status === "SUCCEEDED"
+        ? `<span class="hint">未被当前部署使用</span>`
+        : `<span class="hint">—</span>`;
     return [
       td(`<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.id)}</div>`),
       td(esc(build.ref || "—"), "mono"),
       td(version ? `<span class="mono">${esc(version)}</span>` : "—", "col-optional"),
       td(`${badge(build.status)}${build.error_code ? `<div class="cell-sub mono">${esc(build.error_code)}</div>` : ""}`),
+      td(usedCell),
       td(esc(fmtDuration(build.started_at || build.created_at, build.finished_at)), "col-optional"),
       td(esc(fmtTime(build.created_at)), "col-optional"),
       td(`<div class="actions">${cancelAction}<a class="btn sm" href="#/builds/${build.id}">日志</a>${deployAction}</div>`, "right"),
@@ -2209,9 +2502,9 @@ function projectBuildsTab(projectId, builds, project, detail) {
   else if (!registryReady) blocked = credKnown ? "缺少镜像仓库凭证，先创建或绑定后再构建" : "无 credential.read 权限，且项目未绑定镜像仓库凭证";
   const buildDisabled = blocked || (!can("build.trigger") ? permissionTip("build.trigger") : "");
   const registryOptions = credKnown && registries.length
-    ? `<label class="field">镜像仓库凭证<select name="registry_credential_id" class="input">${registries.map((cred, index) => {
+    ? `<label class="field credential-field">镜像仓库凭证<select name="registry_credential_id" class="input">${registries.map((cred, index) => {
         const selected = project && project.registry_credential_id ? project.registry_credential_id === cred.id : index === 0;
-        return `<option value="${cred.id}" ${selected ? "selected" : ""}>${esc(credentialProviderLabel(cred))} · ${esc(cred.fingerprint.slice(0, 10))}${project && project.registry_credential_id === cred.id ? "（项目默认）" : ""}</option>`;
+        return `<option value="${cred.id}" ${selected ? "selected" : ""}>${esc(credentialOptionLabel(cred, Boolean(project && project.registry_credential_id === cred.id)))}</option>`;
       }).join("")}</select></label>`
     : "";
   const draft = buildDraftOf(projectId, detail);
@@ -2227,8 +2520,10 @@ function projectBuildsTab(projectId, builds, project, detail) {
           <div class="inline-form">
             ${buildBranchField(projectId, detail, defaultRef)}
             ${registryOptions}
-            <button class="btn" type="button" data-action="scan-dockerfiles" data-project="${projectId}" ${disabledAttr(can("project.read"), "project.read")}>扫描 Dockerfile</button>
-            <button class="btn primary" type="submit" ${buildDisabled ? `disabled title="${esc(buildDisabled)}"` : ""}>开始构建</button>
+            <div class="inline-form-actions">
+              <button class="btn" type="button" data-action="scan-dockerfiles" data-project="${projectId}" ${disabledAttr(can("project.read"), "project.read")}>扫描 Dockerfile</button>
+              <button class="btn primary" type="submit" ${buildDisabled ? `disabled title="${esc(buildDisabled)}"` : ""}>开始构建</button>
+            </div>
           </div>
           <div class="build-args-panel">
             <div class="build-args-head">
@@ -2257,7 +2552,7 @@ function projectBuildsTab(projectId, builds, project, detail) {
         </div>
       </div>
       <div class="card-body tight">
-        ${table([th("构建"), th("分支"), th("版本", "col-optional"), th("状态"), th("耗时", "col-optional"), th("时间", "col-optional"), th("", "right")], body, builds.length ? "没有符合筛选条件的构建，可调整搜索或状态。" : "暂无构建记录。", current.dense)}
+        ${table([th("构建"), th("分支"), th("版本", "col-optional"), th("状态"), th("当前部署"), th("耗时", "col-optional"), th("时间", "col-optional"), th("", "right")], body, builds.length ? "没有符合筛选条件的构建，可调整搜索或状态。" : "暂无构建记录。", current.dense)}
         ${pager(key, total, current.page, current.size, filtered.length)}
       </div>
     </div>`;
@@ -2462,19 +2757,21 @@ function projectDepsTab(projectId, deps) {
   const ls = listState(key);
   const query = (ls.q || "").trim().toLowerCase();
   const envName = (dep) => dep.environment || "默认";
+  const currentIds = currentDeploymentIds({ id: projectId }, deps);
   const statuses = [...new Set(deps.map((dep) => dep.status))];
   const envs = [...new Set(deps.map(envName))];
   const filtered = deps.filter((dep) => {
     if (ls.status && dep.status !== ls.status) return false;
     if (ls.env && envName(dep) !== ls.env) return false;
     if (!query) return true;
-    return [dep.id, dep.revision, dep.environment, dep.namespace, dep.app_name, dep.image_digest, dep.error_code].join(" ").toLowerCase().includes(query);
+    return [dep.id, dep.revision, dep.environment, dep.namespace, dep.app_name, dep.image_digest, dep.error_code, dep.build_commit, dep.build_ref].join(" ").toLowerCase().includes(query);
   });
   const { rows, total, ls: current } = paginate(filtered, key);
   const body = rows.map((dep) => [
-    td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a><div class="cell-sub">${esc(dep.id.slice(0, 8))}</div>`),
+    td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a>${currentIds.has(dep.id) ? ` <span class="badge ok">当前生效</span>` : ""}<div class="cell-sub">${esc(dep.id.slice(0, 8))}</div>`),
     td(badge(dep.status)),
     td(`<span class="cell-title">${esc(dep.environment || "默认")}</span><div class="cell-sub mono">${esc(dep.namespace || "—")}</div>`),
+    td(deploymentBuildText(dep)),
     td(`<span class="mono">${esc(shortDigest(dep.image_digest))}</span>`, "col-optional"),
     td(esc(dep.error_code || "—"), "col-optional"),
     td(esc(fmtTime(dep.created_at)), "col-optional"),
@@ -2501,10 +2798,69 @@ function projectDepsTab(projectId, deps) {
         </div>
       </div>
       <div class="card-body tight">
-        ${table([th("Revision"), th("状态"), th("环境 / Namespace"), th("镜像 digest", "col-optional"), th("错误码", "col-optional"), th("时间", "col-optional"), th("", "right")], body, deps.length ? "没有符合筛选条件的部署记录。" : "暂无部署记录。", current.dense)}
+        ${table([th("Revision"), th("状态"), th("环境 / Namespace"), th("来源构建"), th("镜像 digest", "col-optional"), th("错误码", "col-optional"), th("时间", "col-optional"), th("", "right")], body, deps.length ? "没有符合筛选条件的部署记录。" : "暂无部署记录。", current.dense)}
         ${pager(key, total, current.page, current.size, filtered.length)}
       </div>
     </div>
+    </div>`;
+}
+
+// projectClusterTab：项目级“集群 YAML + Pod 日志”入口。
+// 按环境取最新一次部署，展示集群当前 YAML（可切到部署清单）与 Pod 列表/日志。
+function clusterDeploymentChoices(project, deps) {
+  // 优先选该环境的当前生效部署（最近一次 SUCCEEDED），没有成功记录时回退到最近一次尝试。
+  return currentDeploymentsByEnv(project, deps)
+    .filter((item) => item.current || item.latest)
+    .map((item) => ({ env: item.env, dep: item.current || item.latest, current: Boolean(item.current) }));
+}
+
+function ensureProjectClusterSelection(project, deps, query) {
+  const choices = clusterDeploymentChoices(project, deps);
+  if (!choices.length) return null;
+  const queryDep = query ? query.get("dep") : "";
+  const current = state.projectCluster[project.id] || {};
+  let id = current.deploymentId;
+  if (queryDep && choices.some((item) => item.dep.id === queryDep)) id = queryDep;
+  if (!choices.some((item) => item.dep.id === id)) id = choices[0].dep.id;
+  if (id !== current.deploymentId) state.projectCluster[project.id] = { ...current, deploymentId: id };
+  return choices.find((item) => item.dep.id === id).dep;
+}
+
+function projectClusterTab(project, deps, dep) {
+  if (!dep) {
+    return `<div class="card">
+        <div class="card-head"><div><div class="card-title">集群 YAML 与 Pod 日志</div><div class="card-sub">部署后在这里查看该项目在集群中的实际 YAML 与 Pod 日志</div></div></div>
+        <div class="card-body">${emptyState("还没有部署记录", "完成一次部署后，这里会展示该环境在集群中的 YAML、Pod 状态与日志入口。", `<a class="btn primary" href="#/deploy?project=${project.id}">新建部署</a>`)}</div>
+      </div>`;
+  }
+  const choices = clusterDeploymentChoices(project, deps);
+  const options = choices.map((item) => `<option value="${item.dep.id}" ${item.dep.id === dep.id ? "selected" : ""}>${esc(item.env)} · revision ${item.dep.revision} · ${esc(item.dep.status)}${item.current ? " · 当前生效" : ""}</option>`).join("");
+  return `<div class="stack">
+      <div class="card">
+        <div class="card-head">
+          <div><div class="card-title">集群 YAML 与 Pod 日志</div><div class="card-sub">按环境查看该项目当前生效部署在集群中的 YAML 与 Pod 日志；切换环境可查看对应 target / namespace</div></div>
+          <div class="right"><span class="badge outline">${esc(dep.namespace || "—")}</span></div>
+        </div>
+        <div class="card-body">
+          <div class="inline-form">
+            <label class="field grow">环境 / 部署
+              <select data-cluster-dep="${project.id}">${options}</select>
+            </label>
+            <div class="inline-form-actions">
+              <a class="btn" href="#/deployments/${dep.id}">部署详情</a>
+              <button class="btn" type="button" data-action="cluster-refresh">刷新</button>
+            </div>
+          </div>
+          <div class="summary-list" style="margin-top:12px">
+            <div class="summary-row"><b>当前部署</b><span><a class="mono" href="#/deployments/${dep.id}">revision ${dep.revision}</a> · ${badge(dep.status)}${dep.status === "SUCCEEDED" ? ` <span class="badge ok">当前生效</span>` : ""} · ${esc(fmtTime(dep.created_at))}</span></div>
+            <div class="summary-row"><b>来源构建</b><span>${deploymentBuildText(dep)}</span></div>
+            <div class="summary-row"><b>应用 / namespace</b><span><span class="mono">${esc(dep.app_name || "—")}</span> / <span class="mono">${esc(dep.namespace || "—")}</span></span></div>
+            <div class="summary-row"><b>镜像 digest</b><span class="mono">${esc(dep.image_digest || "—")}</span></div>
+          </div>
+        </div>
+      </div>
+      ${deploymentYamlCard(dep)}
+      ${deploymentPodsLogCard(dep)}
     </div>`;
 }
 
@@ -2522,7 +2878,7 @@ function projectSettingsTab(project, projectId, detail) {
     : `<span class="hint">可从仓库分支列表选择；变更保存后会重新校验仓库</span>`;
   const targets = state.targets || [];
   const targetOptions = `<option value="">不绑定</option>` + targets.map((target) => `<option value="${target.id}" ${project.target_id === target.id ? "selected" : ""}>${esc(target.name)} · ${esc(target.namespace)}</option>`).join("");
-  const registryOptions = `<option value="">不绑定（构建时选择）</option>` + registryCredentials().map((cred) => `<option value="${cred.id}" ${project.registry_credential_id === cred.id ? "selected" : ""}>${esc(credentialProviderLabel(cred))} · ${esc(cred.fingerprint.slice(0, 10))}</option>`).join("");
+  const registryOptions = `<option value="">不绑定（构建时选择）</option>` + registryCredentials().map((cred) => `<option value="${cred.id}" ${project.registry_credential_id === cred.id ? "selected" : ""}>${esc(credentialOptionLabel(cred, project.registry_credential_id === cred.id))}</option>`).join("");
   const targetField = can("target.read")
     ? `<label class="field">绑定目标<select name="target_id">${targetOptions}</select>${targets.length ? "" : `<span class="hint">还没有 Kubernetes target。${can("target.create") ? `<button class="help-inline-link" type="button" data-action="target-drawer" data-preset="${esc(project.name)}" data-project="${project.id}">添加并绑定 K8s 集群</button>` : "请让有权限的成员添加"}</span>`}</label>`
     : `<div class="field">绑定目标<div class="input">${esc(project.target_id || "未绑定")}</div></div>`;
@@ -3443,7 +3799,6 @@ function renderDeployment(route) {
   const dep = data.deployment;
   const project = data.project;
   const events = data.events || [];
-  const pods = dep.pods || [];
   let health = {};
   try {
     health = typeof dep.health_result === "string" ? JSON.parse(dep.health_result) : (dep.health_result || {});
@@ -3466,7 +3821,6 @@ function renderDeployment(route) {
   const statusDryRun = Boolean(statusState && statusState.data && statusState.data.dry_run);
   const statusPending = !!(statusState && statusState.pending);
   const statusError = statusState && statusState.error ? statusState.error : "";
-  const livePods = live && live.pods && live.pods.length ? live.pods : pods;
   const clusterEvents = (live && live.events) || [];
   const diagState = depDiagnosticsFor(dep.id);
   const diagData = diagState && diagState.data ? diagState.data : null;
@@ -3506,24 +3860,6 @@ function renderDeployment(route) {
         ` : (!diagPending && !diagError ? `<p class="hint">点击「生成诊断」查看 Pod 容器状态、集群告警事件与日志摘要；部署失败时会自动生成。</p>` : "")}
       </div>
     </div>`;
-  const podLog = state.podLog && state.podLog.deploymentId === dep.id ? state.podLog : null;
-  const podLogButtons = (pod) => {
-    const buttons = (pod.containers || []).map((c) => `<button class="btn sm" type="button" data-action="pod-logs" data-id="${dep.id}" data-pod="${esc(pod.name)}" data-container="${esc(c.name)}">日志 · ${esc(c.name)}</button>`);
-    if ((pod.restarts || 0) > 0 && (pod.containers || []).length) {
-      const first = pod.containers[0];
-      buttons.push(`<button class="btn sm" type="button" data-action="pod-logs" data-id="${dep.id}" data-pod="${esc(pod.name)}" data-container="${esc(first.name)}" data-previous="1">上次崩溃 · ${esc(first.name)}</button>`);
-    }
-    return buttons.join(" ") || `<span class="hint">等待容器启动</span>`;
-  };
-  const podRows = livePods.map((pod) => [
-    td(esc(pod.name), "mono"),
-    td(esc(pod.phase || "—")),
-    td(pod.ready ? `<span class="badge ok">Ready</span>` : `<span class="badge muted">NotReady</span>`),
-    td(esc(String(pod.restarts || 0)), "col-optional"),
-    td(esc(pod.node || "—"), "col-optional"),
-    td(esc((pod.containers || []).map((c) => `${c.name}:${c.ready ? "ready" : (c.reason || "waiting")}${c.restart_count ? ` (重启 ${c.restart_count})` : ""}`).join(" · ") || "—"), "col-optional"),
-    td(`<div class="actions">${podLogButtons(pod)}</div>`, "right"),
-  ]);
   const clusterEventRows = clusterEvents.map((event) => [
     td(esc(fmtTime(event.last_seen)), "mono col-optional"),
     td(`<span class="badge ${event.type === "Warning" ? "warn" : "muted"}">${esc(event.type || "—")}</span>`),
@@ -3593,6 +3929,7 @@ function renderDeployment(route) {
   return `${pageHead(`部署 revision ${dep.revision}`, `${esc(project ? project.name : "—")} · <span class="mono">${esc(dep.app_name || "—")}</span>`, `
       <span id="dep-live" class="badge ${statusTone(dep.status)}">${esc(dep.status)}</span>
       <button class="btn" type="button" data-action="refresh">刷新</button>
+      <a class="btn" href="#/projects/${dep.project_id}/cluster?dep=${dep.id}">YAML / 日志</a>
       <a class="btn" href="#/projects/${dep.project_id}/deployments">项目部署</a>
       ${nextEnv && can("deployment.create") ? `<button class="btn primary" type="button" data-action="promote" data-id="${dep.id}" data-env="${esc(nextEnv)}" data-project="${dep.project_id}">晋级到 ${esc(nextEnv)}</button>` : ""}
       <button class="btn primary" type="button" data-action="retry" data-id="${dep.id}" ${dep.status === "FAILED" && can("deployment.create") ? "" : "hidden"}>重试部署</button>
@@ -3611,6 +3948,7 @@ function renderDeployment(route) {
         <div class="card-body">
           <div class="meta-grid">
             <div class="meta-item"><div class="m-label">镜像 digest</div><div class="m-value">${esc(dep.image_digest || "—")}</div></div>
+            <div class="meta-item"><div class="m-label">来源构建</div><div class="m-value">${deploymentBuildText(dep)}</div></div>
             <div class="meta-item"><div class="m-label">应用名</div><div class="m-value">${esc(dep.app_name || "—")}</div></div>
             <div class="meta-item"><div class="m-label">部署环境</div><div class="m-value">${esc(dep.environment || "默认")}</div></div>
             <div class="meta-item"><div class="m-label">目标</div><div class="m-value">${esc(targetLabel(dep.target_id))}</div></div>
@@ -3639,22 +3977,13 @@ function renderDeployment(route) {
         <div class="card-body">${statusNotice}${liveNotFound}${replicas}</div>
       </div>
 
+      ${deploymentYamlCard(dep)}
+
+      ${deploymentPodsLogCard(dep, { subtitle: "readiness 未通过会阻塞 rollout；点每行右侧「查看日志」读取最近 500 行，重启过的 Pod 还可查看上次崩溃日志" })}
+
       ${managedCard}
 
       ${diagCard}
-
-      <div class="card">
-        <div class="card-head"><div><div class="card-title">Pod 与日志</div><div class="card-sub">readiness 未通过会阻塞 rollout；逐个 Pod 可查看当前与上次崩溃日志</div></div></div>
-        <div class="card-body tight">${table([th("Pod"), th("Phase"), th("Ready"), th("重启", "col-optional"), th("节点", "col-optional"), th("容器状态", "col-optional"), th("", "right")], podRows, statusPending ? "正在读取集群 Pod…" : "暂无 Pod 信息。可点「读取实时状态」刷新。")}</div>
-      </div>
-
-      ${podLog ? `<div class="card">
-        <div class="card-head">
-          <div><div class="card-title">Pod 日志 · <span class="mono">${esc(podLog.pod)}</span>${podLog.container ? ` / ${esc(podLog.container)}` : ""}</div><div class="card-sub">最近 500 行${podLog.previous ? " · 上一次容器实例" : ""} · ${esc(fmtTime(podLog.at))}</div></div>
-          <div class="right"><button class="btn sm" type="button" data-action="pod-logs-close">关闭</button></div>
-        </div>
-        <div class="card-body"><pre class="log tall">${esc(podLog.text)}</pre></div>
-      </div>` : ""}
 
       <div class="card">
         <div class="card-head"><div><div class="card-title">集群事件</div><div class="card-sub">Deployment 与其 Pod 的 namespace 事件，按最近时间排序</div></div></div>
@@ -4584,9 +4913,17 @@ function afterRender(route) {
     const data = state.deployment && state.deployment.id === route.id ? state.deployment.data : null;
     if (data) {
       ensureDeploymentStatus(route.id);
+      ensureDeploymentYaml(route.id);
       if (!["SUCCEEDED", "FAILED", "ROLLED_BACK"].includes(data.deployment.status)) {
         scheduleDeploymentPoll(route.id);
       }
+    }
+  }
+  if (route.name === "project" && route.tab === "cluster") {
+    const selected = state.projectCluster[route.id];
+    if (selected && selected.deploymentId) {
+      ensureDeploymentStatus(selected.deploymentId);
+      ensureDeploymentYaml(selected.deploymentId);
     }
   }
   if (route.name === "deploy" && state.wizard && state.wizard.plan) startPlanTimer();
@@ -4803,6 +5140,12 @@ function credentialProviderLabel(cred) {
   if (cred.type === "kubeconfig") return "K8s · kubeconfig";
   if (cred.type === "build_secret") return "BuildKit · secret";
   return cred.type;
+}
+
+function credentialOptionLabel(cred, isDefault = false) {
+  const fp = String(cred.fingerprint || "").replace(/^sha256:/, "").slice(0, 8);
+  const provider = cred.type === "registry" ? "registry" : credentialProviderLabel(cred);
+  return `${provider} · ${fp}${isDefault ? "（默认）" : ""}`;
 }
 
 const CREDENTIAL_PROVIDERS = [
@@ -5939,7 +6282,7 @@ function renderSystemGroup(group) {
     status = `<span class="badge ${aiReady ? "ok" : "muted"}">${aiReady ? `AI 已启用${model ? ` · ${esc(model)}` : ""}` : "规则模式"}</span>`;
     const testResult = state.systemAITest ? notice(state.systemAITest.tone, esc(state.systemAITest.message)) : "";
     extra = `${notice("info", "<b>AI 使用位置：</b>仅在「新建部署 → 生成 AppSpec」阶段补全规则置信度不足的必填字段（replicas / ports / ingress / probes）。发送内容仅为 AppSpec 事实与骨架，不包含 kubeconfig、镜像仓库凭证、API Key 或源码；模型输出按固定 Schema 校验，不执行任何命令，也不会覆盖规则/清单的高置信度字段。未启用、未配置或调用失败时自动回退为内置规则。")}
-      <div class="inline-form" style="margin:10px 0 12px">
+      <div class="inline-form plain-form" style="margin:10px 0 12px">
         <span class="hint grow">当前状态：${aiReady ? `AI 已启用（${esc(model || "模型")}）` : "规则模式（未启用或未配置 Endpoint / 模型）"}。修改下方配置后需点击「保存设置」；保存后可点击右侧按钮实际发起一次最小补全验证连通性。</span>
         <button class="btn" type="button" data-action="system-test-ai" ${aiReady ? "" : "disabled"}>测试 AI 连接</button>
       </div>
@@ -9257,6 +9600,13 @@ async function refreshCurrent() {
       if (can("project.read")) await loadProjectPreviews(current.id, true).catch(() => {});
       if (current.tab === "data_tasks" && can("data_task.read")) await loadProjectDataTasks(current.id, true).catch(() => {});
       if (can("deployment.read")) await loadProjectApprovals(current.id, true).catch(() => {});
+      if (current.tab === "cluster") {
+        const selected = state.projectCluster[current.id];
+        if (selected && selected.deploymentId) {
+          await loadDeploymentStatus(selected.deploymentId, true).catch(() => {});
+          await loadDeploymentYaml(selected.deploymentId, undefined, true).catch(() => {});
+        }
+      }
     } else if (current.name === "builds") {
       await loadAllBuilds(true);
     } else if (current.name === "build") {
@@ -9434,8 +9784,35 @@ async function handleAction(action, element) {
       break;
     case "artifact-attestation": await showArtifactAttestation(element.dataset.build, element.dataset.id); break;
     case "dep-status": await refreshDeploymentStatus(element.dataset.id); break;
+    case "dep-yaml-mode": await loadDeploymentYaml(element.dataset.id, element.dataset.mode === "manifest" ? "manifest" : "live", true).catch(() => {}); break;
+    case "dep-yaml-refresh": {
+      const cur = deploymentYamlFor(element.dataset.id);
+      await loadDeploymentYaml(element.dataset.id, cur ? cur.mode : "live", true).catch(() => {});
+      break;
+    }
+    case "dep-yaml-copy": {
+      const cur = deploymentYamlFor(element.dataset.id);
+      if (cur && cur.text) await copyText(cur.text, "YAML");
+      break;
+    }
+    case "cluster-refresh": {
+      const current = state.route;
+      const selected = current && current.name === "project" ? state.projectCluster[current.id] : null;
+      if (selected && selected.deploymentId) {
+        await Promise.allSettled([
+          loadDeploymentStatus(selected.deploymentId, true),
+          loadDeploymentYaml(selected.deploymentId, undefined, true),
+        ]);
+      }
+      break;
+    }
     case "dep-diagnostics": await loadDeploymentDiagnostics(element.dataset.id, true).catch(() => {}); break;
     case "pod-logs": await showPodLogs(element.dataset.id, element.dataset.pod, element.dataset.container, element.dataset.previous === "1"); break;
+    case "pod-log-copy": {
+      const log = state.podLog && state.podLog.deploymentId === element.dataset.id ? state.podLog : null;
+      if (log && log.text) await copyText(log.text, "Pod 日志");
+      break;
+    }
     case "pod-logs-close": state.podLog = null; renderCurrent(); break;
     case "do-retry": await applyRetry(element.dataset.id); break;
     case "do-rollback": await applyRollback(element.dataset.id, element.dataset.targetRevision || 0); break;
@@ -9625,6 +10002,18 @@ async function onChange(event) {
   }
   if (element.matches("[data-member-role]")) {
     await updateMemberRole(element.dataset.id, element.value);
+    return;
+  }
+  if (element.matches("[data-cluster-dep]")) {
+    const projectId = element.dataset.clusterDep;
+    state.projectCluster[projectId] = { ...(state.projectCluster[projectId] || {}), deploymentId: element.value };
+    state.deploymentYaml = null;
+    state.podLog = null;
+    if (state.route && state.route.name === "project" && state.route.id === projectId && state.route.query && state.route.query.get("dep")) {
+      history.replaceState(null, "", `#/projects/${projectId}/cluster`);
+      state.route = parseRoute();
+    }
+    renderCurrent();
     return;
   }
   if (element.matches("[data-filter]")) {

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	yamlv3 "gopkg.in/yaml.v3"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -542,6 +543,95 @@ func (c *KubeCluster) Inspect(ctx context.Context, namespace, appName string) (W
 		status.Secrets = secrets
 	}
 	return status, nil
+}
+
+// LiveManifest 按清单中声明的对象逐个读取集群当前对象并输出多文档 YAML。
+// 仅用于只读展示：隐藏 status / metadata.managedFields，Secret 的 data/stringData 值替换为 <redacted>。
+// 集群中已不存在或尚未创建的对象以注释标出，不影响其他对象展示。
+func (c *KubeCluster) LiveManifest(ctx context.Context, namespace string, manifest []byte) (string, error) {
+	if len(bytes.TrimSpace(manifest)) == 0 {
+		return "", NewError(ErrPreflight, "部署没有保存清单内容")
+	}
+	dec := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(manifest), 4096)
+	docs := []string{}
+	missing := 0
+	for {
+		obj := &unstructured.Unstructured{}
+		if err := dec.Decode(obj); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return "", NewError(ErrApplyFailed, "解析渲染清单失败: "+err.Error())
+		}
+		if len(obj.Object) == 0 {
+			continue
+		}
+		kind := obj.GetKind()
+		gvr, ok := manifestGVR[kind]
+		if !ok {
+			return "", NewError(ErrPreflight, "清单包含不支持的资源类型 "+kind)
+		}
+		name := obj.GetName()
+		if name == "" {
+			continue
+		}
+		ns := obj.GetNamespace()
+		if ns == "" {
+			ns = namespace
+		}
+		live, err := c.dyn.Resource(gvr).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				missing++
+				docs = append(docs, fmt.Sprintf("# %s/%s 当前不在集群中（尚未创建或已被删除）\n", kind, name))
+				continue
+			}
+			if apierrors.IsForbidden(err) {
+				return "", NewError(ErrRBACDenied, "无权读取 "+kind+" "+name,
+					"请在 target SA 的 Role 增加 "+gvr.Resource+" 的 get（只读）")
+			}
+			return "", NewError(ErrPreflight, "读取集群中的 "+kind+"/"+name+" 失败")
+		}
+		doc, err := liveObjectYAML(live, kind)
+		if err != nil {
+			return "", NewError(ErrPreflight, "序列化集群中的 "+kind+"/"+name+" 失败")
+		}
+		docs = append(docs, doc)
+	}
+	if len(docs) == 0 {
+		return "", NewError(ErrPreflight, "清单中没有可读取的对象")
+	}
+	info := "已隐藏 status / metadata.managedFields，Secret 值已脱敏"
+	if missing > 0 {
+		info += fmt.Sprintf("；%d 个对象当前不在集群中", missing)
+	}
+	return "# 来自集群实时对象（" + info + "）\n" + strings.Join(docs, "---\n"), nil
+}
+
+// liveObjectYAML 清理并序列化单个集群对象；Secret 仅保留键名。
+func liveObjectYAML(obj *unstructured.Unstructured, kind string) (string, error) {
+	copied := obj.DeepCopy()
+	delete(copied.Object, "status")
+	unstructured.RemoveNestedField(copied.Object, "metadata", "managedFields")
+	if kind == "Secret" {
+		for _, field := range []string{"data", "stringData"} {
+			values, found, err := unstructured.NestedMap(copied.Object, field)
+			if err != nil || !found {
+				continue
+			}
+			for key := range values {
+				values[key] = "<redacted>"
+			}
+			if err := unstructured.SetNestedMap(copied.Object, values, field); err != nil {
+				return "", err
+			}
+		}
+	}
+	raw, err := yamlv3.Marshal(copied.Object)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }
 
 // isTimeoutError 识别集群请求超时，便于把网络不可达与权限/解析类错误区分开。

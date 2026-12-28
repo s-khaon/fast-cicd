@@ -465,6 +465,7 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/deployments/{did}/diagnostics", s.handleDeploymentDiagnostics)
 			r.Get("/deployments/{did}/pods/{pod}/logs", s.handleDeploymentPodLogs)
 			r.Get("/deployments/{did}/manifest", s.handleDeploymentManifest)
+			r.Get("/deployments/{did}/live-manifest", s.handleDeploymentLiveManifest)
 			r.Post("/deployments/{did}/rollback", s.handleRollbackDeployment)
 			r.Post("/deployments/{did}/retry", s.handleRetryDeployment)
 			r.Get("/spaces/{sid}/projects/{pid}/deployments", s.handleListDeployments)

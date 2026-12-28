@@ -48,6 +48,11 @@ type FakeCluster struct {
 	Live        appspec.LiveState
 	ReadLiveErr error
 
+	// LiveManifestText / LiveManifestErr 用于集群实时 YAML 接口测试；为空时回退返回传入清单。
+	LiveManifestText  string
+	LiveManifestErr   error
+	LiveManifestCalls int
+
 	// 数据任务 Job：记录调用参数，JobResult/JobErr 可配置为失败或超时场景。
 	JobCalls  []JobInput
 	JobResult JobResult
@@ -194,6 +199,19 @@ func (f *FakeCluster) ReadLive(_ context.Context, namespace, appName string) (ap
 		live.AppName = appName
 	}
 	return live, nil
+}
+
+func (f *FakeCluster) LiveManifest(_ context.Context, _ string, manifest []byte) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.LiveManifestCalls++
+	if f.LiveManifestErr != nil {
+		return "", f.LiveManifestErr
+	}
+	if f.LiveManifestText != "" {
+		return f.LiveManifestText, nil
+	}
+	return string(manifest), nil
 }
 
 func (f *FakeCluster) PodLogs(_ context.Context, namespace, pod, container string, previous bool, _ int64) (string, error) {

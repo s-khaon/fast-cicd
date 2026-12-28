@@ -484,9 +484,39 @@ func (s *Server) rollbackCandidates(ctx context.Context, deployment model.Deploy
 	}
 	out := make([]model.Deployment, 0, len(items))
 	for _, item := range items {
-		out = append(out, maskDeployment(item))
+		out = append(out, maskDeployment(s.enrichDeploymentBuild(ctx, item)))
 	}
 	return out
+}
+
+// enrichDeploymentBuild 补充部署对应的来源构建信息：DeploymentSpec.image_artifact_id → ImageArtifact.build_id → Build。
+// 查询失败时保持原样返回，不阻塞部署列表/详情；前端会退化为只显示镜像 digest 与手工部署。
+func (s *Server) enrichDeploymentBuild(ctx context.Context, dep model.Deployment) model.Deployment {
+	if dep.BuildID != nil || dep.BuildCommit != "" {
+		return dep
+	}
+	var found model.Build
+	if dep.SpecID != uuid.Nil {
+		if spec, err := s.store.GetDeploymentSpec(ctx, dep.SpecID); err == nil && spec.ImageArtifactID != uuid.Nil {
+			if artifact, err := s.store.GetImageArtifact(ctx, spec.ImageArtifactID); err == nil && artifact.BuildID != uuid.Nil {
+				if b, err := s.store.GetBuild(ctx, artifact.BuildID); err == nil {
+					found = b
+				}
+			}
+		}
+	}
+	if found.ID == uuid.Nil && dep.TriggerBuildID != nil {
+		if b, err := s.store.GetBuild(ctx, *dep.TriggerBuildID); err == nil {
+			found = b
+		}
+	}
+	if found.ID != uuid.Nil {
+		id := found.ID
+		dep.BuildID = &id
+		dep.BuildCommit = found.CommitSHA
+		dep.BuildRef = found.Ref
+	}
+	return dep
 }
 
 // resolveRollbackDeployment 按 targetRevision 取历史成功 revision；未指定时保持“上一成功 revision”语义。
@@ -655,6 +685,7 @@ func (s *Server) handleGetDeployment(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	deployment = s.enrichDeploymentBuild(r.Context(), deployment)
 	plan, _ := s.store.GetDeployPlanByHash(r.Context(), deployment.PlanHash)
 	spec, _ := s.store.GetDeploymentSpec(r.Context(), deployment.SpecID)
 	target, _ := s.store.GetTarget(r.Context(), deployment.SpaceID, deployment.TargetID)
@@ -694,6 +725,41 @@ func (s *Server) handleDeploymentManifest(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(deployment.ManifestYAML))
+}
+
+// handleDeploymentLiveManifest 返回该项目在集群中的当前 YAML（只读）。
+// 与 /manifest 的区别：/manifest 是部署时保存的渲染清单，这里是集群现在的实际对象。
+func (s *Server) handleDeploymentLiveManifest(w http.ResponseWriter, r *http.Request) {
+	deployment, _, _, ok := s.authorizeDeployment(w, r, authz.DeploymentRead, "deployment.read")
+	if !ok {
+		return
+	}
+	if s.deployDryRun {
+		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("# dry-run：未访问集群，以下为部署时保存的渲染清单\n" + deployment.ManifestYAML))
+		return
+	}
+	target, err := s.store.GetTarget(r.Context(), deployment.SpaceID, deployment.TargetID)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	cluster, err := s.clusterForDeployment(r.Context(), target)
+	if err != nil {
+		s.writeClusterError(w, r, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	text, err := cluster.LiveManifest(ctx, deployment.Namespace, []byte(deployment.ManifestYAML))
+	if err != nil {
+		s.writeClusterError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(text))
 }
 
 func (s *Server) handleDeploymentLogs(w http.ResponseWriter, r *http.Request) {
@@ -894,6 +960,9 @@ func (s *Server) handleListDeployments(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
+	}
+	for i := range items {
+		items[i] = s.enrichDeploymentBuild(r.Context(), items[i])
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }

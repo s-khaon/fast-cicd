@@ -229,6 +229,8 @@ type Cluster interface {
 	Inspect(ctx context.Context, namespace, appName string) (WorkloadStatus, error)
 	// ReadLive 读取当前已部署的 Deployment/Service/Ingress 与平台托管配置对象，用于 AppSpec 生成时继承线上配置。
 	ReadLive(ctx context.Context, namespace, appName string) (appspec.LiveState, error)
+	// LiveManifest 按清单声明的对象读取集群当前 YAML（隐藏 status 与 managedFields，Secret 值脱敏）。
+	LiveManifest(ctx context.Context, namespace string, manifest []byte) (string, error)
 	// PodLogs 读取单个 Pod（可选容器）的日志，供部署详情逐个 Pod 查看。
 	PodLogs(ctx context.Context, namespace, pod, container string, previous bool, tail int64) (string, error)
 	// RunJob 在目标 namespace 创建并等待一次性 Job 完成，收集 Pod 日志后清理 Job。
