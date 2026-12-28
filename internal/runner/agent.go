@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -750,9 +751,35 @@ func (c Config) proxyBuildArgs(registry string) []string {
 	add("ALL_PROXY", allProxy)
 	add("all_proxy", allProxy)
 	merged := mergeNoProxy(noProxy, registry)
+	// 语言就近源都是国内直连更快的镜像站，不能被通用代理二次转发或拦截。
+	for _, mirror := range []string{c.BuildMirrorNPM, c.BuildMirrorPIP, c.BuildMirrorGO} {
+		for _, host := range mirrorHosts(mirror) {
+			merged = mergeNoProxy(merged, host)
+		}
+	}
 	add("NO_PROXY", merged)
 	add("no_proxy", merged)
 	return out
+}
+
+// mirrorHosts 从镜像源配置提取主机名；GOPROXY 允许逗号分隔的多个地址（含 direct）。
+func mirrorHosts(raw string) []string {
+	var hosts []string
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" || item == "direct" || item == "off" {
+			continue
+		}
+		if !strings.Contains(item, "://") {
+			item = "https://" + item
+		}
+		u, err := url.Parse(item)
+		if err != nil || u.Hostname() == "" {
+			continue
+		}
+		hosts = append(hosts, u.Hostname())
+	}
+	return hosts
 }
 
 func firstNonEmpty(values ...string) string {

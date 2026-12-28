@@ -140,6 +140,37 @@ func TestBuildctlArgsInjectBuildProxy(t *testing.T) {
 	}
 }
 
+func TestProxyBuildArgsAddMirrorHostsToNoProxy(t *testing.T) {
+	for _, key := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
+		t.Setenv(key, "")
+	}
+	cfg := Config{
+		BuildProxyHTTP:    "http://proxy:3128",
+		BuildProxyNoProxy: "localhost",
+		BuildMirrorNPM:    "https://registry.npmmirror.com",
+		BuildMirrorPIP:    "https://mirrors.aliyun.com/pypi/simple",
+		BuildMirrorGO:     "https://goproxy.cn,direct",
+	}
+	noProxy := ""
+	for _, item := range cfg.proxyBuildArgs("harbor.example.com") {
+		if strings.HasPrefix(item, "NO_PROXY=") {
+			noProxy = strings.TrimPrefix(item, "NO_PROXY=")
+		}
+	}
+	got := map[string]bool{}
+	for _, host := range strings.Split(noProxy, ",") {
+		got[host] = true
+	}
+	for _, host := range []string{"localhost", "harbor.example.com", "goproxy.cn", "registry.npmmirror.com", "mirrors.aliyun.com"} {
+		if !got[host] {
+			t.Fatalf("NO_PROXY 缺少 %s: %q", host, noProxy)
+		}
+	}
+	if got["direct"] {
+		t.Fatalf("NO_PROXY 不应包含 GOPROXY 关键字 direct: %q", noProxy)
+	}
+}
+
 func TestBuildCacheAndMirrorArgs(t *testing.T) {
 	cfg := Config{
 		RegistryCache:  true,

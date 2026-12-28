@@ -11,6 +11,7 @@
 
 - **构建支持自定义镜像 tag**：`POST /api/v1/spaces/{sid}/projects/{pid}/builds` 新增可选 `tags`（最多 10 个，校验并去重，写入幂等键避免复用旧构建导致新 tag 缺失）；Runner 任务按自定义 tag 推送镜像，未传时沿用 `main-<short>` / `<short>` 默认规则。
 - **源码快照下载优化**：GitHub/GitLab 快照客户端超时从 90s 调整为 5 分钟；`.gitattributes` 对 `docs/screenshots` 设置 `export-ignore`，显著缩小 tarball 快照体积。
+- **构建依赖下载优化**：Dockerfile 显式声明 `ARG GOPROXY` 以生效平台就近源注入；Runner 自动将语言镜像源主机（如 `goproxy.cn` 等）合并进构建期 `NO_PROXY`，避免国内镜像站被通用代理二次转发。
 
 ### Changed
 
