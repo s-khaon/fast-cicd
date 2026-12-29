@@ -146,7 +146,8 @@ const HELP_FAQ = [
   ["能只授权一个仓库吗？", "可以。GitHub 选择 Only select repositories 并只勾目标仓库；GitLab 使用 Project Access Token。"],
   ["private 和 shared 有什么区别？", "private 仅创建者可见、可用、可测试、可撤销；shared 由具备 shared 权限的角色管理，其他成员只能引用，列表只显示元数据，不返回明文。"],
   ["没有 target 能先构建吗？", "可以。构建只依赖代码源与镜像仓库凭证；部署前再添加 Kubernetes target（K3s / 标准 K8s 均可）。"],
-  ["可以跳过引导吗？", "可以。跳过只隐藏 hero，侧栏「快速开始」始终保留进度，可随时恢复。"],
+  ["可以跳过引导吗？", "可以。跳过会回到概览，侧栏「快速开始」保留进度，可随时继续。"],
+  ["完成新手任务后还会显示「快速开始」吗？", "不会。首次使用的四步任务全部完成后，侧栏「快速开始」入口会自动隐藏。"],
   ["示例项目会占资源吗？", "示例只在构建与部署时使用你配置的 Runner、镜像仓库与 namespace；可以随时重置或删除。"],
   ["token 会泄露吗？", "不会回显。凭证加密保存，列表只显示指纹；日志与错误信息会脱敏。"],
   ["重复点构建会重复建镜像吗？", "相同项目、commit 与 Dockerfile 会命中幂等键，复用已有构建结果。"],
@@ -286,7 +287,7 @@ function helpQuickStart() {
   const steps = (state.onboarding && state.onboarding.steps) || [];
   return `<div class="notice info">最短路径是 3 次主动作：创建示例 → 开始构建 → 确认并部署。页面跳转与确认勾选不计入。</div>
     ${steps.map((step) => `<div class="start-step ${step.done ? "done" : ""}"><div class="idx">${step.done ? "✓" : ""}</div><div class="start-step-main"><b>${esc(step.title)}</b><span>${esc(step.hint)}</span></div><div class="start-step-actions"><a class="btn sm" href="${esc(step.href)}">打开</a></div></div>`).join("")}
-    <div class="help-shortcut"><a class="btn sm" href="#/resources/credentials">连接代码源</a><a class="btn sm" href="#/start">打开快速开始</a></div>`;
+    <div class="help-shortcut"><a class="btn sm" href="#/resources/credentials">连接代码源</a>${onboardingFinished(state.onboarding) ? "" : `<a class="btn sm" href="#/start">打开快速开始</a>`}</div>`;
 }
 
 function helpConcepts() {
@@ -689,11 +690,17 @@ async function loadOnboarding() {
   }
 }
 
+function onboardingFinished(ob) {
+  return !!(ob && (ob.completed || ob.done_count >= ob.total));
+}
+
 function renderOnboardingBadge() {
   const badge = $("#nav-start-badge");
-  if (!badge) return;
+  const navStart = $(".nav-item.nav-start");
   const ob = state.onboarding;
-  if (!ob || ob.completed || ob.done_count >= ob.total) {
+  if (navStart) navStart.hidden = !can("space.read") || onboardingFinished(ob);
+  if (!badge) return;
+  if (!ob || onboardingFinished(ob)) {
     badge.hidden = true;
     return;
   }
@@ -1055,7 +1062,7 @@ const ROUTE_PERMISSIONS = {
 
 function applyNavPermissions() {
   for (const item of $$(".nav-item[data-perm]")) {
-    item.hidden = !can(item.dataset.perm);
+    item.hidden = !can(item.dataset.perm) || (item.dataset.route === "start" && onboardingFinished(state.onboarding));
   }
   const groups = $$(".nav-group");
   groups.forEach((group) => {
@@ -6321,7 +6328,7 @@ function renderCliAccess() {
   const canRead = can("agent_token.read");
   const canManage = can("agent_token.manage");
   const serverUrl = location.origin;
-  const version = state.serverVersion || "0.1.55";
+  const version = state.serverVersion || "0.1.56";
   const installCommand = cliInstallCommand(serverUrl);
   const docsUrl = `${serverUrl}/cli.md`;
   const prompt = cliAgentPrompt(serverUrl);
@@ -8349,8 +8356,11 @@ function bumpFlowClicks() {
 async function onboardingAction(action, goOverview = false) {
   try {
     state.onboarding = await api(`/spaces/${state.space.id}/onboarding`, { method: "PATCH", body: { action } });
-    if (goOverview) navigate("#/overview");
-    else {
+    if (goOverview) {
+      const message = { skip: "已跳过引导，稍后可在侧栏「快速开始」继续", complete: "引导已完成" }[action];
+      if (message) toast(message, "ok");
+      navigate("#/overview");
+    } else {
       toast({ skip: "已跳过引导；侧栏入口仍然保留", resume: "已恢复引导", complete: "引导已完成", reset: "引导状态已重置" }[action] || "已更新", "ok");
       renderCurrent();
     }
@@ -10329,7 +10339,7 @@ async function handleAction(action, element) {
     case "help-tab": openHelp(element.dataset.tab || "start"); break;
     case "copy-diag": await copyDiagnostics(); break;
     case "start-skip": await onboardingAction("skip", true); break;
-    case "start-complete": await onboardingAction("complete"); break;
+    case "start-complete": await onboardingAction("complete", true); break;
     case "start-resume": await resumeOnboarding(); break;
     case "start-reload": await loadOnboarding(); renderCurrent(); break;
     case "start-project": openProjectDrawer(); break;

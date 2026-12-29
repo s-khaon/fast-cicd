@@ -13,13 +13,13 @@ secrets:
 
 image:
   repository: ghcr.io/s-khaon/fast-cicd
-  tag: "v0.1.55"
+  tag: "v0.1.56"
 
 runner:
   mode: internal
   image:
     repository: ghcr.io/s-khaon/fast-cicd-runner
-    tag: "v0.1.55"
+    tag: "v0.1.56"
 
 ingress:
   enabled: true
