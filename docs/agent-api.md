@@ -48,7 +48,11 @@
   - 资源约束：`project_ids`（空表示空间内全部项目）、`environment_names`（空表示全部环境）
   - 过期时间 `expires_at`、撤销时间 `revoked_at`、最后使用时间 `last_used_at`
   - 创建人 `created_by`（用于审计与追溯，不代表权限继承）
-- 创建入口：Web 控制台或已登录用户的 REST 会话；Agent Token 本身不能创建、修改或撤销 Token。
+- 创建入口：
+  - Web 控制台或已登录用户的 REST 会话（需要 `agent_token.manage`）；
+  - CLI 设备授权（每个登录用户都可用，不依赖空间 owner 或 `agent_token.*` 权限）：CLI 调用 `POST /api/v1/auth/cli/start` 获取 `device_code` 与 `user_code`，在控制台 `#/cli/authorize?code=XXXX-XXXX` 用当前登录账号确认空间后，CLI 调用 `POST /api/v1/auth/cli/token` 一次性兑换 Token。Token 的 `created_by` 为批准授权的用户，默认有效期 90 天，空间角色继承该用户在所选空间的成员角色（owner 映射为系统 `admin` 角色，不授予 `agent_token.*` 管理权限）；Scopes 取该角色拥有的 Agent Scopes 子集。
+  - 自服务接口：`GET /api/v1/me/agent-tokens` 返回当前用户创建的全部 Token（跨空间），`POST /api/v1/me/agent-tokens/{id}/revoke` 仅允许创建者撤销自己的 Token，不要求 `agent_token.*` 权限。控制台「CLI 接入」页对所有空间成员可见，提供一键提示词与“我的 CLI 授权”列表。
+  - Agent Token 本身不能创建、修改或撤销 Token，也不能批准设备授权。
 - 授权上限：创建者只能授予自己已拥有且允许分配给 Agent 的 scope，绑定的角色权限也不能超出创建者当前在该空间的权限；禁止创建 owner 角色 Token。
 
 ### 3.2 Scope 目录（P0）
@@ -203,7 +207,7 @@ Token 的操作审计复用现有 `/audit-events`，按 `actor_type=agent_token`
 }
 ```
 
-需要新增权限 `agent_token.read` / `agent_token.manage`，仅授予人类角色且永不出现在 Agent Token 可申请的 scope 中；P0 默认仅空间 owner 拥有。
+需要新增权限 `agent_token.read` / `agent_token.manage`，仅授予人类角色且永不出现在 Agent Token 可申请的 scope 中；P0 默认仅空间 owner 拥有。普通成员不需要这两个权限：控制台「CLI 接入」页对其开放，个人授权通过设备流程完成，Token 列表与撤销走 `/api/v1/me/agent-tokens` 自服务接口。
 
 #### 4.3.2 Token 自检
 
@@ -223,7 +227,7 @@ Token 的操作审计复用现有 `/audit-events`，按 `actor_type=agent_token`
     "expires_at": "2027-03-01T00:00:00Z"
   },
   "server": {
-    "version": "v0.1.51",
+    "version": "v0.1.52",
     "api_version": "v1",
     "openapi": "/api/v1/openapi.yaml"
   }
@@ -321,7 +325,7 @@ Token 的操作审计复用现有 `/audit-events`，按 `actor_type=agent_token`
 复用现有 `fast-cicd` 二进制，新增 Agent 子命令分组；现有 `deploy-check`、`maintenance`、`self-upgrade admin` 保持不变。
 
 - 命令风格：`fast-cicd <noun> <verb> [args] [flags]`。
-- 所有命令默认非交互，不读取 stdin、不弹出确认；不提供交互式 `login`。
+- 除 `auth login` 会引导用户在浏览器确认设备授权外，所有命令默认非交互，不读取 stdin、不弹出确认。
 - 认证配置优先级：flag > 环境变量 > 配置文件。
 - 全局 flag：
 
@@ -356,7 +360,7 @@ Token 不允许写入命令行日志或 JSON 输出；CLI 必须把 `Authorizati
   "meta": {
     "request_id": "01J...",
     "server": "https://cicd.petpat.top",
-    "server_version": "v0.1.51"
+    "server_version": "v0.1.52"
   }
 }
 ```
@@ -401,10 +405,14 @@ HTTP 错误到退出码的映射用统一函数实现并写单元测试；遇到
 #### 认证与自检
 
 ```bash
+fast-cicd auth login [--server URL] [--name NAME] [--no-wait] [--wait --device-code CODE] [--json]
 fast-cicd auth whoami [--json]
 ```
 
-调用 `getAgentMe`，展示 token 名称、scope、项目/环境约束、过期时间。
+- `auth login`：浏览器设备授权。默认（交互式）调用 `POST /api/v1/auth/cli/start`，打印授权链接与授权码，轮询 `POST /api/v1/auth/cli/token`，用户在控制台确认后自动把 `server` 与 `token` 写入配置文件（目录 0700、文件 0600；保留已有超时/JSON 等选项），不会输出 Token 明文。
+- 给 AI Agent 使用时推荐两阶段：先 `auth login --server URL --no-wait --json` 拿到 `verification_uri_complete` / `user_code` / `device_code`，展示给用户；再 `auth login --server URL --wait --device-code <device_code> --json` 等待批准并保存配置。设备码 10 分钟有效。
+- `auth login` 无需已有 Token；与 OpenAPI 的机器接口不同，这是面向人类账号的自助授权流程。授权被拒绝退出码 4（`CLI_AUTH_DENIED`），过期或已使用退出码 6（`CLI_AUTH_EXPIRED` / `CLI_AUTH_CONSUMED`）。
+- `auth whoami`：调用 `getAgentMe`，展示 token 名称、scope、项目/环境约束、过期时间。
 
 #### 项目与环境
 
@@ -521,6 +529,7 @@ fast-cicd approval cancel <approval-id> --project <project-id> \
 
 | CLI 命令 | operationId 序列 |
 |---|---|
+| `auth login` | 设备授权端点：`POST /api/v1/auth/cli/start` → 浏览器批准 → `POST /api/v1/auth/cli/token` |
 | `auth whoami` | `getAgentMe` |
 | `project list` | `listProjects` |
 | `project get` | `getProject` |
@@ -570,7 +579,7 @@ fast-cicd approval cancel <approval-id> --project <project-id> \
   "meta": {
     "request_id": "01J...",
     "server": "https://cicd.petpat.top",
-    "server_version": "v0.1.51"
+    "server_version": "v0.1.52"
   }
 }
 ```

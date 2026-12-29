@@ -330,6 +330,9 @@ func (s *Server) Handler() http.Handler {
 		r.With(s.rateLimit("invite-accept", 20, time.Minute), s.requireAuth).Post("/invitations/{token}/accept", s.handleAcceptInvitation)
 		r.With(s.rateLimit("forgot-password", 10, time.Minute)).Post("/auth/forgot-password", s.handleForgotPassword)
 		r.With(s.rateLimit("reset-password", 20, time.Minute)).Post("/auth/reset-password", s.handleResetPassword)
+		// CLI 设备授权：start/token 为公开端点，批准/拒绝需要登录会话。
+		r.With(s.rateLimit("cli-auth-start", 30, time.Minute)).Post("/auth/cli/start", s.handleCLIAuthStart)
+		r.With(s.rateLimit("cli-auth-token", 240, time.Minute)).Post("/auth/cli/token", s.handleCLIAuthToken)
 		// 公开 Webhook 回调：由项目密钥签名/令牌校验，不依赖登录会话。
 		r.With(s.rateLimit("webhook", 120, time.Minute)).Post("/webhooks/github/{pid}", s.handleGitHubWebhook)
 		r.With(s.rateLimit("webhook", 120, time.Minute)).Post("/webhooks/gitlab/{pid}", s.handleGitLabWebhook)
@@ -339,7 +342,12 @@ func (s *Server) Handler() http.Handler {
 			r.Post("/auth/logout", s.handleLogout)
 			r.With(s.rateLimitActor("password-change", 5, time.Minute)).Post("/me/password", s.handleChangePassword)
 			r.Get("/me", s.handleMe)
+			r.Get("/me/agent-tokens", s.handleListMyAgentTokens)
+			r.Post("/me/agent-tokens/{tid}/revoke", s.handleRevokeMyAgentToken)
 			r.Get("/agent/me", s.handleAgentMe)
+			r.With(s.rateLimitActor("cli-auth-view", 120, time.Minute)).Get("/auth/cli/requests/{code}", s.handleGetCLIAuthRequest)
+			r.With(s.rateLimitActor("cli-auth-approve", 30, time.Minute)).Post("/auth/cli/requests/{code}/approve", s.handleApproveCLIAuthRequest)
+			r.With(s.rateLimitActor("cli-auth-deny", 30, time.Minute)).Post("/auth/cli/requests/{code}/deny", s.handleDenyCLIAuthRequest)
 			r.Get("/ai/status", s.handleAIStatus)
 
 			r.Get("/spaces", s.handleListSpaces)

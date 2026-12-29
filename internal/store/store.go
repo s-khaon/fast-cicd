@@ -57,6 +57,9 @@ var (
 
 	// 数据任务：同一任务同时只允许一个 QUEUED/RUNNING 的执行。
 	ErrDataTaskInProgress = errors.New("数据任务已有进行中的执行")
+
+	// CLI 设备授权请求状态冲突（非 PENDING 或已过期）。
+	ErrCLIAuthNotPending = errors.New("CLI 授权请求已处理或已过期")
 )
 
 // PurgeStats 描述一次保留期清理的范围与实际删除行数。
@@ -337,8 +340,23 @@ type Store interface {
 	CreateAgentToken(ctx context.Context, token model.AgentToken) (model.AgentToken, error)
 	GetAgentToken(ctx context.Context, tokenID uuid.UUID) (model.AgentToken, error)
 	ListAgentTokens(ctx context.Context, spaceID uuid.UUID) ([]model.AgentToken, error)
+	// ListAgentTokensByCreator 返回指定用户创建的 Agent Token（跨空间，自服务页使用）。
+	ListAgentTokensByCreator(ctx context.Context, creatorID uuid.UUID) ([]model.AgentToken, error)
 	RevokeAgentToken(ctx context.Context, spaceID, tokenID uuid.UUID, at time.Time) (model.AgentToken, error)
+	// RevokeAgentTokenByCreator 仅允许创建者撤销自己的 Token。
+	RevokeAgentTokenByCreator(ctx context.Context, tokenID, creatorID uuid.UUID, at time.Time) (model.AgentToken, error)
 	TouchAgentToken(ctx context.Context, tokenID uuid.UUID, at time.Time) error
+
+	// CLI 设备授权请求：仅保存 device_code 哈希，批准后一次性兑换 Agent Token。
+	CreateCLIAuthRequest(ctx context.Context, req model.CLIAuthRequest) (model.CLIAuthRequest, error)
+	GetCLIAuthRequestByUserCode(ctx context.Context, userCode string) (model.CLIAuthRequest, error)
+	GetCLIAuthRequestByDeviceCodeHash(ctx context.Context, hash string) (model.CLIAuthRequest, error)
+	// ApproveCLIAuthRequest 把 PENDING 请求标记为 APPROVED；状态不符或已过期返回 ErrCLIAuthNotPending。
+	ApproveCLIAuthRequest(ctx context.Context, userCode string, userID, spaceID, roleID uuid.UUID, scopes []string, now time.Time) (model.CLIAuthRequest, error)
+	// DenyCLIAuthRequest 把 PENDING 请求标记为 DENIED；状态不符或已过期返回 ErrCLIAuthNotPending。
+	DenyCLIAuthRequest(ctx context.Context, userCode string, now time.Time) (model.CLIAuthRequest, error)
+	// ConsumeCLIAuthRequest 原子地把 APPROVED 请求标记为 CONSUMED 并写入对应的 Agent Token。
+	ConsumeCLIAuthRequest(ctx context.Context, deviceCodeHash string, now time.Time, token model.AgentToken) (model.CLIAuthRequest, model.AgentToken, error)
 
 	// Agent 写操作幂等键：Begin 返回已存在的记录与是否新建；Complete 写回响应。
 	BeginIdempotency(ctx context.Context, rec IdempotencyRecord) (*IdempotencyRecord, bool, error)

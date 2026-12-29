@@ -107,6 +107,41 @@ func (p *Postgres) ListAgentTokens(ctx context.Context, spaceID uuid.UUID) ([]mo
 	return out, mapErr(rows.Err())
 }
 
+func (p *Postgres) ListAgentTokensByCreator(ctx context.Context, creatorID uuid.UUID) ([]model.AgentToken, error) {
+	rows, err := p.pool.Query(ctx, `SELECT `+agentTokenColumns+` FROM agent_tokens WHERE created_by = $1 ORDER BY created_at DESC`, creatorID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []model.AgentToken{}
+	for rows.Next() {
+		t, err := scanAgentToken(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, mapErr(rows.Err())
+}
+
+func (p *Postgres) RevokeAgentTokenByCreator(ctx context.Context, tokenID, creatorID uuid.UUID, at time.Time) (model.AgentToken, error) {
+	current, err := p.GetAgentToken(ctx, tokenID)
+	if err != nil {
+		return model.AgentToken{}, err
+	}
+	if current.CreatedBy != creatorID {
+		return model.AgentToken{}, store.ErrNotFound
+	}
+	if current.RevokedAt != nil {
+		return current, nil
+	}
+	row := p.pool.QueryRow(ctx, `
+		UPDATE agent_tokens SET revoked_at = $3, updated_at = $3
+		WHERE id = $2 AND created_by = $1 AND revoked_at IS NULL
+		RETURNING `+agentTokenColumns, creatorID, tokenID, at)
+	return scanAgentToken(row)
+}
+
 func (p *Postgres) RevokeAgentToken(ctx context.Context, spaceID, tokenID uuid.UUID, at time.Time) (model.AgentToken, error) {
 	current, err := p.GetAgentToken(ctx, tokenID)
 	if err != nil {

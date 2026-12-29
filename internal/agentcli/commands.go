@@ -32,8 +32,10 @@ func randomUUID() (string, error) {
 type commandSpec struct {
 	flags    map[string]flagKind
 	mutating bool
-	usage    string
-	run      func(*App, *Flags, []string, func(bool) (string, error)) int
+	// noToken 表示命令不要求已有 Agent Token（例如 auth login）。
+	noToken bool
+	usage   string
+	run     func(*App, *Flags, []string, func(bool) (string, error)) int
 }
 
 var commandTree = map[string]map[string]commandSpec{}
@@ -42,6 +44,9 @@ func init() {
 	commandTree = map[string]map[string]commandSpec{
 		"auth": {
 			"whoami": {flags: map[string]flagKind{}, usage: "fast-cicd auth whoami [--json]", run: runAuthWhoami},
+			"login": {noToken: true, flags: map[string]flagKind{
+				"no-wait": flagBool, "wait": flagBool, "device-code": flagString, "name": flagString,
+			}, usage: "fast-cicd auth login [--server URL] [--name NAME] [--no-wait] [--wait --device-code CODE] [--json]", run: runAuthLogin},
 		},
 		"project": {
 			"list": {flags: map[string]flagKind{}, usage: "fast-cicd project list [--json]", run: runProjectList},
@@ -1230,6 +1235,7 @@ func printRootUsage(w interface{ Write([]byte) (int, error) }) {
 	fmt.Fprint(w, `fast-cicd Agent CLI
 
 用法:
+  fast-cicd auth login [--server URL] [--name NAME] [--no-wait] [--wait --device-code CODE] [--json]
   fast-cicd auth whoami [--json]
   fast-cicd project list|get|envs|images ...
   fast-cicd build list|trigger|get|wait|logs|cancel ...

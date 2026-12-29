@@ -368,6 +368,24 @@ type AgentToken struct {
 	UpdatedAt        time.Time   `json:"updated_at"`
 }
 
+// CLIAuthRequest 是 CLI 设备授权请求：浏览器批准后由 CLI 一次性兑换 Agent Token。
+type CLIAuthRequest struct {
+	ID             uuid.UUID  `json:"id"`
+	DeviceCodeHash string     `json:"-"`
+	UserCode       string     `json:"user_code"`
+	ClientName     string     `json:"client_name"`
+	Status         string     `json:"status"`
+	UserID         *uuid.UUID `json:"user_id,omitempty"`
+	SpaceID        *uuid.UUID `json:"space_id,omitempty"`
+	RoleID         *uuid.UUID `json:"role_id,omitempty"`
+	Scopes         []string   `json:"scopes"`
+	ExpiresAt      time.Time  `json:"expires_at"`
+	ApprovedAt     *time.Time `json:"approved_at,omitempty"`
+	ConsumedAt     *time.Time `json:"consumed_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
 // Project 对应 project 表。
 type Project struct {
 	ID                   uuid.UUID  `json:"id"`

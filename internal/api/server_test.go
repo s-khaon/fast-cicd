@@ -49,6 +49,7 @@ type fakeStore struct {
 	projectsList      []model.Project
 	approvals         map[uuid.UUID]model.PromotionApproval
 	cancelApprovalCnt int
+	cliAuth           map[uuid.UUID]model.CLIAuthRequest
 }
 
 func (f *fakeStore) VerifyRunnerToken(context.Context, string, time.Time) (model.Runner, error) {

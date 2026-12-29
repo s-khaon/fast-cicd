@@ -5,6 +5,18 @@
 
 ## [Unreleased]
 
+## [0.1.52] - 2026-12-29
+
+### Added
+
+- **CLI 自助授权（所有成员可用）**：新增浏览器设备授权流程 `fast-cicd auth login`（支持 `--no-wait` / `--wait --device-code` 两阶段），用户在控制台 `#/cli/authorize` 用自己账号确认空间后自动写入 CLI 配置，不再需要管理员手动创建 Token。签发 Token 绑定批准用户、继承其空间成员角色（owner 映射为系统 `admin`、不授予 `agent_token.*` 管理权限），默认 90 天有效。
+- **控制台「CLI 接入」对所有登录成员开放**：移除 `agent_token.read` 页面门槛，提供可复制的一键安装与授权提示词、普通成员「我的 CLI 授权」列表与撤销；空间级 Agent Token 管理仍仅管理员可见。
+- **个人 Token 自服务接口**：`GET /api/v1/me/agent-tokens`、`POST /api/v1/me/agent-tokens/{id}/revoke`。
+
+### Changed
+
+- **CLI 安装脚本**：按当前版本下载 GitHub Release 对应平台二进制包（`linux/darwin × amd64/arm64`），下载失败时回退到源码构建，并补充 PATH 指引。
+
 ## [0.1.51] - 2026-12-29
 
 ### Fixed

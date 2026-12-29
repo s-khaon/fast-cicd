@@ -103,7 +103,7 @@ func TestLoadConfigPrecedence(t *testing.T) {
 	if err != nil || len(pos) != 0 {
 		t.Fatalf("parse flags: %v", err)
 	}
-	cfg, err := loadConfig(f)
+	cfg, err := loadConfig(f, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestLoadConfigPrecedence(t *testing.T) {
 	// 清除 env token 与 flag token 后回落到 token_file。
 	t.Setenv("FAST_CICD_TOKEN", "")
 	_, f2, _ := parseFlags([]string{"--config", cfgPath}, globalFlagDefs)
-	cfg2, err := loadConfig(f2)
+	cfg2, err := loadConfig(f2, true)
 	if err != nil {
 		t.Fatal(err)
 	}

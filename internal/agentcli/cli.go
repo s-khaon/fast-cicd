@@ -142,7 +142,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		printCommandUsage(stdout, noun, verb, spec)
 		return 0
 	}
-	cfg, err := loadConfig(flags)
+	cfg, err := loadConfig(flags, !spec.noToken)
 	if err != nil {
 		var ce *CodedError
 		if errors.As(err, &ce) {
@@ -208,6 +208,7 @@ func extractCommand(args []string) (noun, verb string, rest []string, help bool)
 	skipValueFlags := map[string]bool{
 		"--server": true, "--token": true, "--token-file": true, "--config": true,
 		"--timeout": true, "--request-timeout": true, "--idempotency-key": true,
+		"--device-code": true, "--name": true,
 	}
 	indices := []int{}
 	for i := 0; i < len(args); i++ {
@@ -311,7 +312,7 @@ type fileConfig struct {
 	Quiet          *bool  `yaml:"quiet"`
 }
 
-func loadConfig(f *Flags) (Config, error) {
+func loadConfig(f *Flags, requireToken bool) (Config, error) {
 	cfg := Config{Timeout: 600 * time.Second, RequestTimeout: 60 * time.Second}
 	env := os.Getenv
 	explicitPath := f.String("config")
@@ -334,7 +335,7 @@ func loadConfig(f *Flags) (Config, error) {
 			if !errors.Is(err, os.ErrNotExist) {
 				return cfg, &CodedError{ExitCode: 2, Code: "CONFIG_ERROR", Message: "读取配置文件失败"}
 			}
-			if explicitPath != "" {
+			if explicitPath != "" && requireToken {
 				return cfg, &CodedError{ExitCode: 2, Code: "CONFIG_ERROR", Message: "配置文件不存在: " + path}
 			}
 		} else if err := yaml.Unmarshal(raw, &fc); err != nil {
@@ -360,7 +361,7 @@ func loadConfig(f *Flags) (Config, error) {
 	directToken := firstNonEmpty(f.String("token"), env("FAST_CICD_TOKEN"), fc.Token)
 	if directToken != "" {
 		cfg.Token = strings.TrimSpace(directToken)
-	} else {
+	} else if requireToken {
 		tokenFile := firstNonEmpty(f.String("token-file"), env("FAST_CICD_TOKEN_FILE"), fc.TokenFile)
 		if tokenFile == "" {
 			return cfg, &CodedError{ExitCode: 2, Code: "CONFIG_ERROR", Message: "缺少 Agent Token：请设置 --token、FAST_CICD_TOKEN、--token-file 或配置文件"}

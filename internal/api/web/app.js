@@ -480,6 +480,11 @@ const state = {
   runnerTokenSecret: null,
   agentTokens: null,
   agentTokenSecret: null,
+  myAgentTokens: null,
+  cliAuth: null,
+  cliAuthCode: "",
+  cliAuthError: "",
+  cliAuthSpaceID: "",
   serverVersion: "",
   projectEnvironments: {},
   projectAutoDeployRules: {},
@@ -1069,7 +1074,7 @@ function requiredPermission(route) {
   if (route.name === "resources") return canAny(["credential.read", "target.read"]) ? null : (route.tab === "targets" ? "target.read" : "credential.read");
   if (route.name === "settings") {
     if (route.tab === "platform" || route.tab === "system" || route.tab === "users") return "__platform_admin__";
-    if (route.tab === "cli") return canAny(["agent_token.read", "agent_token.manage"]) ? null : "agent_token.read";
+    if (route.tab === "cli") return null;
     return {
       members: "member.read", roles: "role.read", runners: "runner.read",
       audit: "audit.read", space: "space.read", notifications: "notification.read",
@@ -1114,6 +1119,7 @@ function parseRoute() {
     return { name: "deployment", id: second, query };
   }
   if (first === "deploy") return { name: "deploy", query };
+  if (first === "cli" && second === "authorize") return { name: "cliAuthorize", code: query.get("code") || "", query };
   if (first === "invite" && second) return { name: "invite", token: second, query };
   if (first === "reset-password" && second) return { name: "reset-password", token: second, query };
   if (first === "resources") return { name: "resources", tab: second || "credentials", query };
@@ -1146,6 +1152,7 @@ function setCrumbs(route) {
   if (route.name === "deployments") parts = ["工作台", "部署"];
   if (route.name === "deployment") parts = ["部署", route.id.slice(0, 8)];
   if (route.name === "deploy") parts = ["部署", "新建部署"];
+  if (route.name === "cliAuthorize") parts = ["CLI 授权"];
   if (route.name === "resources") parts = ["资源", route.tab === "targets" ? "K8s 目标" : "凭证与仓库"];
   if (route.name === "settings") parts = ["设置与审计", { members: "成员", roles: "角色", runners: "执行器", cli: "CLI 接入", audit: "审计", notifications: "通知", space: "空间设置", users: "用户", platform: "平台升级", system: "系统配置" }[route.tab] || route.tab];
   $("#crumbs").innerHTML = crumb(parts);
@@ -1208,6 +1215,7 @@ async function route() {
 }
 
 async function loadRouteData(route) {
+  if (route.name === "cliAuthorize") { await loadCliAuthRequest(route.code || ""); return; }
   if (route.name === "start" || route.name === "credentialsNew") { await loadOnboarding(); return; }
   if (route.name === "overview") { await loadRecent(); return; }
   if (route.name === "project") {
@@ -1246,7 +1254,12 @@ async function loadRouteData(route) {
   if (route.name === "settings" && route.tab === "users" && state.user && state.user.is_platform_admin) { await loadAdminUsers(); }
   if (route.name === "settings" && route.tab === "runners" && can("runner.read")) { await loadRunners(); }
   if (route.name === "settings" && route.tab === "notifications" && can("notification.read")) { await loadNotifications(); }
-  if (route.name === "settings" && route.tab === "cli" && can("agent_token.read")) { await loadAgentTokens(); }
+  if (route.name === "settings" && route.tab === "cli") {
+    await Promise.allSettled([
+      loadMyAgentTokens(),
+      can("agent_token.read") ? loadAgentTokens() : Promise.resolve(),
+    ]);
+  }
 }
 
 function renderCurrent() {
@@ -1265,6 +1278,7 @@ function renderCurrent() {
     case "deployment": html = renderDeployment(route); break;
     case "deploy": html = renderWizard(); break;
     case "resources": html = renderResources(route); break;
+    case "cliAuthorize": html = renderCliAuthorize(); break;
     case "settings": html = renderSettings(route); break;
     default: html = renderOverview();
   }
@@ -5526,7 +5540,7 @@ function renderSettings(route) {
   if (can("member.read")) labels.members = "成员";
   if (can("role.read")) labels.roles = "角色";
   if (can("runner.read")) labels.runners = "执行器";
-  if (canAny(["agent_token.read", "agent_token.manage"])) labels.cli = "CLI 接入";
+  labels.cli = "CLI 接入";
   if (can("audit.read")) labels.audit = "审计";
   if (can("notification.read")) labels.notifications = "通知";
   if (can("space.read")) labels.space = "空间设置";
@@ -6247,6 +6261,18 @@ async function loadAgentTokens() {
   state.agentTokens = data.items || [];
 }
 
+async function loadMyAgentTokens() {
+  state.myAgentTokens = null;
+  delete state.errors.myAgentTokens;
+  try {
+    const data = await api("/me/agent-tokens");
+    state.myAgentTokens = data.items || [];
+  } catch (err) {
+    state.myAgentTokens = [];
+    state.errors.myAgentTokens = err.message || "加载失败";
+  }
+}
+
 function agentTokenRoleOptions() {
   return (state.roles || []).filter((role) => !(role.is_system && role.name === "owner"));
 }
@@ -6259,33 +6285,94 @@ function cliSnippet(label, code) {
   </div>`;
 }
 
+function cliClientName() {
+  const agent = (state.user && (state.user.display_name || state.user.email)) || "agent";
+  return `${agent}-cli`;
+}
+
+function cliInstallScript(version) {
+  return `set -e
+VERSION="${version}"
+OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+ARCH="$(uname -m)"
+case "$ARCH" in x86_64|amd64) ARCH="amd64" ;; arm64|aarch64) ARCH="arm64" ;; esac
+mkdir -p "$HOME/.local/bin"
+ASSET="fast-cicd_\${VERSION}_\${OS}_\${ARCH}.tar.gz"
+if curl -fsSL "https://github.com/s-khaon/fast-cicd/releases/download/v\${VERSION}/\${ASSET}" -o "/tmp/\${ASSET}"; then
+  tar -xzf "/tmp/\${ASSET}" -C /tmp fast-cicd
+  install -m 0755 /tmp/fast-cicd "$HOME/.local/bin/fast-cicd"
+else
+  # Release 资产不可用时回退源码构建（需要 git、make、Go）
+  TMP="$(mktemp -d)"
+  git clone --depth 1 --branch "v\${VERSION}" https://github.com/s-khaon/fast-cicd.git "$TMP/fast-cicd"
+  make -C "$TMP/fast-cicd" build
+  install -m 0755 "$TMP/fast-cicd/bin/fast-cicd" "$HOME/.local/bin/fast-cicd"
+fi
+export PATH="$HOME/.local/bin:$PATH"
+fast-cicd version`;
+}
+
+function cliAgentPrompt(serverUrl, version) {
+  const install = cliInstallScript(version);
+  return `请帮我在这台机器上安装并登录 fast-cicd CLI，并验证可用。不要向我索要密码或 Token。
+
+控制台：${serverUrl}
+
+1. 安装 CLI（若 \`fast-cicd version\` 已能执行可跳过）：
+\`\`\`bash
+${install}
+\`\`\`
+
+2. 发起设备授权并等待我在浏览器确认：
+\`\`\`bash
+fast-cicd auth login --server ${serverUrl} --name "${cliClientName()}" --no-wait --json
+\`\`\`
+把返回的 verification_uri_complete（或 verification_uri 与 user_code）展示给我，请我在浏览器打开并点击“授权登录”。我确认后执行（把 device_code 替换为上一步返回值）：
+\`\`\`bash
+fast-cicd auth login --server ${serverUrl} --wait --device-code <device_code> --json
+\`\`\`
+
+3. 授权成功后 CLI 会自动写入 ~/.config/fast-cicd/config.yaml。再执行：
+\`\`\`bash
+fast-cicd auth whoami --json
+fast-cicd project list --json
+\`\`\`
+确认连接成功，并告诉我绑定到的账号、空间与项目。若授权过期或被拒绝，请从第 2 步重试；不要在输出中回显 Token 明文。`;
+}
+
+function agentTokenStatusHtml(token) {
+  const revoked = Boolean(token.revoked_at);
+  const expired = !revoked && token.expires_at && new Date(token.expires_at).getTime() <= Date.now();
+  if (revoked) return `<span class="badge muted">已撤销</span><div class="cell-sub">${esc(fmtTime(token.revoked_at))}</div>`;
+  if (expired) return `<span class="badge warn">已过期</span>`;
+  return `<span class="badge ok">有效</span>`;
+}
+
+function agentTokenScopesHtml(token) {
+  const scopes = token.scopes || [];
+  return scopes.length ? scopes.map((scope) => `<code>${esc(scope)}</code>`).join(" ") : `<span class="hint">—</span>`;
+}
+
 function renderCliAccess() {
   const canRead = can("agent_token.read");
   const canManage = can("agent_token.manage");
   const serverUrl = location.origin;
-  const version = state.serverVersion || "0.1.51";
-  const installScript = `VERSION="${version}"   # 与当前平台版本一致
-# 需要本机已安装 git、make、Go（Linux / macOS；Windows 建议在 WSL 中执行）
-TMP="$(mktemp -d)"
-git clone --depth 1 --branch "v\${VERSION}" https://github.com/s-khaon/fast-cicd.git "\${TMP}/fast-cicd"
-make -C "\${TMP}/fast-cicd" build
-mkdir -p ~/.local/bin
-install -m 0755 "\${TMP}/fast-cicd/bin/fast-cicd" ~/.local/bin/fast-cicd
-export PATH="$HOME/.local/bin:$PATH"
-fast-cicd version`;
+  const version = state.serverVersion || "0.1.52";
+  const installScript = cliInstallScript(version);
+  const prompt = cliAgentPrompt(serverUrl, version);
 
-  const releaseAssetScript = `VERSION="${version}"
-OS="$(uname -s)"     # Linux / Darwin
-ARCH="$(uname -m)"   # x86_64 / arm64
-case "$ARCH" in x86_64|amd64) ARCH="amd64" ;; arm64|aarch64) ARCH="arm64" ;; esac
-ASSET="fast-cicd_\${VERSION}_\${OS}_\${ARCH}.tar.gz"
-curl -fL "https://github.com/s-khaon/fast-cicd/releases/download/v\${VERSION}/\${ASSET}" -o "/tmp/\${ASSET}"
-tar -xzf "/tmp/\${ASSET}" -C /tmp fast-cicd
-install -m 0755 /tmp/fast-cicd ~/.local/bin/fast-cicd
-export PATH="$HOME/.local/bin:$PATH"
-fast-cicd version`;
+  const loginScript = `# 交互式：终端打印授权链接与授权码，浏览器确认后自动保存配置
+fast-cicd auth login --server ${serverUrl}
 
-  const configScript = `mkdir -p ~/.config/fast-cicd
+# 给 AI Agent 两阶段执行：先拿链接，再等待授权并写配置
+fast-cicd auth login --server ${serverUrl} --name "${cliClientName()}" --no-wait --json
+fast-cicd auth login --server ${serverUrl} --wait --device-code <device_code> --json
+
+# 验证登录身份
+fast-cicd auth whoami`;
+
+  const configScript = `# 可选：手动写入已有 Agent Token（适合 CI / 自动化）
+mkdir -p ~/.config/fast-cicd
 cat > ~/.config/fast-cicd/config.yaml <<'YAML'
 server: ${serverUrl}
 token: <AGENT_TOKEN>
@@ -6306,70 +6393,113 @@ fast-cicd deploy status <deployment-id> --wait --json
 fast-cicd deploy diagnostics <deployment-id> --json
 fast-cicd approval list --project <project-id> --status PENDING --json`;
 
+  // 我的 CLI 授权（所有登录用户可见，可撤销自己的 Token）
+  const myRows = (state.myAgentTokens || []).map((token) => {
+    const space = (state.spaces || []).find((item) => item.id === token.space_id);
+    const revoked = Boolean(token.revoked_at);
+    const expired = !revoked && token.expires_at && new Date(token.expires_at).getTime() <= Date.now();
+    const active = !revoked && !expired;
+    const action = active
+      ? `<button class="btn sm danger" type="button" data-action="my-agent-token-revoke" data-id="${esc(token.id)}">撤销</button>`
+      : "—";
+    return [
+      td(`<span class="cell-title">${esc(token.name)}</span><div class="cell-sub mono">${esc(token.token_prefix || "")}…</div>`),
+      td(esc((space && space.name) || String(token.space_id || "").slice(0, 8))),
+      td(esc(roleNameByID(token.role_id, String(token.role_id || "").slice(0, 8)))),
+      td(agentTokenScopesHtml(token), "col-optional"),
+      td(esc(token.expires_at ? fmtTime(token.expires_at) : "长期有效"), "col-optional"),
+      td(esc(token.last_used_at ? fmtTime(token.last_used_at) : "尚未使用"), "col-optional"),
+      td(agentTokenStatusHtml(token)),
+      td(action, "right"),
+    ];
+  });
+  let myTokensBody = "";
+  if (state.errors.myAgentTokens) {
+    myTokensBody = `<div class="card-body">${notice("warn", "加载我的 CLI 授权失败：" + esc(state.errors.myAgentTokens))}</div>`;
+  } else if (state.myAgentTokens === null) {
+    myTokensBody = `<div class="card-body"><div class="row between"><span class="hint">我的 CLI 授权暂未加载。</span><button class="btn sm" type="button" data-action="refresh">重新加载</button></div></div>`;
+  } else if (!state.myAgentTokens.length) {
+    myTokensBody = `<div class="card-body">${notice("info", '还没有个人 CLI 授权。运行 <span class="mono">fast-cicd auth login</span> 并在浏览器确认后，会在这里出现。')}</div>`;
+  } else {
+    myTokensBody = `<div class="card-body tight">${table([th("名称"), th("空间"), th("角色"), th("Scopes", "col-optional"), th("过期时间", "col-optional"), th("最近使用", "col-optional"), th("状态"), th("", "right")], myRows, "还没有个人 CLI 授权。")}</div>`;
+  }
+
+  // 空间级 Agent Token 管理（保留给拥有 agent_token.* 权限的管理员）
   const rows = (state.agentTokens || []).map((token) => {
-    const scopes = token.scopes || [];
-    const scopeText = scopes.length
-      ? scopes.map((scope) => `<code>${esc(scope)}</code>`).join(" ")
-      : `<span class="hint">—</span>`;
     const projectNames = (token.project_ids || []).map((id) => (projectOf(id) || {}).name || String(id).slice(0, 8));
     const envNames = token.environment_names || [];
     const limitText = `<div>项目：${esc(projectNames.length ? projectNames.join("、") : "全部")}</div><div class="cell-sub">环境：${esc(envNames.length ? envNames.join("、") : "全部")}</div>`;
     const revoked = Boolean(token.revoked_at);
     const expired = !revoked && token.expires_at && new Date(token.expires_at).getTime() <= Date.now();
-    const statusHtml = revoked
-      ? `<span class="badge muted">已撤销</span><div class="cell-sub">${esc(fmtTime(token.revoked_at))}</div>`
-      : expired
-        ? `<span class="badge warn">已过期</span>`
-        : `<span class="badge ok">有效</span>`;
-    const actions = revoked || !canManage
+    const actions = revoked || expired || !canManage
       ? "—"
       : `<button class="btn sm danger" type="button" data-action="agent-token-revoke" data-id="${esc(token.id)}">撤销</button>`;
     return [
       td(`<span class="cell-title">${esc(token.name)}</span><div class="cell-sub mono">${esc(token.token_prefix || "")}…</div>`),
       td(esc(roleNameByID(token.role_id, String(token.role_id || "").slice(0, 8)))),
-      td(scopeText, "col-optional"),
+      td(agentTokenScopesHtml(token), "col-optional"),
       td(limitText, "col-optional"),
       td(esc(token.expires_at ? fmtTime(token.expires_at) : "长期有效"), "col-optional"),
       td(esc(token.last_used_at ? fmtTime(token.last_used_at) : "尚未使用"), "col-optional"),
-      td(statusHtml),
+      td(agentTokenStatusHtml(token)),
       td(actions, "right"),
     ];
   });
-
   const createBtn = canManage
     ? `<button class="btn primary" type="button" data-action="agent-token-create">+ 创建 Agent Token</button>`
     : `<span class="tip" title="${esc(permissionTip("agent_token.manage"))}">创建 Token 需要 agent_token.manage</span>`;
-
   let tokenBody = "";
-  if (!canRead) {
-    tokenBody = `<div class="card-body">${notice("warn", '当前角色缺少 <span class="mono">agent_token.read</span>，无法查看已有 Agent Token 列表。')}</div>`;
-  } else if (state.agentTokens === null) {
+  if (state.agentTokens === null) {
     tokenBody = `<div class="card-body"><div class="row between"><span class="hint">Agent Token 列表暂未加载或加载失败。</span><button class="btn sm" type="button" data-action="refresh">重新加载</button></div></div>`;
   } else {
     tokenBody = `<div class="card-body tight">${table([th("名称"), th("角色"), th("Scopes", "col-optional"), th("项目 / 环境限制", "col-optional"), th("过期时间", "col-optional"), th("最近使用", "col-optional"), th("状态"), th("", "right")], rows, "还没有 Agent Token。创建后即可在 CLI 或 CI 中连接当前平台。")}</div>`;
   }
+  const adminTokenCard = canRead ? `<div class="card">
+      <div class="card-head">
+        <div><div class="card-title">空间 Agent Token（管理员）</div><div class="card-sub">为 CI 与自动化创建独立机器身份；只显示一次明文，可限制角色、Scopes、项目、环境与有效期</div></div>
+        <div class="right">${createBtn}</div>
+      </div>
+      ${tokenBody}
+      <div class="card-body">${notice("info", "Agent Token 只能使用 Agent Scopes，不能调用审批、成员、角色、凭证等管理接口；审批仍需人类在控制台完成。创建者只能授予自己拥有的 scope 与所绑定角色的权限，且禁止绑定 owner 角色。")}</div>
+    </div>` : "";
 
   return `<div class="stack">
     <div class="card">
       <div class="card-head">
-        <div><div class="card-title">安装 Agent CLI</div><div class="card-sub">复用 fast-cicd 二进制；支持 Linux / macOS / Windows 的 amd64 与 arm64</div></div>
+        <div><div class="card-title">一键提示词：让 AI Agent 安装并授权 CLI</div><div class="card-sub">复制给任意 AI Agent；Agent 安装后会给出授权链接，你在浏览器确认即可完成个人授权</div></div>
         <div class="right"><span class="badge outline">v${esc(version)}</span></div>
       </div>
       <div class="card-body">
-        ${cliSnippet("从源码构建安装（Linux / macOS，直接可用）", installScript)}
-        ${cliSnippet("从 GitHub Releases 下载预编译包（需对应版本已发布资产）", releaseAssetScript)}
-        <p class="hint">源码构建需要 Go 工具链；预编译包与 <span class="mono">checksums.txt</span> 由仓库 release 流水线发布，macOS 可用 <span class="mono">shasum -a 256</span>、Linux 可用 <span class="mono">sha256sum</span> 校验。若 Release 尚无对应版本资产，请使用源码构建方式。Windows 可下载 <span class="mono">fast-cicd_&lt;version&gt;_Windows_amd64.zip</span>，或使用 WSL 执行上述脚本。</p>
+        ${cliSnippet("复制以下提示词给 AI Agent", prompt)}
+        <p class="hint">提示词只包含公开控制台地址与安装命令，不含密码或 Token。授权时浏览器会打开 <a href="#/cli/authorize">CLI 授权页</a>，需要你已登录本平台并选择要绑定的空间。</p>
       </div>
     </div>
     <div class="card">
       <div class="card-head">
-        <div><div class="card-title">连接当前平台</div><div class="card-sub">认证优先级：命令行参数 &gt; 环境变量 &gt; 配置文件</div></div>
+        <div><div class="card-title">安装 Agent CLI 并登录</div><div class="card-sub">支持 Linux / macOS / Windows（amd64 / arm64）；Windows 建议使用 WSL</div></div>
+      </div>
+      <div class="card-body">
+        ${cliSnippet("安装脚本（优先下载 Release 资产，不可用时回退源码构建）", installScript)}
+        <p class="hint">Release 资产命名如 <span class="mono">fast-cicd_&lt;version&gt;_linux_amd64.tar.gz</span>，与 <span class="mono">checksums.txt</span> 一起由仓库 release 流水线发布。回退源码构建需要本机有 git、make 与 Go 工具链。</p>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <div><div class="card-title">浏览器授权登录（每个人授权自己的账号）</div><div class="card-sub">无需空间管理员权限；授权后 Token 绑定你的空间成员角色，默认 90 天有效</div></div>
         <div class="right"><a class="btn sm" href="/api/v1/openapi.yaml" target="_blank" rel="noopener noreferrer">OpenAPI 契约</a></div>
       </div>
       <div class="card-body">
-        ${cliSnippet("写入配置文件（推荐）", configScript)}
-        <p class="hint">把 <span class="mono">&lt;AGENT_TOKEN&gt;</span> 替换为下方创建的 Token 明文。也可以使用环境变量 <span class="mono">FAST_CICD_URL</span> 与 <span class="mono">FAST_CICD_TOKEN</span>（或 <span class="mono">FAST_CICD_TOKEN_FILE</span> 指向 Token 文件，适合 CI 密钥挂载）。</p>
+        ${cliSnippet("登录命令", loginScript)}
+        <p class="hint">运行后终端会打印授权链接与授权码；在浏览器确认后 CLI 会自动把 server 与 token 写入 <span class="mono">~/.config/fast-cicd/config.yaml</span>（目录 0700、文件 0600）。也可以在已有 Token 时手动配置或使用环境变量 <span class="mono">FAST_CICD_URL</span> / <span class="mono">FAST_CICD_TOKEN</span> / <span class="mono">FAST_CICD_TOKEN_FILE</span>。</p>
+        ${cliSnippet("可选：手动写入已有 Agent Token", configScript)}
       </div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <div><div class="card-title">我的 CLI 授权</div><div class="card-sub">你确认过的 CLI Token；只显示前缀，可随时撤销</div></div>
+        <div class="right"><button class="btn sm" type="button" data-action="refresh">刷新</button></div>
+      </div>
+      ${myTokensBody}
     </div>
     <div class="card">
       <div class="card-head">
@@ -6380,14 +6510,7 @@ fast-cicd approval list --project <project-id> --status PENDING --json`;
         <p class="hint"><span class="mono">--spec-file</span> 可只写需要变更的字段（如 <span class="mono">config_maps</span> / <span class="mono">secrets</span> / <span class="mono">env_from</span> / <span class="mono">env</span>），CLI 会合并到刚生成的完整 AppSpec 上。部署相关写操作默认只预览，需要显式追加 <span class="mono">--apply</span> 才会执行；<span class="mono">--wait</span> 等待终态，异步任务失败或超时退出码 11，等待人工审批退出码 10。完整命令与错误码见 <a href="/api/v1/openapi.yaml" target="_blank" rel="noopener noreferrer">OpenAPI 契约</a> 与仓库 <span class="mono">docs/agent-api.md</span>。</p>
       </div>
     </div>
-    <div class="card">
-      <div class="card-head">
-        <div><div class="card-title">Agent Token 授权</div><div class="card-sub">为 CLI 与自动化创建独立机器身份；只显示一次明文，可限制角色、Scopes、项目、环境与有效期</div></div>
-        <div class="right">${createBtn}</div>
-      </div>
-      ${tokenBody}
-      <div class="card-body">${notice("info", "Agent Token 只能使用 Agent Scopes，不能调用审批、成员、角色、凭证等管理接口；审批仍需人类在控制台完成。创建者只能授予自己拥有的 scope 与所绑定角色的权限，且禁止绑定 owner 角色。")}</div>
-    </div>
+    ${adminTokenCard}
   </div>`;
 }
 
@@ -6491,6 +6614,187 @@ async function revokeAgentToken(id, button) {
     toast("Agent Token 已撤销，旧 Token 立即失效", "ok");
     await loadAgentTokens().catch(() => {});
     renderCurrent();
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
+}
+
+function confirmMyAgentTokenRevoke(id) {
+  const token = (state.myAgentTokens || []).find((item) => item.id === id);
+  if (!token) return;
+  openModal("撤销我的 CLI 授权", `
+    <p>撤销 Token <b>${esc(token.name)}</b>（<span class="mono">${esc(token.token_prefix || "")}…</span>）。</p>
+    ${notice("warn", "撤销后立即失效，使用该 Token 的 CLI 会收到 401；可随时重新运行 fast-cicd auth login 授权新的 Token。")}
+  `, `<button class="btn" type="button" data-action="close-modal">取消</button>
+    <button class="btn danger" type="button" data-action="do-my-agent-token-revoke" data-id="${esc(id)}">确认撤销</button>`);
+}
+
+async function revokeMyAgentToken(id, button) {
+  setBusy(button, true);
+  try {
+    await api(`/me/agent-tokens/${encodeURIComponent(id)}/revoke`, { method: "POST", body: {} });
+    closeModal();
+    toast("CLI 授权已撤销，旧 Token 立即失效", "ok");
+    await Promise.allSettled([
+      loadMyAgentTokens(),
+      can("agent_token.read") ? loadAgentTokens() : Promise.resolve(),
+    ]);
+    renderCurrent();
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
+}
+
+const AGENT_SCOPE_LABELS = {
+  "project.read": "查看项目",
+  "build.read": "查看构建",
+  "deployment.read": "查看部署",
+  "build.trigger": "触发构建",
+  "build.cancel": "取消构建",
+  "project.build": "在项目中构建",
+  "deployment.create": "创建部署 / 部署计划",
+  "deployment.confirm": "确认部署",
+  "deployment.rollback": "回滚部署",
+};
+
+async function loadCliAuthRequest(code) {
+  state.cliAuthCode = String(code || "").trim();
+  state.cliAuth = null;
+  state.cliAuthError = "";
+  state.cliAuthSpaceID = "";
+  if (!state.cliAuthCode) return;
+  try {
+    state.cliAuth = await api(`/auth/cli/requests/${encodeURIComponent(state.cliAuthCode)}`);
+    const spaces = state.cliAuth.spaces || [];
+    if (spaces.length) state.cliAuthSpaceID = spaces[0].id;
+  } catch (err) {
+    state.cliAuthError = err.message || "授权请求不存在或已过期";
+  }
+}
+
+function renderCliAuthScopes(scopes) {
+  const list = scopes || [];
+  if (!list.length) return `<span class="hint">当前角色没有可授予 CLI 的 Agent 权限</span>`;
+  return `<div class="row" style="flex-wrap:wrap;gap:6px">${list.map((scope) => `<span class="badge outline" title="${esc(scope)}">${esc(AGENT_SCOPE_LABELS[scope] || scope)}</span>`).join("")}</div>
+    <div class="cell-sub mono" style="margin-top:8px">${esc(list.join(" "))}</div>`;
+}
+
+function renderCliAuthorize() {
+  const code = state.cliAuthCode;
+  const back = `<div class="row" style="margin-top:14px"><a class="btn" href="#/settings/cli">返回 CLI 接入</a></div>`;
+  if (!code) {
+    return `<div class="stack"><div class="card">
+      <div class="card-head"><div><div class="card-title">CLI 授权登录</div><div class="card-sub">输入终端显示的授权码；确认后 CLI 会自动保存登录配置</div></div></div>
+      <div class="card-body">
+        <form data-form="cli-auth-code" class="row" style="gap:10px;align-items:flex-end">
+          <label class="field" style="flex:1"><span class="label">授权码</span><input class="input" name="code" placeholder="XXXX-XXXX" autocomplete="off" spellcheck="false" required></label>
+          <button class="btn primary" type="submit">继续</button>
+        </form>
+        <p class="hint">授权码显示在运行 <span class="mono">fast-cicd auth login</span> 的终端中，10 分钟内有效；当前登录账号：<b>${esc((state.user && state.user.email) || "—")}</b>。</p>
+      </div>
+    </div></div>`;
+  }
+  if (state.cliAuthError) {
+    return `<div class="stack"><div class="card">
+      <div class="card-head"><div><div class="card-title">CLI 授权登录</div><div class="card-sub mono">${esc(code)}</div></div></div>
+      <div class="card-body">${notice("err", esc(state.cliAuthError))}${back}</div>
+    </div></div>`;
+  }
+  const auth = state.cliAuth;
+  if (!auth) {
+    return `<div class="stack"><div class="card"><div class="card-body"><div class="hint">正在加载授权请求...</div></div></div></div>`;
+  }
+  const status = auth.status || "";
+  if (status !== "PENDING") {
+    const messages = {
+      APPROVED: ["ok", "已授权，请回到终端等待 CLI 完成登录并写入配置。"],
+      CONSUMED: ["ok", "该授权已完成，CLI 已获取 Token 并保存配置。若终端未成功，请重新运行 fast-cicd auth login。"],
+      DENIED: ["warn", "已拒绝本次 CLI 授权。"],
+      EXPIRED: ["warn", "授权请求已过期，请回到终端重新运行 fast-cicd auth login。"],
+    };
+    const [tone, msg] = messages[status] || ["warn", `授权请求当前状态：${status}`];
+    return `<div class="stack"><div class="card">
+      <div class="card-head"><div><div class="card-title">CLI 授权登录</div><div class="card-sub">${esc(auth.client_name || "Agent CLI")} · <span class="mono">${esc(auth.user_code || code)}</span></div></div></div>
+      <div class="card-body">${notice(tone, esc(msg))}${back}</div>
+    </div></div>`;
+  }
+  const spaces = auth.spaces || [];
+  const selected = spaces.find((space) => space.id === state.cliAuthSpaceID) || spaces[0];
+  const account = (state.user && (state.user.email || state.user.display_name)) || "当前账号";
+  let body;
+  if (!spaces.length) {
+    body = notice("warn", "当前账号还没有加入任何可授权的空间（或空间角色没有可授予 CLI 的权限）。请先让空间管理员邀请你加入，或联系平台管理员。") + back;
+  } else {
+    const options = spaces.map((space) => {
+      const label = `${space.name} · ${space.member_role || space.role_name}${space.is_owner ? "（以 admin 角色授权）" : ""} · ${(space.scopes || []).length} 项权限`;
+      return `<option value="${esc(space.id)}" ${selected && space.id === selected.id ? "selected" : ""}>${esc(label)}</option>`;
+    }).join("");
+    body = `<div class="field"><label class="label" for="cli-auth-space">绑定空间与角色</label>
+        <select class="select" id="cli-auth-space" name="space_id">${options}</select>
+        <p class="hint">将以当前登录账号 <b>${esc(account)}</b> 的身份授权此 CLI。Token 角色继承你在所选空间的成员角色；owner 会映射为 admin（不授予空间管理权限）。</p>
+      </div>
+      <div class="field"><span class="label">将授予的 CLI 权限</span><div id="cli-auth-scopes">${renderCliAuthScopes(selected ? selected.scopes : [])}</div></div>
+      <div class="row" style="gap:10px;margin-top:16px">
+        <button class="btn primary" type="button" data-action="cli-auth-approve">授权登录</button>
+        <button class="btn danger" type="button" data-action="cli-auth-deny">拒绝</button>
+        <a class="btn" href="#/overview">取消</a>
+      </div>`;
+  }
+  return `<div class="stack"><div class="card">
+    <div class="card-head">
+      <div><div class="card-title">CLI 授权登录</div><div class="card-sub">来自 <b>${esc(auth.client_name || "Agent CLI")}</b> 的登录请求</div></div>
+      <div class="right"><span class="badge outline mono">${esc(auth.user_code || code)}</span></div>
+    </div>
+    <div class="card-body">
+      <p class="hint" style="margin-bottom:14px">只有你在场时确认授权；有效期至 <b>${esc(fmtTime(auth.expires_at))}</b>。</p>
+      ${body}
+    </div>
+  </div></div>`;
+}
+
+async function submitCliAuthCode(form) {
+  const raw = String(form.code ? form.code.value : "").trim();
+  if (!raw) throw new Error("请输入授权码");
+  const target = `#/cli/authorize?code=${encodeURIComponent(raw)}`;
+  if (location.hash === target) {
+    await route();
+  } else {
+    location.hash = target;
+  }
+}
+
+async function approveCliAuth(button) {
+  const code = state.cliAuthCode;
+  if (!code) return;
+  const select = $("#cli-auth-space");
+  const spaceId = select ? select.value : "";
+  if (!spaceId) {
+    toast("请选择要绑定的空间", "warn");
+    return;
+  }
+  setBusy(button, true);
+  try {
+    await api(`/auth/cli/requests/${encodeURIComponent(code)}/approve`, { method: "POST", body: { space_id: spaceId } });
+    await loadCliAuthRequest(code);
+    renderCurrent();
+    toast("已确认 CLI 授权，请回到终端等待登录完成", "ok");
+  } catch (err) {
+    showApiError(err);
+    setBusy(button, false);
+  }
+}
+
+async function denyCliAuth(button) {
+  const code = state.cliAuthCode;
+  if (!code) return;
+  setBusy(button, true);
+  try {
+    await api(`/auth/cli/requests/${encodeURIComponent(code)}/deny`, { method: "POST", body: {} });
+    await loadCliAuthRequest(code);
+    renderCurrent();
+    toast("已拒绝本次 CLI 授权", "warn");
   } catch (err) {
     showApiError(err);
     setBusy(button, false);
@@ -10015,6 +10319,11 @@ async function refreshCurrent() {
       await loadAdminUsers();
     } else if (current.name === "settings" && current.tab === "runners" && can("runner.read")) {
       await loadRunners();
+    } else if (current.name === "settings" && current.tab === "cli") {
+      await Promise.allSettled([
+        loadMyAgentTokens(),
+        can("agent_token.read") ? loadAgentTokens() : Promise.resolve(),
+      ]);
     }
     renderCurrent();
     toast("已刷新", "ok");
@@ -10237,6 +10546,10 @@ async function handleAction(action, element) {
     case "agent-token-create": openAgentTokenCreate(); break;
     case "agent-token-revoke": confirmAgentTokenRevoke(element.dataset.id); break;
     case "do-agent-token-revoke": await revokeAgentToken(element.dataset.id, element); break;
+    case "my-agent-token-revoke": confirmMyAgentTokenRevoke(element.dataset.id); break;
+    case "do-my-agent-token-revoke": await revokeMyAgentToken(element.dataset.id, element); break;
+    case "cli-auth-approve": await approveCliAuth(element); break;
+    case "cli-auth-deny": await denyCliAuth(element); break;
     case "copy-agent-token": await copyText(state.agentTokenSecret || "", "Agent Token"); break;
     case "copy-cli": await copyText(element.dataset.text || "", element.dataset.label || "内容"); break;
     case "notify-create": openNotificationDrawer(null, element.dataset.project || ""); break;
@@ -10336,6 +10649,7 @@ async function onSubmit(event) {
     else if (kind === "invite-login") await submitInviteLogin(form);
     else if (kind === "invite-register") await submitInviteRegister(form);
     else if (kind === "reset-password") await submitResetPassword(form);
+    else if (kind === "cli-auth-code") await submitCliAuthCode(form);
   } catch (err) {
     showApiError(err);
   } finally {
@@ -10394,6 +10708,14 @@ async function onChange(event) {
     if (!space) return;
     await selectSpace(space);
     await route();
+    return;
+  }
+  if (element.id === "cli-auth-space") {
+    state.cliAuthSpaceID = element.value;
+    const spaces = (state.cliAuth && state.cliAuth.spaces) || [];
+    const selected = spaces.find((space) => space.id === element.value);
+    const slot = $("#cli-auth-scopes");
+    if (selected && slot) slot.innerHTML = renderCliAuthScopes(selected.scopes);
     return;
   }
   if (element.matches("[data-member-role]")) {
