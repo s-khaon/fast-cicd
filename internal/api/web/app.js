@@ -387,7 +387,7 @@ async function api(path, options = {}) {
   if (text) {
     try { data = JSON.parse(text); } catch { data = { raw: text }; }
   }
-  if (res.status === 401 && !options.silentAuth) {
+  if (res.status === 401 && !options.silentAuth && !(data && data.error && data.error.code === "INVALID_CREDENTIALS")) {
     showLogin();
     throw new Error("登录已过期，请重新登录");
   }
@@ -6357,7 +6357,7 @@ function renderCliAccess() {
   const canRead = can("agent_token.read");
   const canManage = can("agent_token.manage");
   const serverUrl = location.origin;
-  const version = state.serverVersion || "0.1.53";
+  const version = state.serverVersion || "0.1.54";
   const installScript = cliInstallScript(version);
   const prompt = cliAgentPrompt(serverUrl, version);
 
