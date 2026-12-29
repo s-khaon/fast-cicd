@@ -6494,7 +6494,7 @@ function renderCliAccess() {
   const canRead = can("agent_token.read");
   const canManage = can("agent_token.manage");
   const serverUrl = location.origin;
-  const version = state.serverVersion || "0.1.61";
+  const version = state.serverVersion || "0.1.62";
   const installCommand = cliInstallCommand(serverUrl);
   const docsUrl = `${serverUrl}/cli.md`;
   const prompt = cliAgentPrompt(serverUrl);

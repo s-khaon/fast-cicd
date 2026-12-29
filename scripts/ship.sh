@@ -6,8 +6,9 @@
 #   3. 通过平台 Build API 触发自身构建：Dockerfile -> 控制面仓库，Dockerfile.runner -> -runner 仓库
 #      并推送自定义 tag（默认 vX.Y.Z）到项目的 registry 凭证对应仓库（CCR）
 #   4. 轮询构建直到 SUCCEEDED，校验两个 artifact 的 registry/repository/tag/digest
-#   5. helm upgrade --atomic --wait --reuse-values 更新控制面与 Runner，并校验健康与版本
-#   6. 成功后创建并推送 vX.Y.Z tag（v* tag 不再触发 GitHub 重型发布）
+#   5. 将在线 Runner 标记 draining 并等待活跃构建结束，避免滚动重启把构建标记为 CANCELED
+#   6. helm upgrade --atomic --wait --reuse-values 更新控制面与 Runner，并校验健康与版本
+#   7. 成功后创建并推送 vX.Y.Z tag（v* tag 不再触发 GitHub 重型发布）
 # 完整多架构（amd64+arm64）、GHCR、Goreleaser 二进制/校验和/SBOM、OCI chart 与 GitHub Release
 # 使用手动兜底：gh workflow run release.yml -f tag=vX.Y.Z
 #
@@ -50,14 +51,17 @@ SOURCE_REF="${SHIP_SOURCE_REF:-main}"
 BUILD_TIMEOUT_SECONDS="${SHIP_BUILD_TIMEOUT:-1800}"
 POLL_INTERVAL="${SHIP_POLL_INTERVAL:-5}"
 EXPECT_RUNNER="${SHIP_EXPECT_RUNNER:-1}"
+DRAIN_TIMEOUT_SECONDS="${SHIP_DRAIN_TIMEOUT_SECONDS:-1800}"
 LOCK_DIR="${SHIP_LOCK_DIR:-${TMPDIR:-/tmp}/fast-cicd-ship.lock}"
 
 SKIP_CHECKS=0
 SKIP_DEPLOY=0
+SKIP_DRAIN=0
 PUSH_TAG=1
 ALLOW_DIRTY=0
 DRY_RUN=0
 LOCK_HELD=0
+DRAINED_RUNNER_IDS=""
 TMP_DIR=""
 COOKIE_JAR=""
 PORT_FORWARD_PID=""
@@ -74,13 +78,14 @@ usage() {
   cat <<'EOF'
 用法: bash scripts/ship.sh [选项]
 
-使用部署在 K3s 的 fast-cicd 服务构建自身镜像并发布当前 VERSION（例如 0.1.61 -> tag v0.1.61）：
+使用部署在 K3s 的 fast-cicd 服务构建自身镜像并发布当前 VERSION（例如 0.1.62 -> tag v0.1.62）：
   release-check -> 平台 Build API 触发自身多 Dockerfile 构建 -> 校验 artifact
-  -> Helm 原子升级 -> 健康校验 -> 推送 tag
+  -> Runner 排空并等待活跃构建结束 -> Helm 原子升级 -> 健康校验 -> 推送 tag
 
 选项:
   --skip-checks      跳过 scripts/release-check.sh（默认执行完整发布前检查）
   --skip-deploy      只触发构建并校验产物，不执行 Helm 升级/健康检查
+  --no-drain         升级前不排空 Runner、不等待活跃构建（紧急升级用）
   --no-tag           成功后不创建/推送 git tag
   --allow-dirty      允许工作区有未提交改动（仅调试；平台从远端 ref 构建，未提交改动不会进入镜像）
   --ref=REF          平台构建的远端 ref，默认 main（需已推送到 origin 且指向当前 HEAD）
@@ -107,6 +112,7 @@ usage() {
   SHIP_SOURCE_REF                   平台构建的远端 ref，默认 main
   SHIP_BUILD_TIMEOUT                平台构建 timeout_seconds，默认 1800
   SHIP_EXPECT_RUNNER=1|0            是否要求 Runner Deployment 镜像也升级到目标 tag
+  SHIP_DRAIN_TIMEOUT_SECONDS        升级前等待活跃构建结束的超时秒数，默认 1800
 EOF
 }
 
@@ -130,6 +136,9 @@ run_cmd() {
 }
 
 cleanup() {
+  if [ -n "${DRAINED_RUNNER_IDS}" ]; then
+    undrain_runners_best_effort
+  fi
   if [ -n "${PORT_FORWARD_PID}" ]; then
     kill "${PORT_FORWARD_PID}" 2>/dev/null || true
     wait "${PORT_FORWARD_PID}" 2>/dev/null || true
@@ -147,6 +156,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --skip-checks) SKIP_CHECKS=1 ;;
     --skip-deploy) SKIP_DEPLOY=1 ;;
+    --no-drain) SKIP_DRAIN=1 ;;
     --no-tag) PUSH_TAG=0 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
     --dry-run) DRY_RUN=1 ;;
@@ -163,6 +173,8 @@ done
 [ -n "${VERSION}" ] || die "VERSION 为空"
 printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' \
   || die "VERSION=${VERSION} 不是合法的语义化版本"
+printf '%s' "${DRAIN_TIMEOUT_SECONDS}" | grep -Eq '^[0-9]+$' \
+  || die "SHIP_DRAIN_TIMEOUT_SECONDS=${DRAIN_TIMEOUT_SECONDS} 必须是非负整数秒数"
 [ -n "${SOURCE_REF}" ] || die "构建 ref 不能为空"
 [ -n "${REGISTRY}" ] && [ "${REGISTRY}" != "${IMAGE_REPO}" ] && [ -n "${IMAGE_PATH}" ] \
   || die "SHIP_IMAGE_REPO=${IMAGE_REPO} 需包含 registry 主机与仓库路径（如 ccr.ccs.tencentyun.com/skhaon/fast-cicd）"
@@ -626,6 +638,96 @@ else
   log "平台构建完成：${REGISTRY}/${IMAGE_PATH}:${TAG} 与 ${REGISTRY}/${RUNNER_PATH}:${TAG}"
 fi
 
+undrain_runners_best_effort() {
+  local runner_id
+  while IFS= read -r runner_id; do
+    [ -n "${runner_id}" ] || continue
+    curl -sS --max-time 5 -b "${COOKIE_JAR}" -X PATCH \
+      -H 'Content-Type: application/json' -d '{"draining":false}' \
+      "${FAST_CICD_URL}/api/v1/spaces/${SPACE_ID}/runners/${runner_id}" >/dev/null 2>&1 || true
+  done <<< "${DRAINED_RUNNER_IDS}"
+  DRAINED_RUNNER_IDS=""
+}
+
+runner_rows() {
+  printf '%s' "${API_BODY}" | python3 -c '
+import json, sys
+for item in json.load(sys.stdin).get("items") or []:
+    print("%s\t%s\t%s\t%s" % (
+        item.get("id") or "",
+        "1" if item.get("draining") else "0",
+        item.get("active_build_id") or "",
+        item.get("status") or "",
+    ))
+'
+}
+
+active_runner_builds() {
+  printf '%s' "${API_BODY}" | python3 -c '
+import json, sys
+for item in json.load(sys.stdin).get("items") or []:
+    build_id = item.get("active_build_id") or ""
+    if build_id and item.get("status") == "ONLINE":
+        print("%s=%s" % (item.get("id") or "", build_id))
+'
+}
+
+# drain_runners_for_upgrade 在 Helm 升级前停止 Runner 领取新任务，并等待当前活跃构建结束，
+# 避免滚动重启 Runner 时把用户正在执行的构建标记为 CANCELED。升级后新 Runner Pod 使用新的
+# Runner ID，不会继承 draining；旧 Runner ID 在 cleanup 中兜底恢复。
+drain_runners_for_upgrade() {
+  if [ "${SKIP_DRAIN}" = "1" ]; then
+    warn "已跳过升级前排空 Runner（--no-drain），正在执行的构建可能被中断"
+    return 0
+  fi
+  if [ "${DRY_RUN}" = "1" ]; then
+    log "dry-run: GET /api/v1/spaces/<sid>/runners，标记 Runner draining 并等待 active_build_id 清空（最多 ${DRAIN_TIMEOUT_SECONDS}s）"
+    return 0
+  fi
+
+  log "升级前排空 Runner：停止领取新构建并等待活跃构建结束（最多 ${DRAIN_TIMEOUT_SECONDS}s）"
+  api_request GET "/api/v1/spaces/${SPACE_ID}/runners"
+  local rows runner_id draining active_build_id runner_status
+  rows="$(runner_rows)"
+  if [ -z "${rows}" ]; then
+    warn "未发现已注册 Runner，跳过排空等待"
+    return 0
+  fi
+  while IFS=$'\t' read -r runner_id draining active_build_id runner_status; do
+    [ -n "${runner_id}" ] || continue
+    if [ "${runner_status}" != "ONLINE" ] || [ "${draining}" = "1" ]; then
+      continue
+    fi
+    api_request PATCH "/api/v1/spaces/${SPACE_ID}/runners/${runner_id}" '{"draining":true}'
+    if [ -z "${DRAINED_RUNNER_IDS}" ]; then
+      DRAINED_RUNNER_IDS="${runner_id}"
+    else
+      DRAINED_RUNNER_IDS="${DRAINED_RUNNER_IDS}"$'\n'"${runner_id}"
+    fi
+    log "Runner ${runner_id} 已标记为 draining"
+  done <<< "${rows}"
+
+  local deadline last_summary="" summary
+  deadline=$(( $(date +%s) + DRAIN_TIMEOUT_SECONDS ))
+  while :; do
+    api_request GET "/api/v1/spaces/${SPACE_ID}/runners"
+    summary="$(active_runner_builds | tr '\n' ' ')"
+    summary="${summary% }"
+    if [ -z "${summary}" ]; then
+      log "活跃构建已结束，开始 Helm 升级"
+      return 0
+    fi
+    if [ "${summary}" != "${last_summary}" ]; then
+      log "等待活跃构建结束：${summary}"
+      last_summary="${summary}"
+    fi
+    if [ "$(date +%s)" -ge "${deadline}" ]; then
+      die "等待活跃构建结束超时（${DRAIN_TIMEOUT_SECONDS}s）：${summary}；可稍后重试，或使用 --no-drain 强制升级"
+    fi
+    sleep 3
+  done
+}
+
 deploy_helm() {
   log "Helm 原子升级 ${RELEASE_NAME}（namespace=${NAMESPACE}，timeout=${HELM_TIMEOUT}）"
   run_cmd helm upgrade "${RELEASE_NAME}" "${ROOT_DIR}/deploy/helm/fast-cicd" \
@@ -735,6 +837,7 @@ verify_deploy() {
 }
 
 if [ "${SKIP_DEPLOY}" = "0" ]; then
+  drain_runners_for_upgrade
   deploy_helm
   verify_deploy
 else

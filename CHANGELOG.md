@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+## [0.1.62] - 2026-12-29
+
+### Changed
+
+- `scripts/ship.sh` 在 Helm 升级前将在线 Runner 标记为 draining，并等待活跃构建结束，避免平台自升级滚动重启 Runner 时把用户正在执行的构建标记为 `CANCELED`。
+- 新增 `--no-drain` 与 `SHIP_DRAIN_TIMEOUT_SECONDS`（默认 1800 秒），超时会中止发布并自动恢复 Runner draining 状态。
+
 ## [0.1.61] - 2026-12-29
 
 ### Fixed

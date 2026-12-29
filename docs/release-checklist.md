@@ -1,11 +1,11 @@
 # 发布前检查清单
 
-适用版本：v0.1.61。自动检查：`bash scripts/release-check.sh`；人工检查按下表逐项确认。
+适用版本：v0.1.62。自动检查：`bash scripts/release-check.sh`；人工检查按下表逐项确认。
 
 ## 1. 版本与产物
 
-- [ ] `VERSION`、`Makefile`、`deploy/helm/fast-cicd/Chart.yaml`、`cmd/*/main.go`、`Dockerfile*`、`deploy/kustomize/kustomization.yaml` 均为 `0.1.61`
-- [ ] `CHANGELOG.md` 的 `0.1.61` 段落完整，日期正确
+- [ ] `VERSION`、`Makefile`、`deploy/helm/fast-cicd/Chart.yaml`、`cmd/*/main.go`、`Dockerfile*`、`deploy/kustomize/kustomization.yaml` 均为 `0.1.62`
+- [ ] `CHANGELOG.md` 的 `0.1.62` 段落完整，日期正确
 - [ ] `README.md`、`docs/*.md` 中的版本号、镜像 tag、chart 版本一致
 - [ ] `helm lint`、`helm template`、`kubectl kustomize` 通过
 - [ ] `go test ./...` 与 PostgreSQL 集成测试通过；CI 的 race 任务通过
@@ -51,21 +51,21 @@
 
 ## 6. 供应链与发布流水线
 
-- [ ] 自构建快路径 `bash scripts/ship.sh` 可用：登录部署在 K3s 的 fast-cicd 服务，通过平台 Build API 触发 `Dockerfile` + `Dockerfile.runner` 构建并推送自定义 `vX.Y.Z` tag 到 CCR，校验两个 artifact 的 registry/repository/tag/digest，执行 `helm upgrade --atomic --wait --reuse-values`，校验 Helm 状态、Deployment 镜像、`/healthz`、`/readyz` 与 `/api/v1/version`（version/commit 与 tag 一致）后才推送 `v*` tag
+- [ ] 自构建快路径 `bash scripts/ship.sh` 可用：登录部署在 K3s 的 fast-cicd 服务，通过平台 Build API 触发 `Dockerfile` + `Dockerfile.runner` 构建并推送自定义 `vX.Y.Z` tag 到 CCR，校验两个 artifact 的 registry/repository/tag/digest；升级前将在线 Runner 标记 draining 并等待活跃构建结束（`--no-drain` 可跳过，`SHIP_DRAIN_TIMEOUT_SECONDS` 默认 1800），再执行 `helm upgrade --atomic --wait --reuse-values`，校验 Helm 状态、Deployment 镜像、`/healthz`、`/readyz` 与 `/api/v1/version`（version/commit 与 tag 一致）后才推送 `v*` tag
 - [ ] `scripts/ship.sh --dry-run` 可打印完整计划；构建由 K3s 内 `fast-cicd-runner`（rootless BuildKit + 持久缓存）执行，本机无需 Docker/buildx/buildctl
 - [ ] 平台中存在 `fast-cicd` 项目（源码凭证 `git_read` + CCR `registry_push` 凭证）；首次可用 `FAST_CICD_GITHUB_TOKEN` 自动引导，或手动创建项目后由脚本自动发现
 - [ ] 发布锁（`SHIP_LOCK_DIR`，默认 `${TMPDIR:-/tmp}/fast-cicd-ship.lock`）防止本机并发发布；同一 `vX.Y.Z` 只对应一个 git commit，版本不可变
 - [ ] `v*` tag 不再自动触发 GitHub 重型发布；`.github/workflows/release.yml` 仅 `workflow_dispatch` 手动触发，输入 `tag` 与 `platforms`（默认 `linux/amd64,linux/arm64`）后执行完整兜底
 - [ ] `.goreleaser.yaml` 可生成 linux/darwin/windows × amd64/arm64 二进制、`checksums.txt` 与 SBOM
-- [ ] `.github/workflows/release.yml` 在测试 tag 上手动触发跑通（如 `gh workflow run release.yml -f tag=v0.1.61-rc.1`）
+- [ ] `.github/workflows/release.yml` 在测试 tag 上手动触发跑通（如 `gh workflow run release.yml -f tag=v0.1.62-rc.1`）
 - [ ] `release.yml` 的 `verify` job（gofmt/vet/build/test、gitleaks、helm lint/template、`node --check`、`release-check.sh`）通过，且 `binaries` / `images` / `chart` 均 `needs: verify`
 - [ ] 流水线同时构建 `Dockerfile` 与 `Dockerfile.runner`，Runner 二进制版本随 `VERSION` 注入（无需以旧镜像为基底手工追加层）
-- [ ] Release 附件包含 `checksums.txt`、各平台二进制、`fast-cicd-0.1.61.tgz`
-- [ ] 全量兜底时镜像 `ghcr.io/s-khaon/fast-cicd:v0.1.61` 与 `ghcr.io/s-khaon/fast-cicd-runner:v0.1.61` 为多架构，带 SBOM/Provenance
+- [ ] Release 附件包含 `checksums.txt`、各平台二进制、`fast-cicd-0.1.62.tgz`
+- [ ] 全量兜底时镜像 `ghcr.io/s-khaon/fast-cicd:v0.1.62` 与 `ghcr.io/s-khaon/fast-cicd-runner:v0.1.62` 为多架构，带 SBOM/Provenance
 - [ ] 同版本镜像仍推送到腾讯云 CCR（`IMAGE_REPO` / `RUNNER_IMAGE_REPO`），自建仓库覆盖方式未被移除
 - [ ] Helm chart 推送 `oci://ghcr.io/s-khaon/charts/fast-cicd`（即 `oci://ghcr.io/<owner>/charts/fast-cicd`，`<owner>` 为 `s-khaon`）
 - [ ] **首次发布后**在 GitHub Packages / 组织设置把 `fast-cicd`、`fast-cicd-runner`、`charts` 三个 package 设为 **public**
-- [ ] 匿名拉取验证（不登录 ghcr.io）：`helm pull oci://ghcr.io/s-khaon/charts/fast-cicd --version 0.1.61 -d /tmp` 成功；`docker manifest inspect ghcr.io/s-khaon/fast-cicd:v0.1.61` 无需凭证即可读取
+- [ ] 匿名拉取验证（不登录 ghcr.io）：`helm pull oci://ghcr.io/s-khaon/charts/fast-cicd --version 0.1.62 -d /tmp` 成功；`docker manifest inspect ghcr.io/s-khaon/fast-cicd:v0.1.62` 无需凭证即可读取
 - [ ] `sha256sum -c checksums.txt` 校验通过
 - [ ] `scripts/release-check.sh` 通过（含 workflow 静态断言与 gitleaks 仅扫描受跟踪/未忽略文件）
 - [ ] （建议，后续版本）cosign 签名与 attestation
@@ -97,8 +97,8 @@ bash scripts/release-check.sh
 
 # 4. 快速发布（平台账号默认从集群 ConfigMap/Secret 读取 bootstrap 账号，也可显式指定）：
 #    export FAST_CICD_EMAIL='<邮箱>' FAST_CICD_PASSWORD='<密码>'
-# 平台 Build API 触发 Dockerfile + Dockerfile.runner（tags: v0.1.61）-> 校验 artifact
-# -> Helm 原子升级 -> 健康校验 -> 推送 v0.1.61 tag
+# 平台 Build API 触发 Dockerfile + Dockerfile.runner（tags: v0.1.62）-> 校验 artifact
+# -> Helm 原子升级 -> 健康校验 -> 推送 v0.1.62 tag
 bash scripts/ship.sh
 
 # 仅演练/查看计划（不检查、不登录、不构建、不部署、不打 tag）
@@ -115,16 +115,16 @@ bash scripts/ship.sh --dry-run --allow-dirty
 
 ```bash
 # 1. 确保 main 已合并且 tag 已存在并指向发布提交（快路径成功后已自动推送）
-git tag -a v0.1.61 -m "fast-cicd v0.1.61"
-git push origin v0.1.61
+git tag -a v0.1.62 -m "fast-cicd v0.1.62"
+git push origin v0.1.62
 
 # 2. 手动触发完整发布（默认双架构、GHCR+CCR、Goreleaser/SBOM、OCI chart、GitHub Release）
-gh workflow run release.yml -f tag=v0.1.61 -f platforms=linux/amd64,linux/arm64
+gh workflow run release.yml -f tag=v0.1.62 -f platforms=linux/amd64,linux/arm64
 gh run watch
 
 # 3. 检查 draft release 附件与镜像
-gh release view v0.1.61 --json isDraft,assets
-docker buildx imagetools inspect ghcr.io/s-khaon/fast-cicd:v0.1.61
+gh release view v0.1.62 --json isDraft,assets
+docker buildx imagetools inspect ghcr.io/s-khaon/fast-cicd:v0.1.62
 
 # 4. 发布 draft release，更新 CHANGELOG 链接与公告
 ```
@@ -133,7 +133,7 @@ docker buildx imagetools inspect ghcr.io/s-khaon/fast-cicd:v0.1.61
 
 - [ ] 在干净 K3s 上按 README 重新安装一次（使用 OCI chart 与发布镜像）
 - [ ] 验证升级与卸载流程（`docs/quickstart.md`）
-- [ ] 记录已知问题；必要时发布 `0.1.61`
+- [ ] 记录已知问题；必要时发布 `0.1.62`
 - [ ] 观察 issue/security 渠道，按 `SECURITY.md` 响应
 
 ## 待用户提供/确认
