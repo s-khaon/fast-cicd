@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+## [0.1.63] - 2026-12-29
+
+### Fixed
+
+- `scripts/ship.sh` 排空 Runner 时增加最近心跳兜底：刚结束构建导致状态短暂显示 OFFLINE 的 Runner 也会被标记 draining，确保升级前真正等待活跃构建结束。
+
 ## [0.1.62] - 2026-12-29
 
 ### Changed

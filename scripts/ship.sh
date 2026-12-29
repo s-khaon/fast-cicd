@@ -78,7 +78,7 @@ usage() {
   cat <<'EOF'
 用法: bash scripts/ship.sh [选项]
 
-使用部署在 K3s 的 fast-cicd 服务构建自身镜像并发布当前 VERSION（例如 0.1.62 -> tag v0.1.62）：
+使用部署在 K3s 的 fast-cicd 服务构建自身镜像并发布当前 VERSION（例如 0.1.63 -> tag v0.1.63）：
   release-check -> 平台 Build API 触发自身多 Dockerfile 构建 -> 校验 artifact
   -> Runner 排空并等待活跃构建结束 -> Helm 原子升级 -> 健康校验 -> 推送 tag
 
@@ -652,12 +652,27 @@ undrain_runners_best_effort() {
 runner_rows() {
   printf '%s' "${API_BODY}" | python3 -c '
 import json, sys
-for item in json.load(sys.stdin).get("items") or []:
-    print("%s\t%s\t%s\t%s" % (
+from datetime import datetime, timezone
+
+def parse_ts(raw):
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+data = json.load(sys.stdin)
+now = parse_ts(data.get("server_time")) or datetime.now(timezone.utc)
+for item in data.get("items") or []:
+    last_seen = parse_ts(item.get("last_seen_at"))
+    recent = "1" if last_seen and abs((now - last_seen).total_seconds()) <= 600 else "0"
+    print("%s\t%s\t%s\t%s\t%s" % (
         item.get("id") or "",
         "1" if item.get("draining") else "0",
         item.get("active_build_id") or "",
         item.get("status") or "",
+        recent,
     ))
 '
 }
@@ -667,7 +682,7 @@ active_runner_builds() {
 import json, sys
 for item in json.load(sys.stdin).get("items") or []:
     build_id = item.get("active_build_id") or ""
-    if build_id and item.get("status") == "ONLINE":
+    if build_id:
         print("%s=%s" % (item.get("id") or "", build_id))
 '
 }
@@ -687,18 +702,24 @@ drain_runners_for_upgrade() {
 
   log "升级前排空 Runner：停止领取新构建并等待活跃构建结束（最多 ${DRAIN_TIMEOUT_SECONDS}s）"
   api_request GET "/api/v1/spaces/${SPACE_ID}/runners"
-  local rows runner_id draining active_build_id runner_status
+  local rows runner_id draining active_build_id runner_status runner_recent marked=0
   rows="$(runner_rows)"
   if [ -z "${rows}" ]; then
     warn "未发现已注册 Runner，跳过排空等待"
     return 0
   fi
-  while IFS=$'\t' read -r runner_id draining active_build_id runner_status; do
+  while IFS=$'\t' read -r runner_id draining active_build_id runner_status runner_recent; do
     [ -n "${runner_id}" ] || continue
-    if [ "${runner_status}" != "ONLINE" ] || [ "${draining}" = "1" ]; then
+    if [ "${draining}" = "1" ]; then
+      continue
+    fi
+    # status 由最近 30 秒心跳计算；同时保留最近 10 分钟活跃过的 Runner 作为兜底，
+    # 避免刚结束构建、状态短暂变为 OFFLINE 时漏掉排空。
+    if [ "${runner_status}" != "ONLINE" ] && [ "${runner_recent}" != "1" ] && [ -z "${active_build_id}" ]; then
       continue
     fi
     api_request PATCH "/api/v1/spaces/${SPACE_ID}/runners/${runner_id}" '{"draining":true}'
+    marked=$((marked + 1))
     if [ -z "${DRAINED_RUNNER_IDS}" ]; then
       DRAINED_RUNNER_IDS="${runner_id}"
     else
@@ -706,6 +727,9 @@ drain_runners_for_upgrade() {
     fi
     log "Runner ${runner_id} 已标记为 draining"
   done <<< "${rows}"
+  if [ "${marked}" = "0" ]; then
+    warn "没有需要排空的在线 Runner（可能已处于 draining 状态）"
+  fi
 
   local deadline last_summary="" summary
   deadline=$(( $(date +%s) + DRAIN_TIMEOUT_SECONDS ))
