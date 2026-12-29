@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+## [0.1.51] - 2026-12-29
+
+### Fixed
+
+- **Rollout 立即误判超时**：等待 Deployment rollout 时忽略 controller 尚未观测到新 generation 的陈旧 `ProgressDeadlineExceeded` 条件，避免前一次失败部署的残留状态让新部署在数秒内直接失败。
+
 ## [0.1.50] - 2026-12-28
 
 ### Fixed

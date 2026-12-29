@@ -6263,7 +6263,7 @@ function renderCliAccess() {
   const canRead = can("agent_token.read");
   const canManage = can("agent_token.manage");
   const serverUrl = location.origin;
-  const version = state.serverVersion || "0.1.50";
+  const version = state.serverVersion || "0.1.51";
   const installScript = `VERSION="${version}"   # 与当前平台版本一致
 # 需要本机已安装 git、make、Go（Linux / macOS；Windows 建议在 WSL 中执行）
 TMP="$(mktemp -d)"

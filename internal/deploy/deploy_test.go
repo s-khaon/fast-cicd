@@ -136,6 +136,11 @@ func TestInspectDeployment(t *testing.T) {
 	if _, fatal := inspectDeployment(dep); fatal == nil || fatal.Code != ErrRolloutTimeout {
 		t.Fatalf("progress deadline = %v", fatal)
 	}
+	// controller 尚未观测到新 generation 时，上一轮的失败条件应被忽略。
+	dep.Generation = 4
+	if _, fatal := inspectDeployment(dep); fatal != nil {
+		t.Fatalf("stale progress deadline should be ignored: %v", fatal)
+	}
 }
 
 func TestPodFatalError(t *testing.T) {

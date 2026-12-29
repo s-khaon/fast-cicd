@@ -223,7 +223,7 @@ Token 的操作审计复用现有 `/audit-events`，按 `actor_type=agent_token`
     "expires_at": "2027-03-01T00:00:00Z"
   },
   "server": {
-    "version": "v0.1.50",
+    "version": "v0.1.51",
     "api_version": "v1",
     "openapi": "/api/v1/openapi.yaml"
   }
@@ -356,7 +356,7 @@ Token 不允许写入命令行日志或 JSON 输出；CLI 必须把 `Authorizati
   "meta": {
     "request_id": "01J...",
     "server": "https://cicd.petpat.top",
-    "server_version": "v0.1.50"
+    "server_version": "v0.1.51"
   }
 }
 ```
@@ -570,7 +570,7 @@ fast-cicd approval cancel <approval-id> --project <project-id> \
   "meta": {
     "request_id": "01J...",
     "server": "https://cicd.petpat.top",
-    "server_version": "v0.1.50"
+    "server_version": "v0.1.51"
   }
 }
 ```

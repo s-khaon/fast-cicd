@@ -316,7 +316,8 @@ func inspectDeployment(dep *appsv1.Deployment) (RolloutResult, *Error) {
 	}
 	for _, cond := range dep.Status.Conditions {
 		result.Conditions = append(result.Conditions, fmt.Sprintf("%s=%s(%s)", cond.Type, cond.Status, cond.Reason))
-		if cond.Type == appsv1.DeploymentProgressing && cond.Status == corev1.ConditionFalse && cond.Reason == "ProgressDeadlineExceeded" {
+		// 新 spec 刚 apply 时 controller 可能尚未观测到新 generation，旧的失败条件不能立即判死新部署。
+		if dep.Status.ObservedGeneration >= dep.Generation && cond.Type == appsv1.DeploymentProgressing && cond.Status == corev1.ConditionFalse && cond.Reason == "ProgressDeadlineExceeded" {
 			return result, NewError(ErrRolloutTimeout, "Deployment 超过 progressDeadlineSeconds 仍未完成")
 		}
 	}
