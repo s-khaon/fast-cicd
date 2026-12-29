@@ -2,7 +2,7 @@
 openapi: 3.1.0
 info:
   title: fast-cicd Agent API
-  version: v0.1.58
+  version: v0.1.59
   description: |
     fast-cicd P0 Agent API 契约。认证使用 `Authorization: Bearer <fcag_token>`。
     所有写操作支持 `Idempotency-Key`，受保护环境返回 `202 pending_approval`。

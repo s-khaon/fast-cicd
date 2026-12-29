@@ -52,8 +52,128 @@ function truncHtml(value, head = 8, cls = "mono") {
   const full = value == null ? "" : String(value);
   if (!full) return cls ? `<span class="${cls}">—</span>` : "—";
   const shown = shortDigest(full, head);
-  const attr = shown === full ? "" : ` title="${esc(full)}"`;
+  const attr = shown === full ? "" : ` data-full="${esc(full)}"`;
   return cls ? `<span class="${cls}"${attr}>${esc(shown)}</span>` : `<span${attr}>${esc(shown)}</span>`;
+}
+
+let fullTipNode = null;
+let fullTipTimer = 0;
+let fullTipPinned = false;
+
+function initFullTip() {
+  if (fullTipNode) return;
+  const node = document.createElement("div");
+  node.id = "full-tip";
+  node.className = "full-tip";
+  node.hidden = true;
+  node.setAttribute("role", "tooltip");
+  document.body.append(node);
+  fullTipNode = node;
+
+  node.addEventListener("click", (event) => {
+    const button = event.target.closest && event.target.closest(".full-tip-copy");
+    if (!button) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const value = node.dataset.value || "";
+    copyText(value, "完整内容");
+    button.textContent = "已复制";
+    clearTimeout(button._resetTimer);
+    button._resetTimer = setTimeout(() => { button.textContent = "复制"; }, 1200);
+  });
+  node.addEventListener("pointerdown", (event) => {
+    fullTipPinned = true;
+    event.stopPropagation();
+  });
+
+  document.addEventListener("pointerover", (event) => {
+    if (node.contains(event.target)) {
+      clearTimeout(fullTipTimer);
+      return;
+    }
+    const target = event.target.closest && event.target.closest("[data-full]");
+    if (target) showFullTip(target);
+  });
+  document.addEventListener("pointerout", (event) => {
+    const related = event.relatedTarget;
+    if (node.contains(event.target)) {
+      if (related && node.contains(related)) return;
+      scheduleHideFullTip();
+      return;
+    }
+    const target = event.target.closest && event.target.closest("[data-full]");
+    if (!target) return;
+    if (related && (target.contains(related) || node.contains(related))) return;
+    scheduleHideFullTip();
+  });
+  document.addEventListener("focusin", (event) => {
+    if (node.contains(event.target)) return;
+    const target = event.target.closest && event.target.closest("[data-full]");
+    if (target) showFullTip(target);
+  });
+  document.addEventListener("focusout", (event) => {
+    if (node.contains(event.target)) return;
+    const target = event.target.closest && event.target.closest("[data-full]");
+    if (target) scheduleHideFullTip();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") hideFullTip();
+  });
+  document.addEventListener("click", (event) => {
+    if (!node.hidden && !node.contains(event.target)) hideFullTip();
+  });
+  window.addEventListener("scroll", () => hideFullTip(), true);
+  window.addEventListener("resize", () => hideFullTip());
+}
+
+function showFullTip(target) {
+  if (!fullTipNode || !target) return;
+  const value = target.dataset.full || "";
+  if (!value) return;
+  clearTimeout(fullTipTimer);
+  if (fullTipNode.dataset.target === value && !fullTipNode.hidden) return;
+  fullTipPinned = false;
+  fullTipNode.dataset.value = value;
+  fullTipNode.dataset.target = value;
+  const text = document.createElement("div");
+  text.className = "full-tip-text";
+  text.textContent = value;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "btn sm full-tip-copy";
+  button.textContent = "复制";
+  fullTipNode.replaceChildren(text, button);
+  fullTipNode.hidden = false;
+  positionFullTip(target);
+}
+
+function positionFullTip(target) {
+  const tip = fullTipNode;
+  if (!tip || tip.hidden) return;
+  const rect = target.getBoundingClientRect();
+  const tipRect = tip.getBoundingClientRect();
+  const margin = 10;
+  let top = rect.top - tipRect.height - 8;
+  if (top < margin) top = rect.bottom + 8;
+  const maxTop = Math.max(margin, window.innerHeight - tipRect.height - margin);
+  top = Math.min(Math.max(margin, top), maxTop);
+  const left = Math.min(Math.max(margin, rect.left), Math.max(margin, window.innerWidth - tipRect.width - margin));
+  tip.style.left = `${left}px`;
+  tip.style.top = `${top}px`;
+}
+
+function scheduleHideFullTip() {
+  if (fullTipPinned) return;
+  clearTimeout(fullTipTimer);
+  fullTipTimer = setTimeout(hideFullTip, 260);
+}
+
+function hideFullTip() {
+  if (!fullTipNode) return;
+  clearTimeout(fullTipTimer);
+  fullTipPinned = false;
+  fullTipNode.hidden = true;
+  delete fullTipNode.dataset.target;
 }
 
 function statusTone(status) {
@@ -920,7 +1040,8 @@ function setSpaceLabels() {
   for (const [id, label] of [["#side-user", userLabel], ["#side-space", spaceLabel], ["#who", whoLabel]]) {
     const node = $(id);
     node.textContent = label;
-    node.title = label;
+    node.dataset.full = label;
+    node.removeAttribute("title");
   }
 }
 
@@ -931,10 +1052,11 @@ function renderSpaceSelect() {
     const opt = document.createElement("option");
     opt.value = space.id;
     opt.textContent = `${space.name} · ${space.role || "member"}`;
-    opt.title = opt.textContent;
     opt.selected = state.space && state.space.id === space.id;
     select.append(opt);
   }
+  const selected = select.selectedOptions[0];
+  if (selected) select.dataset.full = selected.textContent;
 }
 
 async function loadMe() {
@@ -1179,7 +1301,11 @@ function setCrumbs(route) {
   if (route.name === "settings") parts = ["设置与审计", { members: "成员", roles: "角色", runners: "执行器", cli: "CLI 接入", audit: "审计", notifications: "通知", space: "空间设置", users: "用户", platform: "平台升级", system: "系统配置" }[route.tab] || route.tab];
   $("#crumbs").innerHTML = crumb(parts);
   const current = $("#crumbs .current");
-  if (current) current.title = route.name === "build" || route.name === "deployment" ? route.id : current.textContent;
+  if (current) {
+    current.removeAttribute("title");
+    if (route.name === "build" || route.name === "deployment") current.dataset.full = route.id;
+    else delete current.dataset.full;
+  }
 }
 
 function setActiveNav(route) {
@@ -1742,8 +1868,8 @@ function renderOverview() {
   const buildRows = builds.slice(0, 6).map((build) => {
     const commitLink = sourceCommitLinkHtml(build._project, build._source_connection, build.commit_sha, "cell-title");
     const commitCell = commitLink
-      ? `${commitLink}<div class="cell-sub">${esc(build._project.name)} · <a href="#/builds/${build.id}" title="${esc(build.id)}">${esc(build.id.slice(0, 8))}</a></div>`
-      : `<a class="cell-title" href="#/builds/${build.id}" title="${esc(build.commit_sha || build.id)}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build._project.name)}</div>`;
+      ? `${commitLink}<div class="cell-sub">${esc(build._project.name)} · <a href="#/builds/${build.id}" data-full="${esc(build.id)}">${esc(build.id.slice(0, 8))}</a></div>`
+      : `<a class="cell-title" href="#/builds/${build.id}" data-full="${esc(build.commit_sha || build.id)}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build._project.name)}</div>`;
     return [
       td(commitCell),
       td(badge(build.status)),
@@ -1993,8 +2119,8 @@ function projectOverviewTab(project, detail, builds, deps) {
         : `<span class="hint">—</span>`;
     const commitLink = sourceCommitLinkHtml(project, sc, build.commit_sha, "cell-title");
     const commitCell = commitLink
-      ? `${commitLink}<div class="cell-sub">${esc(build.ref || "—")} · <a href="#/builds/${build.id}" title="${esc(build.id)}">${esc(build.id.slice(0, 8))}</a></div>`
-      : `<a class="cell-title" href="#/builds/${build.id}" title="${esc(build.commit_sha || build.id)}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.ref || "—")}</div>`;
+      ? `${commitLink}<div class="cell-sub">${esc(build.ref || "—")} · <a href="#/builds/${build.id}" data-full="${esc(build.id)}">${esc(build.id.slice(0, 8))}</a></div>`
+      : `<a class="cell-title" href="#/builds/${build.id}" data-full="${esc(build.commit_sha || build.id)}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.ref || "—")}</div>`;
     return [
       td(commitCell),
       td(`${badge(build.status)}<div class="cell-sub">${esc(fmtTime(build.created_at))}</div>`),
@@ -2017,7 +2143,7 @@ function projectOverviewTab(project, detail, builds, deps) {
     return [
       td(`<span class="cell-title mono">${esc(img.repository || "—")}</span><div class="cell-sub">Dockerfile ${esc(img.dockerfile_path || project.dockerfile_path || "—")}</div>`),
       td(truncHtml(img.digest, 22)),
-      td(img.build_id ? `<a href="#/builds/${esc(img.build_id)}" title="${esc(commitFull)}">${esc(commit || img.build_id.slice(0, 8))}</a>` : esc(commit || "—"), "col-optional"),
+      td(img.build_id ? `<a href="#/builds/${esc(img.build_id)}" data-full="${esc(commitFull)}">${esc(commit || img.build_id.slice(0, 8))}</a>` : esc(commit || "—"), "col-optional"),
       td(usedBy.length ? usedBy.map((item) => `<a class="badge ok" href="#/deployments/${item.current.id}">${esc(item.env)} · rev ${item.current.revision}</a>`).join(" ") : `<span class="hint">未被当前部署使用</span>`, "col-optional"),
       td(esc(fmtTime(img.build_created_at || img.created_at)), "col-optional"),
       td(`<div class="actions">${imageDeployReady ? `<a class="btn sm primary" href="#/deploy?project=${project.id}&build=${img.build_id}&artifact=${img.id}">部署此镜像</a>` : `<button class="btn sm" type="button" disabled title="${esc(imageDeployHint)}">部署此镜像</button>`}</div>`, "right"),
@@ -2125,7 +2251,7 @@ function deploymentBuildText(dep) {
     const fullCommit = deploymentBuildCommit(dep) || "";
     const source = dep.promoted_from ? "晋级" : dep.rollback_of ? "回滚" : dep.trigger_build_id ? "自动发布" : "手动部署";
     const title = [fullCommit ? `commit ${fullCommit}` : "", `build ${buildId}`].filter(Boolean).join(" · ");
-    return `<a href="#/builds/${esc(buildId)}" title="${esc(title)}"><span class="mono">构建 ${esc(label)}</span></a>${dep.build_ref ? ` <span class="cell-sub">${esc(dep.build_ref)}</span>` : ""} <span class="cell-sub">· ${source}</span>`;
+    return `<a href="#/builds/${esc(buildId)}" data-full="${esc(title)}"><span class="mono">构建 ${esc(label)}</span></a>${dep.build_ref ? ` <span class="cell-sub">${esc(dep.build_ref)}</span>` : ""} <span class="cell-sub">· ${source}</span>`;
   }
   if (dep.promoted_from) return `<span class="hint">晋级部署（未关联到构建）</span>`;
   if (dep.rollback_of) return `<span class="hint">回滚部署（未关联到构建）</span>`;
@@ -2604,7 +2730,7 @@ function projectBuildsTab(projectId, builds, project, detail) {
     const commitLink = sourceCommitLinkHtml(project, detail && detail.source_connection, build.commit_sha, "cell-title");
     const commitCell = commitLink
       ? `${commitLink}<div class="cell-sub"><a href="#/builds/${build.id}">${esc(build.id)}</a></div>`
-      : `<a class="cell-title" href="#/builds/${build.id}" title="${esc(build.commit_sha || build.id)}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.id)}</div>`;
+      : `<a class="cell-title" href="#/builds/${build.id}" data-full="${esc(build.commit_sha || build.id)}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.id)}</div>`;
     return [
       td(commitCell),
       td(esc(build.ref || "—"), "mono"),
@@ -2745,11 +2871,11 @@ function projectPreviewsCard(projectId) {
     const open = !["CLOSED", "EXPIRED"].includes(item.status);
     const provider = item.provider === "github" ? "PR" : "MR";
     const branch = item.source_branch ? `${item.source_branch}${item.target_branch ? ` → ${item.target_branch}` : ""}` : (item.commit_sha ? item.commit_sha.slice(0, 8) : "—");
-    const build = item.build_id ? `<a class="mono" href="#/builds/${esc(item.build_id)}" title="${esc(item.build_id)}">${esc(String(item.build_id).slice(0, 8))}</a>` : "—";
-    const deployment = item.deployment_id ? `<a class="mono" href="#/deployments/${esc(item.deployment_id)}" title="${esc(item.deployment_id)}">${esc(String(item.deployment_id).slice(0, 8))}</a>` : "—";
+    const build = item.build_id ? `<a class="mono" href="#/builds/${esc(item.build_id)}" data-full="${esc(item.build_id)}">${esc(String(item.build_id).slice(0, 8))}</a>` : "—";
+    const deployment = item.deployment_id ? `<a class="mono" href="#/deployments/${esc(item.deployment_id)}" data-full="${esc(item.deployment_id)}">${esc(String(item.deployment_id).slice(0, 8))}</a>` : "—";
     const url = item.url ? `<a class="mono" href="${esc(item.url)}" target="_blank" rel="noreferrer">${esc(item.host || item.url)}</a>` : (item.host ? `<span class="mono">${esc(item.host)}</span>` : "—");
     const gate = gateEnabled
-      ? td(item.gate_status ? `<span class="badge ${gateTones[item.gate_status] || "muted"}">${esc(gateLabels[item.gate_status] || item.gate_status)}</span><div class="cell-sub">审批 ${esc(String(item.gate_approvals || 0))}/${esc(String(item.gate_required || 0))}</div>${item.gate_detail ? `<div class="cell-sub" title="${esc(item.gate_detail)}">${esc(shortDigest(item.gate_detail, 34))}</div>` : ""}` : `<span class="badge muted">未评估</span>`, "col-optional")
+      ? td(item.gate_status ? `<span class="badge ${gateTones[item.gate_status] || "muted"}">${esc(gateLabels[item.gate_status] || item.gate_status)}</span><div class="cell-sub">审批 ${esc(String(item.gate_approvals || 0))}/${esc(String(item.gate_required || 0))}</div>${item.gate_detail ? `<div class="cell-sub" data-full="${esc(item.gate_detail)}">${esc(shortDigest(item.gate_detail, 34))}</div>` : ""}` : `<span class="badge muted">未评估</span>`, "col-optional")
       : null;
     const actions = [];
     if (open && editable) {
@@ -2759,8 +2885,8 @@ function projectPreviewsCard(projectId) {
     }
     const cells = [
       td(`<span class="cell-title">${esc(provider)} #${esc(String(item.pr_number))}</span><div class="cell-sub">${esc(item.provider === "github" ? "GitHub" : "GitLab")}</div>`),
-      td(`${esc(item.title || "—")}<div class="cell-sub">${esc(branch)}${item.commit_sha ? ` · <span class="mono" title="${esc(item.commit_sha)}">${esc(item.commit_sha.slice(0, 8))}</span>` : ""}</div>`),
-      td(`${previewBadge(item.status)}${item.error_code ? `<div class="cell-sub mono">${esc(item.error_code)}</div>` : ""}${item.error_detail ? `<div class="cell-sub" title="${esc(item.error_detail)}">${esc(shortDigest(item.error_detail, 40))}</div>` : ""}`),
+      td(`${esc(item.title || "—")}<div class="cell-sub">${esc(branch)}${item.commit_sha ? ` · <span class="mono" data-full="${esc(item.commit_sha)}">${esc(item.commit_sha.slice(0, 8))}</span>` : ""}</div>`),
+      td(`${previewBadge(item.status)}${item.error_code ? `<div class="cell-sub mono">${esc(item.error_code)}</div>` : ""}${item.error_detail ? `<div class="cell-sub" data-full="${esc(item.error_detail)}">${esc(shortDigest(item.error_detail, 40))}</div>` : ""}`),
       td(build),
       td(deployment, "col-optional"),
     ];
@@ -2863,9 +2989,9 @@ function projectApprovalsCard(projectId) {
     const progress = `同意 ${approves}/${item.required_approvals || 1}${rejects ? ` · 拒绝 ${rejects}` : ""}`;
     const voteNames = votes.map((vote) => `${vote.approver_display_name || vote.approver_email || String(vote.user_id).slice(0, 8)}:${vote.decision === "APPROVE" ? "同意" : "拒绝"}`).join(" · ");
     const source = item.source_deployment_id
-      ? `${esc(item.from_environment || "上一环境")} → <a class="mono" href="#/deployments/${esc(item.source_deployment_id)}" title="${esc(item.source_deployment_id)}">${esc(String(item.source_deployment_id).slice(0, 8))}</a>`
+      ? `${esc(item.from_environment || "上一环境")} → <a class="mono" href="#/deployments/${esc(item.source_deployment_id)}" data-full="${esc(item.source_deployment_id)}">${esc(String(item.source_deployment_id).slice(0, 8))}</a>`
       : "直接部署";
-    const requester = item.requested_by ? `<span class="mono" title="${esc(item.requested_by)}">${esc(String(item.requested_by).slice(0, 8))}</span>` : "系统 / 自动晋级";
+    const requester = item.requested_by ? `<span class="mono" data-full="${esc(item.requested_by)}">${esc(String(item.requested_by).slice(0, 8))}</span>` : "系统 / 自动晋级";
     let actions = "";
     if (item.status === "PENDING") {
       if (canApprove && !self) {
@@ -2879,7 +3005,7 @@ function projectApprovalsCard(projectId) {
     } else if (item.status === "APPROVED") {
       if (item.deployment_id) actions += `<a class="btn sm" href="#/deployments/${esc(item.deployment_id)}">查看部署</a>`;
       else if (canConfirm) actions += `<button class="btn sm primary" type="button" data-action="approval-execute" data-id="${item.id}" data-project="${projectId}">重试执行</button>`;
-      if (item.execution_error) actions += `<div class="hint" title="${esc(item.execution_error)}">执行失败：${esc(shortDigest(item.execution_error, 40))}</div>`;
+      if (item.execution_error) actions += `<div class="hint" data-full="${esc(item.execution_error)}">执行失败：${esc(shortDigest(item.execution_error, 40))}</div>`;
     }
     return [
       td(`${approvalBadge(item.status)}${item.decision_note ? `<div class="cell-sub">${esc(item.decision_note)}</div>` : ""}`),
@@ -2915,7 +3041,7 @@ function projectDepsTab(projectId, deps) {
   });
   const { rows, total, ls: current } = paginate(filtered, key);
   const body = rows.map((dep) => [
-    td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a>${currentIds.has(dep.id) ? ` <span class="badge ok">当前生效</span>` : ""}<div class="cell-sub mono" title="${esc(dep.id)}">${esc(dep.id.slice(0, 8))}</div>`),
+    td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a>${currentIds.has(dep.id) ? ` <span class="badge ok">当前生效</span>` : ""}<div class="cell-sub mono" data-full="${esc(dep.id)}">${esc(dep.id.slice(0, 8))}</div>`),
     td(badge(dep.status)),
     td(`<span class="cell-title">${esc(envName(dep))}</span><div class="cell-sub mono">${esc(dep.namespace || "—")}</div>`),
     td(deploymentBuildText(dep)),
@@ -3647,7 +3773,7 @@ function projectWebhookCard(project) {
     ? `在仓库 <b>Settings → Webhooks → Add webhook</b>：Payload URL 填上方地址，Content type 选 <span class="mono">application/json</span>，Secret 填 Webhook 密钥，事件选择 <b>Just the push event</b>；启用 PR 预览时额外勾选 <b>Pull requests</b>。`
     : `在项目 <b>Settings → Webhooks → Add new webhook</b>：URL 填上方地址，Secret token 填 Webhook 密钥，勾选 <b>Push events</b>（tag 事件可一并勾选 <b>Tag push events</b>）；启用 MR 预览时额外勾选 <b>Merge request events</b>。`;
   const lastRun = info.last_build_id
-    ? `<a href="#/builds/${esc(info.last_build_id)}" title="${esc(info.last_build_id)}">构建 ${esc(String(info.last_build_id).slice(0, 8))}</a>${info.last_triggered_at ? ` · ${esc(fmtTime(info.last_triggered_at))}` : ""}`
+    ? `<a href="#/builds/${esc(info.last_build_id)}" data-full="${esc(info.last_build_id)}">构建 ${esc(String(info.last_build_id).slice(0, 8))}</a>${info.last_triggered_at ? ` · ${esc(fmtTime(info.last_triggered_at))}` : ""}`
     : "尚未触发";
   return `<div class="card">
       <div class="card-head"><div><div class="card-title">Webhook 自动构建</div><div class="card-sub">代码 push / tag 事件自动触发构建；构建成功后可按「发布自动化」继续自动发布</div></div><div class="right">${statusBadge} ${secretBadge}</div></div>
@@ -3729,8 +3855,8 @@ function renderBuilds() {
       : "";
     const commitLink = sourceCommitLinkHtml(build._project, build._source_connection, build.commit_sha, "cell-title");
     const commitCell = commitLink
-      ? `${commitLink}<div class="cell-sub mono"><a href="#/builds/${build.id}" title="${esc(build.id)}">${esc(build.id.slice(0, 8))}</a></div>`
-      : `<a class="cell-title" href="#/builds/${build.id}" title="${esc(build.commit_sha || build.id)}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub mono" title="${esc(build.id)}">${esc(build.id.slice(0, 8))}</div>`;
+      ? `${commitLink}<div class="cell-sub mono"><a href="#/builds/${build.id}" data-full="${esc(build.id)}">${esc(build.id.slice(0, 8))}</a></div>`
+      : `<a class="cell-title" href="#/builds/${build.id}" data-full="${esc(build.commit_sha || build.id)}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub mono" data-full="${esc(build.id)}">${esc(build.id.slice(0, 8))}</div>`;
     return [
       td(commitCell),
       td(`<a href="#/projects/${build._project.id}/builds">${esc(build._project.name)}</a>`, "col-optional"),
@@ -3804,7 +3930,7 @@ function renderBuild(route) {
     td(esc(artifact.registry || "—"), "col-optional"),
     td(`<span class="mono">${esc(artifact.repository || "—")}</span>`, "col-optional"),
     td(esc(artifact.dockerfile_path || "—"), "col-optional"),
-    td(`<span title="${esc((artifact.tags || []).join(", ") || artifact.tag || "")}">${esc((artifact.tags || []).join(", ") || artifact.tag || "—")}</span>`, "col-optional"),
+    td(`<span data-full="${esc((artifact.tags || []).join(", ") || artifact.tag || "")}">${esc((artifact.tags || []).join(", ") || artifact.tag || "—")}</span>`, "col-optional"),
     td(esc(fmtBytes(artifact.size)), "col-optional"),
     td(chainBadge(artifact)),
   ]);
@@ -3821,7 +3947,7 @@ function renderBuild(route) {
     td(esc(item.to_state || "—")),
     td(esc(fmtTime(item.created_at)), "col-optional"),
   ]);
-  return `${pageHead(`构建 <span title="${esc(build.id)}">${esc(build.id.slice(0, 8))}</span>`, `${esc(project ? project.name : "—")} · ${commitHeader}`, `
+  return `${pageHead(`构建 <span data-full="${esc(build.id)}">${esc(build.id.slice(0, 8))}</span>`, `${esc(project ? project.name : "—")} · ${commitHeader}`, `
       <span id="build-live" class="badge ${statusTone(build.status)}">${esc(build.status)}${build.error_code ? ` · ${esc(build.error_code)}` : ""}</span>
       <button class="btn" type="button" data-action="refresh">刷新</button>
       ${active ? `<button class="btn danger" type="button" data-action="cancel-build" data-id="${build.id}" ${disabledAttr(can("build.cancel"), "build.cancel")}>取消构建</button>` : ""}
@@ -4115,8 +4241,8 @@ function renderDeployment(route) {
             <div class="meta-item"><div class="m-label">结束</div><div class="m-value">${esc(fmtTime(dep.finished_at))}</div></div>
             <div class="meta-item"><div class="m-label">耗时</div><div class="m-value">${esc(fmtDuration(dep.started_at, dep.finished_at))}</div></div>
             <div class="meta-item"><div class="m-label">回滚自</div><div class="m-value">${esc(dep.rollback_of || "—")}</div></div>
-            <div class="meta-item"><div class="m-label">晋级自</div><div class="m-value">${dep.promoted_from ? `<a class="mono" href="#/deployments/${esc(dep.promoted_from)}" title="${esc(dep.promoted_from)}">${esc(dep.promoted_from.slice(0, 8))}</a>` : "—"}</div></div>
-            <div class="meta-item"><div class="m-label">触发方式</div><div class="m-value">${dep.trigger_build_id ? `构建成功后自动发布 · <a class="mono" href="#/builds/${dep.trigger_build_id}" title="${esc(dep.trigger_build_id)}">${esc(dep.trigger_build_id.slice(0, 8))}</a>` : "手动部署"}</div></div>
+            <div class="meta-item"><div class="m-label">晋级自</div><div class="m-value">${dep.promoted_from ? `<a class="mono" href="#/deployments/${esc(dep.promoted_from)}" data-full="${esc(dep.promoted_from)}">${esc(dep.promoted_from.slice(0, 8))}</a>` : "—"}</div></div>
+            <div class="meta-item"><div class="m-label">触发方式</div><div class="m-value">${dep.trigger_build_id ? `构建成功后自动发布 · <a class="mono" href="#/builds/${dep.trigger_build_id}" data-full="${esc(dep.trigger_build_id)}">${esc(dep.trigger_build_id.slice(0, 8))}</a>` : "手动部署"}</div></div>
           </div>
         </div>
       </div>
@@ -4357,7 +4483,7 @@ function wizardStepBasic(wizard, project, builds) {
   const spec = wizard.raw;
   const projectOptions = state.projects.map((item) => `<option value="${item.id}" ${item.id === wizard.projectId ? "selected" : ""}>${esc(item.name)} · ${esc(item.status)}</option>`).join("");
   const buildOptions = builds.length
-    ? builds.map((build) => `<option value="${build.id}" title="${esc(build.commit_sha || build.id)}" ${build.id === wizard.buildId ? "selected" : ""}>${esc((build.commit_sha || build.id).slice(0, 8))} · ${esc(build.ref || "—")} · ${esc(fmtTime(build.created_at))}</option>`).join("")
+    ? builds.map((build) => `<option value="${build.id}" data-full="${esc(build.commit_sha || build.id)}" ${build.id === wizard.buildId ? "selected" : ""}>${esc((build.commit_sha || build.id).slice(0, 8))} · ${esc(build.ref || "—")} · ${esc(fmtTime(build.created_at))}</option>`).join("")
     : `<option value="">暂无成功构建</option>`;
   const images = projectImagesOf(wizard.projectId);
   const buildVersions = new Map(builds.map((build) => [build.id, pickVersionArg(parseBuildArgsObject(build.build_args)).version]));
@@ -4404,7 +4530,7 @@ function wizardStepBasic(wizard, project, builds) {
       </div>
       <div class="wz-actions">
         <button class="btn primary" type="button" data-action="wizard-generate" ${generateReason ? `disabled title="${esc(generateReason)}"` : ""}>生成 AppSpec</button>
-        ${wizard.artifact && wizard.artifact.digest ? `<span class="hint mono" title="${esc(wizard.artifact.digest)}">digest ${esc(shortDigest(wizard.artifact.digest, 24))}</span>` : `<span class="hint">会重新读取只读快照并抽取证据</span>`}
+        ${wizard.artifact && wizard.artifact.digest ? `<span class="hint mono" data-full="${esc(wizard.artifact.digest)}">digest ${esc(shortDigest(wizard.artifact.digest, 24))}</span>` : `<span class="hint">会重新读取只读快照并抽取证据</span>`}
       </div>
       ${generateReason ? `<p class="preflight-reason" role="note">生成 AppSpec 暂不可用：${esc(generateReason)}${project && !wizard.buildId ? ` <a class="help-inline-link" href="#/projects/${project.id}/builds">去项目构建页触发构建</a>` : ""}</p>` : ""}
     </div>
@@ -4989,7 +5115,7 @@ function wizardStepConfirm(wizard) {  const spec = wizard.raw;
   const namespace = (wizard.plan && wizard.plan.namespace) || (target && target.namespace) || "未绑定 target";
   const host = (wizard.plan && wizard.plan.ingress_host) || (ingress.enabled ? ingress.host : "");
   const digest = (spec.image && spec.image.digest) || "—";
-  const oneLine = `把 ${truncHtml(digest, 26)}（构建 #<span title="${esc(String(wizard.buildId || ""))}">${esc(String(wizard.buildId || "").slice(0, 8))}</span>）部署到 ${esc(namespace)}。${host ? `对外地址 ${esc(host)}，` : ""}首次部署为 revision 1。`;
+  const oneLine = `把 ${truncHtml(digest, 26)}（构建 #<span data-full="${esc(String(wizard.buildId || ""))}">${esc(String(wizard.buildId || "").slice(0, 8))}</span>）部署到 ${esc(namespace)}。${host ? `对外地址 ${esc(host)}，` : ""}首次部署为 revision 1。`;
   return `<div class="stack">
     ${lowFields.length ? `<div class="notice warn low-confidence">${lowFields.length} 个字段置信度较低：${lowFields.slice(0, 4).map((path) => `${esc(path)}（${Math.round((fields[path].confidence || 0) * 100)}%）`).join("、")}。<button class="help-inline-link" type="button" data-action="wizard-accept-recs">使用全部推荐值</button></div>` : ""}
     <div class="wizard-body">
@@ -5245,7 +5371,7 @@ function renderCredentials() {
     const testTip = revoked ? revokedTip : !testableType ? "该类凭证在连接向导或项目校验中测试" : privateCred ? permissionTip("credential.test_own", "private 仅创建者可测试") : permissionTip("credential.test_shared", "shared 由具备 shared 权限的角色测试");
     const uses = cred.usage_count || 0;
     return [
-      td(`<span class="cell-title">${esc(credentialProviderLabel(cred))}</span>${revoked ? ` <span class="badge err">已撤销</span>` : ""}<div class="cell-sub mono" title="${esc(cred.id)}">${esc(cred.id.slice(0, 8))}</div>`),
+      td(`<span class="cell-title">${esc(credentialProviderLabel(cred))}</span>${revoked ? ` <span class="badge err">已撤销</span>` : ""}<div class="cell-sub mono" data-full="${esc(cred.id)}">${esc(cred.id.slice(0, 8))}</div>`),
       td(esc(privateCred ? "仅本人" : "空间共享") + (privateCred && !own ? `<div class="cell-sub">他人 private（不可操作）</div>` : ""), "col-optional"),
       td(esc((cred.allowed_uses || []).join(", ") || "—") + (uses ? `<div class="cell-sub"><span class="badge ${uses ? "warn" : "muted"}">引用 ${uses} 处</span></div>` : `<div class="cell-sub">未被引用</div>`), "col-optional"),
       td(truncHtml(cred.fingerprint, 22), "col-optional"),
@@ -5524,7 +5650,7 @@ function renderTargets() {
       ? `<div class="cell-sub">当前实际连接：<span class="mono">${esc(target.effective_api_server)}</span></div>`
       : "";
     return [
-      td(`<span class="cell-title">${esc(target.name)}</span><div class="cell-sub mono" title="${esc(target.id)}">${esc(target.id.slice(0, 8))}</div>`),
+      td(`<span class="cell-title">${esc(target.name)}</span><div class="cell-sub mono" data-full="${esc(target.id)}">${esc(target.id.slice(0, 8))}</div>`),
       td(esc(target.namespace || "—")),
       td(credCell, "col-optional"),
       td(`<span class="hint">${esc(quotaBriefText)}</span>`, "col-optional"),
@@ -6180,7 +6306,7 @@ function renderRunners() {
       td(esc(runner.version || "—"), "col-optional"),
       td(esc(runner.hostname || "—"), "col-optional"),
       td(esc(fmtTime(runner.last_seen_at)), "col-optional"),
-      td(runner.active_build_id ? `<a href="#/builds/${esc(runner.active_build_id)}" title="${esc(runner.active_build_id)}">${esc(String(runner.active_build_id).slice(0, 8))}</a>` : "—", "col-optional"),
+      td(runner.active_build_id ? `<a href="#/builds/${esc(runner.active_build_id)}" data-full="${esc(runner.active_build_id)}">${esc(String(runner.active_build_id).slice(0, 8))}</a>` : "—", "col-optional"),
       td(`<div class="actions">${tokenActions}<button class="btn sm" type="button" data-action="runner-drain-toggle" data-id="${esc(runner.id)}" data-draining="${runner.draining ? "1" : "0"}" ${disabledAttr(manage, "runner.manage")}>${runner.draining ? "恢复领取" : "排空"}</button></div>`, "right"),
     ];
   });
@@ -6349,7 +6475,7 @@ function renderCliAccess() {
   const canRead = can("agent_token.read");
   const canManage = can("agent_token.manage");
   const serverUrl = location.origin;
-  const version = state.serverVersion || "0.1.58";
+  const version = state.serverVersion || "0.1.59";
   const installCommand = cliInstallCommand(serverUrl);
   const docsUrl = `${serverUrl}/cli.md`;
   const prompt = cliAgentPrompt(serverUrl);
@@ -7012,7 +7138,7 @@ function renderAdminUsers() {
       : `<button class="btn sm" type="button" data-action="admin-reset-password" data-id="${esc(user.id)}">重置密码</button>
          <button class="btn sm ${nextStatus === "DISABLED" ? "danger" : ""}" type="button" data-action="admin-toggle-status" data-id="${esc(user.id)}" data-status="${nextStatus}">${nextStatus === "DISABLED" ? "禁用" : "启用"}</button>`;
     return [
-      td(`<span class="cell-title">${esc(user.display_name || user.email)}</span>${self ? ` <span class="badge outline">当前</span>` : ""}<div class="cell-sub">${esc(user.email)} · <span class="mono" title="${esc(user.id)}">${esc(String(user.id).slice(0, 8))}</span></div>`),
+      td(`<span class="cell-title">${esc(user.display_name || user.email)}</span>${self ? ` <span class="badge outline">当前</span>` : ""}<div class="cell-sub">${esc(user.email)} · <span class="mono" data-full="${esc(user.id)}">${esc(String(user.id).slice(0, 8))}</span></div>`),
       td(badge(user.status)),
       td(user.is_platform_admin ? `<span class="badge ai">平台管理员</span>` : `<span class="hint">—</span>`),
       td(esc(fmtTime(user.created_at)), "col-optional"),
@@ -7816,7 +7942,7 @@ function openCredentialWizard(provider = "github", generated = null) {
         `只勾选读权限，不要勾 write access；仓库地址使用 <code>git@host:group/repo.git</code> 或 <code>ssh://git@host:2222/group/repo.git</code>。`,
         `粘贴 known_hosts（或 <code>ssh-keyscan host</code> 的输出）后测试连接；失败按错误码处理，不无限重试。`,
       ])}
-      ${saved ? `<div class="test-result ok"><b>已生成只读密钥</b><div class="mono mono-wrap">${esc(saved.public_key)}</div><div class="secret-note">指纹 ${esc(saved.fingerprint)} · 凭证 <span title="${esc(saved.credential_id)}">${esc(saved.credential_id.slice(0, 8))}</span>；私钥已加密保存，不会再次显示。</div></div>` : ""}
+      ${saved ? `<div class="test-result ok"><b>已生成只读密钥</b><div class="mono mono-wrap">${esc(saved.public_key)}</div><div class="secret-note">指纹 ${esc(saved.fingerprint)} · 凭证 <span data-full="${esc(saved.credential_id)}">${esc(saved.credential_id.slice(0, 8))}</span>；私钥已加密保存，不会再次显示。</div></div>` : ""}
       <form id="cred-wizard-form" data-form="credential" data-provider="ssh" class="stack-form">
         <input type="hidden" name="credential_id" value="${saved ? esc(saved.credential_id) : ""}">
         <div class="form-grid">
@@ -10098,7 +10224,7 @@ async function previewRetry(id) {
     const data = await api(`/deployments/${id}/retry`, { method: "POST", body: { apply: false } });
     openModal("重试部署", `
       <p>沿用该部署的同一 spec 重新生成 plan（不修改 spec、不新增 spec revision）：</p>
-      <p class="mono" title="${esc(data.plan.plan_hash || "")}">plan ${esc(shortDigest(data.plan.plan_hash, 20))}</p>
+      <p class="mono" data-full="${esc(data.plan.plan_hash || "")}">plan ${esc(shortDigest(data.plan.plan_hash, 20))}</p>
 
       ${data.approval_required
         ? notice("warn", `目标环境开启了审批保护：需要 <b>${esc(String(data.required_approvals || 1))}</b> 位不同审批人同意；确认后只提交审批，审批通过后才会部署。`)
@@ -11286,6 +11412,7 @@ async function checkHealth() {
 
 // ---------- 启动 ----------
 async function boot() {
+  initFullTip();
   $("#login-form").addEventListener("submit", submitLogin);
   $("#logout").addEventListener("click", logout);
   $("#change-password").addEventListener("click", openChangePasswordModal);

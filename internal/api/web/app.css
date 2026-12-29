@@ -1082,3 +1082,9 @@ form .icon-btn { width: 40px; height: 40px; border-radius: 10px; }
   .build-arg-checkbox { grid-column: 1; grid-row: 1; }
   .build-arg-row .icon-btn { grid-column: 3; grid-row: 1; }
 }
+
+.full-tip { position: fixed; z-index: 1000; display: flex; align-items: flex-start; gap: 8px; max-width: min(560px, calc(100vw - 20px)); padding: 9px 10px 9px 12px; border-radius: 10px; background: #0f172a; color: #e2e8f0; box-shadow: 0 12px 32px rgba(15, 23, 42, .28); font-size: 11.5px; line-height: 1.6; user-select: text; cursor: text; }
+.full-tip[hidden] { display: none; }
+.full-tip-text { min-width: 0; flex: 1; white-space: pre-wrap; word-break: break-all; font-family: var(--mono); user-select: text; cursor: text; }
+.full-tip-copy.btn { flex: none; border: 1px solid rgba(148, 163, 184, .4); background: rgba(255, 255, 255, .08); color: #e2e8f0; }
+.full-tip-copy.btn:hover { background: rgba(255, 255, 255, .16); }
