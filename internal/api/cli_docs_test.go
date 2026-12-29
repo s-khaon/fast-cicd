@@ -13,7 +13,7 @@ import (
 func TestCLIDocsAndInstallScriptRenderCurrentVersionAndPublicURL(t *testing.T) {
 	fs := newFakeStore()
 	srv, _, _, _ := newTestServer(t, fs)
-	srv.build.Version = "0.1.57"
+	srv.build.Version = "0.1.58"
 	publicURL := "https://cicd.example.com/"
 	if _, err := srv.settings.Update(t.Context(), map[string]*string{
 		settings.KeyPublicURL: &publicURL,
@@ -33,14 +33,14 @@ func TestCLIDocsAndInstallScriptRenderCurrentVersionAndPublicURL(t *testing.T) {
 			mustContain: []string{
 				"curl -fsSL https://cicd.example.com/install.sh | bash",
 				"fast-cicd auth login --server https://cicd.example.com",
-				"当前版本：0.1.57",
+				"当前版本：0.1.58",
 			},
 		},
 		{
 			path:        "/install.sh",
 			contentType: "text/x-shellscript",
 			mustContain: []string{
-				`VERSION="0.1.57"`,
+				`VERSION="0.1.58"`,
 				"releases/download/v${VERSION}",
 			},
 		},

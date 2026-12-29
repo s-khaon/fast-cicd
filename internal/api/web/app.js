@@ -47,6 +47,15 @@ function shortDigest(value, head = 19) {
   return value.length > head ? `${value.slice(0, head)}…` : value;
 }
 
+// truncHtml 输出截断后的长字符，并在悬浮时通过 title 展示完整值。
+function truncHtml(value, head = 8, cls = "mono") {
+  const full = value == null ? "" : String(value);
+  if (!full) return cls ? `<span class="${cls}">—</span>` : "—";
+  const shown = shortDigest(full, head);
+  const attr = shown === full ? "" : ` title="${esc(full)}"`;
+  return cls ? `<span class="${cls}"${attr}>${esc(shown)}</span>` : `<span${attr}>${esc(shown)}</span>`;
+}
+
 function statusTone(status) {
   const map = {
     SUCCEEDED: "ok", ACTIVE: "ok", VERIFIED: "ok", CONFIRMED: "ok", READY: "ok",
@@ -905,9 +914,14 @@ function showApp() {
 }
 
 function setSpaceLabels() {
-  $("#side-user").textContent = state.user ? (state.user.display_name || state.user.email) : "fast-cicd";
-  $("#side-space").textContent = state.space ? `${state.space.name} · ${state.space.role || "member"}` : "未选择空间";
-  $("#who").textContent = state.user ? `${state.user.display_name || ""} <${state.user.email}>` : "";
+  const userLabel = state.user ? (state.user.display_name || state.user.email) : "fast-cicd";
+  const spaceLabel = state.space ? `${state.space.name} · ${state.space.role || "member"}` : "未选择空间";
+  const whoLabel = state.user ? `${state.user.display_name || ""} <${state.user.email}>` : "";
+  for (const [id, label] of [["#side-user", userLabel], ["#side-space", spaceLabel], ["#who", whoLabel]]) {
+    const node = $(id);
+    node.textContent = label;
+    node.title = label;
+  }
 }
 
 function renderSpaceSelect() {
@@ -917,6 +931,7 @@ function renderSpaceSelect() {
     const opt = document.createElement("option");
     opt.value = space.id;
     opt.textContent = `${space.name} · ${space.role || "member"}`;
+    opt.title = opt.textContent;
     opt.selected = state.space && state.space.id === space.id;
     select.append(opt);
   }
@@ -1163,6 +1178,8 @@ function setCrumbs(route) {
   if (route.name === "resources") parts = ["资源", route.tab === "targets" ? "K8s 目标" : "凭证与仓库"];
   if (route.name === "settings") parts = ["设置与审计", { members: "成员", roles: "角色", runners: "执行器", cli: "CLI 接入", audit: "审计", notifications: "通知", space: "空间设置", users: "用户", platform: "平台升级", system: "系统配置" }[route.tab] || route.tab];
   $("#crumbs").innerHTML = crumb(parts);
+  const current = $("#crumbs .current");
+  if (current) current.title = route.name === "build" || route.name === "deployment" ? route.id : current.textContent;
 }
 
 function setActiveNav(route) {
@@ -1725,8 +1742,8 @@ function renderOverview() {
   const buildRows = builds.slice(0, 6).map((build) => {
     const commitLink = sourceCommitLinkHtml(build._project, build._source_connection, build.commit_sha, "cell-title");
     const commitCell = commitLink
-      ? `${commitLink}<div class="cell-sub">${esc(build._project.name)} · <a href="#/builds/${build.id}">${esc(build.id.slice(0, 8))}</a></div>`
-      : `<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build._project.name)}</div>`;
+      ? `${commitLink}<div class="cell-sub">${esc(build._project.name)} · <a href="#/builds/${build.id}" title="${esc(build.id)}">${esc(build.id.slice(0, 8))}</a></div>`
+      : `<a class="cell-title" href="#/builds/${build.id}" title="${esc(build.commit_sha || build.id)}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build._project.name)}</div>`;
     return [
       td(commitCell),
       td(badge(build.status)),
@@ -1738,7 +1755,7 @@ function renderOverview() {
   const depRows = deps.slice(0, 6).map((dep) => [
     td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a><div class="cell-sub">${esc(dep._project.name)}</div>`),
     td(badge(dep.status)),
-    td(`<span class="mono">${esc(shortDigest(dep.image_digest))}</span>`, "col-optional"),
+    td(truncHtml(dep.image_digest, 19), "col-optional"),
     td(esc(fmtTime(dep.created_at)), "col-optional"),
   ]);
 
@@ -1976,8 +1993,8 @@ function projectOverviewTab(project, detail, builds, deps) {
         : `<span class="hint">—</span>`;
     const commitLink = sourceCommitLinkHtml(project, sc, build.commit_sha, "cell-title");
     const commitCell = commitLink
-      ? `${commitLink}<div class="cell-sub">${esc(build.ref || "—")} · <a href="#/builds/${build.id}">${esc(build.id.slice(0, 8))}</a></div>`
-      : `<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.ref || "—")}</div>`;
+      ? `${commitLink}<div class="cell-sub">${esc(build.ref || "—")} · <a href="#/builds/${build.id}" title="${esc(build.id)}">${esc(build.id.slice(0, 8))}</a></div>`
+      : `<a class="cell-title" href="#/builds/${build.id}" title="${esc(build.commit_sha || build.id)}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.ref || "—")}</div>`;
     return [
       td(commitCell),
       td(`${badge(build.status)}<div class="cell-sub">${esc(fmtTime(build.created_at))}</div>`),
@@ -1985,7 +2002,7 @@ function projectOverviewTab(project, detail, builds, deps) {
     ];
   });
   const recentDeps = deps.slice(0, 5).map((dep) => [
-    td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a>${currentIds.has(dep.id) ? ` <span class="badge ok">当前生效</span>` : ""}<div class="cell-sub">${esc(deploymentEnvName(project, dep))} · ${esc(shortDigest(dep.image_digest))}</div>`),
+    td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a>${currentIds.has(dep.id) ? ` <span class="badge ok">当前生效</span>` : ""}<div class="cell-sub">${esc(deploymentEnvName(project, dep))} · ${truncHtml(dep.image_digest, 19, "")}</div>`),
     td(`${badge(dep.status)}<div class="cell-sub">${esc(fmtTime(dep.created_at))}</div>`),
     td(deploymentBuildText(dep)),
   ]);
@@ -1996,10 +2013,11 @@ function projectOverviewTab(project, detail, builds, deps) {
   const imageRows = images.map((img) => {
     const usedBy = envEntries.filter((item) => item.current && (item.current.image_digest === img.digest || (img.build_id && deploymentBuildId(item.current) === img.build_id)));
     const commit = (img.commit_sha || "").slice(0, 8);
+    const commitFull = img.commit_sha || img.build_id || "";
     return [
       td(`<span class="cell-title mono">${esc(img.repository || "—")}</span><div class="cell-sub">Dockerfile ${esc(img.dockerfile_path || project.dockerfile_path || "—")}</div>`),
-      td(`<span class="mono">${esc(shortDigest(img.digest, 22))}</span>`),
-      td(img.build_id ? `<a href="#/builds/${esc(img.build_id)}">${esc(commit || img.build_id.slice(0, 8))}</a>` : esc(commit || "—"), "col-optional"),
+      td(truncHtml(img.digest, 22)),
+      td(img.build_id ? `<a href="#/builds/${esc(img.build_id)}" title="${esc(commitFull)}">${esc(commit || img.build_id.slice(0, 8))}</a>` : esc(commit || "—"), "col-optional"),
       td(usedBy.length ? usedBy.map((item) => `<a class="badge ok" href="#/deployments/${item.current.id}">${esc(item.env)} · rev ${item.current.revision}</a>`).join(" ") : `<span class="hint">未被当前部署使用</span>`, "col-optional"),
       td(esc(fmtTime(img.build_created_at || img.created_at)), "col-optional"),
       td(`<div class="actions">${imageDeployReady ? `<a class="btn sm primary" href="#/deploy?project=${project.id}&build=${img.build_id}&artifact=${img.id}">部署此镜像</a>` : `<button class="btn sm" type="button" disabled title="${esc(imageDeployHint)}">部署此镜像</button>`}</div>`, "right"),
@@ -2104,8 +2122,10 @@ function deploymentBuildText(dep) {
   const commit = (deploymentBuildCommit(dep) || "").slice(0, 8);
   if (buildId) {
     const label = commit || buildId.slice(0, 8);
+    const fullCommit = deploymentBuildCommit(dep) || "";
     const source = dep.promoted_from ? "晋级" : dep.rollback_of ? "回滚" : dep.trigger_build_id ? "自动发布" : "手动部署";
-    return `<a href="#/builds/${esc(buildId)}"><span class="mono">构建 ${esc(label)}</span></a>${dep.build_ref ? ` <span class="cell-sub">${esc(dep.build_ref)}</span>` : ""} <span class="cell-sub">· ${source}</span>`;
+    const title = [fullCommit ? `commit ${fullCommit}` : "", `build ${buildId}`].filter(Boolean).join(" · ");
+    return `<a href="#/builds/${esc(buildId)}" title="${esc(title)}"><span class="mono">构建 ${esc(label)}</span></a>${dep.build_ref ? ` <span class="cell-sub">${esc(dep.build_ref)}</span>` : ""} <span class="cell-sub">· ${source}</span>`;
   }
   if (dep.promoted_from) return `<span class="hint">晋级部署（未关联到构建）</span>`;
   if (dep.rollback_of) return `<span class="hint">回滚部署（未关联到构建）</span>`;
@@ -2584,7 +2604,7 @@ function projectBuildsTab(projectId, builds, project, detail) {
     const commitLink = sourceCommitLinkHtml(project, detail && detail.source_connection, build.commit_sha, "cell-title");
     const commitCell = commitLink
       ? `${commitLink}<div class="cell-sub"><a href="#/builds/${build.id}">${esc(build.id)}</a></div>`
-      : `<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.id)}</div>`;
+      : `<a class="cell-title" href="#/builds/${build.id}" title="${esc(build.commit_sha || build.id)}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub">${esc(build.id)}</div>`;
     return [
       td(commitCell),
       td(esc(build.ref || "—"), "mono"),
@@ -2605,7 +2625,7 @@ function projectBuildsTab(projectId, builds, project, detail) {
   const registryDetail = !credKnown
     ? (boundRegistry ? "项目已绑定镜像仓库凭证" : "无 credential.read 权限，无法确认或选择镜像仓库凭证")
     : boundRegistry
-      ? `项目已绑定：${esc(boundCred ? `${credentialProviderLabel(boundCred)} · ${boundCred.fingerprint.slice(0, 10)}` : shortDigest(project.registry_credential_id, 12))}`
+      ? `项目已绑定：${boundCred ? `${esc(credentialProviderLabel(boundCred))} · ${truncHtml(boundCred.fingerprint, 10, "")}` : truncHtml(project.registry_credential_id, 12, "")}`
       : registries.length
         ? `项目未绑定；构建时可从 ${registries.length} 个可用凭证中选择`
         : "还没有镜像仓库凭证；构建无法推送镜像";
@@ -2725,8 +2745,8 @@ function projectPreviewsCard(projectId) {
     const open = !["CLOSED", "EXPIRED"].includes(item.status);
     const provider = item.provider === "github" ? "PR" : "MR";
     const branch = item.source_branch ? `${item.source_branch}${item.target_branch ? ` → ${item.target_branch}` : ""}` : (item.commit_sha ? item.commit_sha.slice(0, 8) : "—");
-    const build = item.build_id ? `<a class="mono" href="#/builds/${esc(item.build_id)}">${esc(String(item.build_id).slice(0, 8))}</a>` : "—";
-    const deployment = item.deployment_id ? `<a class="mono" href="#/deployments/${esc(item.deployment_id)}">${esc(String(item.deployment_id).slice(0, 8))}</a>` : "—";
+    const build = item.build_id ? `<a class="mono" href="#/builds/${esc(item.build_id)}" title="${esc(item.build_id)}">${esc(String(item.build_id).slice(0, 8))}</a>` : "—";
+    const deployment = item.deployment_id ? `<a class="mono" href="#/deployments/${esc(item.deployment_id)}" title="${esc(item.deployment_id)}">${esc(String(item.deployment_id).slice(0, 8))}</a>` : "—";
     const url = item.url ? `<a class="mono" href="${esc(item.url)}" target="_blank" rel="noreferrer">${esc(item.host || item.url)}</a>` : (item.host ? `<span class="mono">${esc(item.host)}</span>` : "—");
     const gate = gateEnabled
       ? td(item.gate_status ? `<span class="badge ${gateTones[item.gate_status] || "muted"}">${esc(gateLabels[item.gate_status] || item.gate_status)}</span><div class="cell-sub">审批 ${esc(String(item.gate_approvals || 0))}/${esc(String(item.gate_required || 0))}</div>${item.gate_detail ? `<div class="cell-sub" title="${esc(item.gate_detail)}">${esc(shortDigest(item.gate_detail, 34))}</div>` : ""}` : `<span class="badge muted">未评估</span>`, "col-optional")
@@ -2739,7 +2759,7 @@ function projectPreviewsCard(projectId) {
     }
     const cells = [
       td(`<span class="cell-title">${esc(provider)} #${esc(String(item.pr_number))}</span><div class="cell-sub">${esc(item.provider === "github" ? "GitHub" : "GitLab")}</div>`),
-      td(`${esc(item.title || "—")}<div class="cell-sub">${esc(branch)}${item.commit_sha ? ` · <span class="mono">${esc(item.commit_sha.slice(0, 8))}</span>` : ""}</div>`),
+      td(`${esc(item.title || "—")}<div class="cell-sub">${esc(branch)}${item.commit_sha ? ` · <span class="mono" title="${esc(item.commit_sha)}">${esc(item.commit_sha.slice(0, 8))}</span>` : ""}</div>`),
       td(`${previewBadge(item.status)}${item.error_code ? `<div class="cell-sub mono">${esc(item.error_code)}</div>` : ""}${item.error_detail ? `<div class="cell-sub" title="${esc(item.error_detail)}">${esc(shortDigest(item.error_detail, 40))}</div>` : ""}`),
       td(build),
       td(deployment, "col-optional"),
@@ -2843,7 +2863,7 @@ function projectApprovalsCard(projectId) {
     const progress = `同意 ${approves}/${item.required_approvals || 1}${rejects ? ` · 拒绝 ${rejects}` : ""}`;
     const voteNames = votes.map((vote) => `${vote.approver_display_name || vote.approver_email || String(vote.user_id).slice(0, 8)}:${vote.decision === "APPROVE" ? "同意" : "拒绝"}`).join(" · ");
     const source = item.source_deployment_id
-      ? `${esc(item.from_environment || "上一环境")} → <a class="mono" href="#/deployments/${esc(item.source_deployment_id)}">${esc(String(item.source_deployment_id).slice(0, 8))}</a>`
+      ? `${esc(item.from_environment || "上一环境")} → <a class="mono" href="#/deployments/${esc(item.source_deployment_id)}" title="${esc(item.source_deployment_id)}">${esc(String(item.source_deployment_id).slice(0, 8))}</a>`
       : "直接部署";
     const requester = item.requested_by ? `<span class="mono" title="${esc(item.requested_by)}">${esc(String(item.requested_by).slice(0, 8))}</span>` : "系统 / 自动晋级";
     let actions = "";
@@ -2865,7 +2885,7 @@ function projectApprovalsCard(projectId) {
       td(`${approvalBadge(item.status)}${item.decision_note ? `<div class="cell-sub">${esc(item.decision_note)}</div>` : ""}`),
       td(`<b>${esc(item.target_environment || "—")}</b>`),
       td(source, "col-optional"),
-      td(`<span class="mono">${esc(shortDigest(item.image_digest, 19))}</span>`, "col-optional"),
+      td(truncHtml(item.image_digest, 19), "col-optional"),
       td(`${esc(progress)}${voteNames ? `<div class="cell-sub">${esc(voteNames)}</div>` : ""}`, "col-optional"),
       td(requester, "col-optional"),
       td(`${esc(fmtTime(item.created_at))}${item.status === "PENDING" && item.expires_at ? `<div class="cell-sub">至 ${esc(fmtTime(item.expires_at))}</div>` : ""}${item.reminder_count ? `<div class="cell-sub">已催办 ${esc(String(item.reminder_count))} 次</div>` : ""}`, "col-optional"),
@@ -2895,11 +2915,11 @@ function projectDepsTab(projectId, deps) {
   });
   const { rows, total, ls: current } = paginate(filtered, key);
   const body = rows.map((dep) => [
-    td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a>${currentIds.has(dep.id) ? ` <span class="badge ok">当前生效</span>` : ""}<div class="cell-sub">${esc(dep.id.slice(0, 8))}</div>`),
+    td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a>${currentIds.has(dep.id) ? ` <span class="badge ok">当前生效</span>` : ""}<div class="cell-sub mono" title="${esc(dep.id)}">${esc(dep.id.slice(0, 8))}</div>`),
     td(badge(dep.status)),
     td(`<span class="cell-title">${esc(envName(dep))}</span><div class="cell-sub mono">${esc(dep.namespace || "—")}</div>`),
     td(deploymentBuildText(dep)),
-    td(`<span class="mono">${esc(shortDigest(dep.image_digest))}</span>`, "col-optional"),
+    td(truncHtml(dep.image_digest, 19), "col-optional"),
     td(esc(dep.error_code || "—"), "col-optional"),
     td(esc(fmtTime(dep.created_at)), "col-optional"),
     td(`<div class="actions"><a class="btn sm" href="#/deployments/${dep.id}">详情</a></div>`, "right"),
@@ -3417,7 +3437,7 @@ function projectDataTasksTab(projectId, project) {
       td(`<span class="cell-title">${esc(task.name)}</span><div class="cell-sub">${esc(task.description || "")}</div>`),
       td(`<span class="mono-wrap">${esc(task.command)}</span>${task.secret_name ? `<div class="cell-sub">Secret: ${esc(task.secret_name)}</div>` : ""}`),
       td(envLabel(task.environment)),
-      td(task.image ? `<span class="mono-wrap">${esc(shortDigest(task.image, 36))}</span>` : `<span class="hint">最近成功构建镜像</span>`),
+      td(task.image ? truncHtml(task.image, 36, "mono-wrap") : `<span class="hint">最近成功构建镜像</span>`),
       td(lastCell),
       td(`<div class="actions">
         <button class="btn sm primary" type="button" data-action="data-task-run" data-project="${projectId}" data-task="${task.id}" ${active ? "disabled" : runDisabled}>执行</button>
@@ -3627,7 +3647,7 @@ function projectWebhookCard(project) {
     ? `在仓库 <b>Settings → Webhooks → Add webhook</b>：Payload URL 填上方地址，Content type 选 <span class="mono">application/json</span>，Secret 填 Webhook 密钥，事件选择 <b>Just the push event</b>；启用 PR 预览时额外勾选 <b>Pull requests</b>。`
     : `在项目 <b>Settings → Webhooks → Add new webhook</b>：URL 填上方地址，Secret token 填 Webhook 密钥，勾选 <b>Push events</b>（tag 事件可一并勾选 <b>Tag push events</b>）；启用 MR 预览时额外勾选 <b>Merge request events</b>。`;
   const lastRun = info.last_build_id
-    ? `<a href="#/builds/${esc(info.last_build_id)}">构建 ${esc(String(info.last_build_id).slice(0, 8))}</a>${info.last_triggered_at ? ` · ${esc(fmtTime(info.last_triggered_at))}` : ""}`
+    ? `<a href="#/builds/${esc(info.last_build_id)}" title="${esc(info.last_build_id)}">构建 ${esc(String(info.last_build_id).slice(0, 8))}</a>${info.last_triggered_at ? ` · ${esc(fmtTime(info.last_triggered_at))}` : ""}`
     : "尚未触发";
   return `<div class="card">
       <div class="card-head"><div><div class="card-title">Webhook 自动构建</div><div class="card-sub">代码 push / tag 事件自动触发构建；构建成功后可按「发布自动化」继续自动发布</div></div><div class="right">${statusBadge} ${secretBadge}</div></div>
@@ -3709,8 +3729,8 @@ function renderBuilds() {
       : "";
     const commitLink = sourceCommitLinkHtml(build._project, build._source_connection, build.commit_sha, "cell-title");
     const commitCell = commitLink
-      ? `${commitLink}<div class="cell-sub mono"><a href="#/builds/${build.id}">${esc(build.id.slice(0, 8))}</a></div>`
-      : `<a class="cell-title" href="#/builds/${build.id}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub mono">${esc(build.id.slice(0, 8))}</div>`;
+      ? `${commitLink}<div class="cell-sub mono"><a href="#/builds/${build.id}" title="${esc(build.id)}">${esc(build.id.slice(0, 8))}</a></div>`
+      : `<a class="cell-title" href="#/builds/${build.id}" title="${esc(build.commit_sha || build.id)}">${esc(build.commit_sha ? build.commit_sha.slice(0, 8) : build.id.slice(0, 8))}</a><div class="cell-sub mono" title="${esc(build.id)}">${esc(build.id.slice(0, 8))}</div>`;
     return [
       td(commitCell),
       td(`<a href="#/projects/${build._project.id}/builds">${esc(build._project.name)}</a>`, "col-optional"),
@@ -3780,11 +3800,11 @@ function renderBuild(route) {
     </div>`;
   };
   const artifactRows = artifacts.map((artifact) => [
-    td(`<span class="mono">${esc(shortDigest(artifact.digest, 28))}</span>`),
+    td(truncHtml(artifact.digest, 28)),
     td(esc(artifact.registry || "—"), "col-optional"),
     td(`<span class="mono">${esc(artifact.repository || "—")}</span>`, "col-optional"),
     td(esc(artifact.dockerfile_path || "—"), "col-optional"),
-    td(esc((artifact.tags || []).join(", ") || artifact.tag || "—"), "col-optional"),
+    td(`<span title="${esc((artifact.tags || []).join(", ") || artifact.tag || "")}">${esc((artifact.tags || []).join(", ") || artifact.tag || "—")}</span>`, "col-optional"),
     td(esc(fmtBytes(artifact.size)), "col-optional"),
     td(chainBadge(artifact)),
   ]);
@@ -3801,7 +3821,7 @@ function renderBuild(route) {
     td(esc(item.to_state || "—")),
     td(esc(fmtTime(item.created_at)), "col-optional"),
   ]);
-  return `${pageHead(`构建 ${esc(build.id.slice(0, 8))}`, `${esc(project ? project.name : "—")} · ${commitHeader}`, `
+  return `${pageHead(`构建 <span title="${esc(build.id)}">${esc(build.id.slice(0, 8))}</span>`, `${esc(project ? project.name : "—")} · ${commitHeader}`, `
       <span id="build-live" class="badge ${statusTone(build.status)}">${esc(build.status)}${build.error_code ? ` · ${esc(build.error_code)}` : ""}</span>
       <button class="btn" type="button" data-action="refresh">刷新</button>
       ${active ? `<button class="btn danger" type="button" data-action="cancel-build" data-id="${build.id}" ${disabledAttr(can("build.cancel"), "build.cancel")}>取消构建</button>` : ""}
@@ -3893,7 +3913,7 @@ function renderDeployments() {
     td(`<a class="cell-title" href="#/deployments/${dep.id}">revision ${dep.revision}</a><div class="cell-sub"><a href="#/projects/${dep._project.id}/deployments">${esc(dep._project.name)}</a></div>`),
     td(badge(dep.status)),
     td(`<span class="cell-title">${esc(envName(dep))}</span><div class="cell-sub mono">${esc(dep.namespace || "—")}</div>`),
-    td(`<span class="mono">${esc(shortDigest(dep.image_digest))}</span>`, "col-optional"),
+    td(truncHtml(dep.image_digest, 19), "col-optional"),
     td(esc(dep.error_code || "—"), "col-optional"),
     td(esc(fmtTime(dep.created_at)), "col-optional"),
     td(`<div class="actions"><a class="btn sm" href="#/deployments/${dep.id}">详情</a></div>`, "right"),
@@ -4059,7 +4079,7 @@ function renderDeployment(route) {
   const rollbackable = rollbackCandidates.length > 0;
   const rollbackCandidateRows = rollbackCandidates.map((item) => [
     td(`<a class="cell-title" href="#/deployments/${item.id}">revision ${item.revision}</a>`),
-    td(`<span class="mono">${esc(shortDigest(item.image_digest))}</span>`),
+    td(truncHtml(item.image_digest, 19)),
     td(esc(fmtTime(item.created_at)), "col-optional"),
     td(`<div class="actions"><button class="btn sm" type="button" data-action="rollback" data-id="${dep.id}" data-revision="${item.revision}" ${can("deployment.rollback") ? "" : disabledAttr(false, "deployment.rollback")}>回滚到此版本</button></div>`, "right"),
   ]);
@@ -4090,13 +4110,13 @@ function renderDeployment(route) {
             <div class="meta-item"><div class="m-label">应用名</div><div class="m-value">${esc(dep.app_name || "—")}</div></div>
             <div class="meta-item"><div class="m-label">部署环境</div><div class="m-value">${esc(deploymentEnvName(project || { id: dep.project_id }, dep))}</div></div>
             <div class="meta-item"><div class="m-label">目标</div><div class="m-value">${esc(targetLabel(dep.target_id))}</div></div>
-            <div class="meta-item"><div class="m-label">Plan</div><div class="m-value">${esc(data.plan && data.plan.plan_hash ? data.plan.plan_hash.slice(0, 18) : "—")}</div></div>
+            <div class="meta-item"><div class="m-label">Plan</div><div class="m-value">${data.plan && data.plan.plan_hash ? truncHtml(data.plan.plan_hash, 18, "") : "—"}</div></div>
             <div class="meta-item"><div class="m-label">开始</div><div class="m-value">${esc(fmtTime(dep.started_at))}</div></div>
             <div class="meta-item"><div class="m-label">结束</div><div class="m-value">${esc(fmtTime(dep.finished_at))}</div></div>
             <div class="meta-item"><div class="m-label">耗时</div><div class="m-value">${esc(fmtDuration(dep.started_at, dep.finished_at))}</div></div>
             <div class="meta-item"><div class="m-label">回滚自</div><div class="m-value">${esc(dep.rollback_of || "—")}</div></div>
-            <div class="meta-item"><div class="m-label">晋级自</div><div class="m-value">${dep.promoted_from ? `<a class="mono" href="#/deployments/${esc(dep.promoted_from)}">${esc(dep.promoted_from.slice(0, 8))}</a>` : "—"}</div></div>
-            <div class="meta-item"><div class="m-label">触发方式</div><div class="m-value">${dep.trigger_build_id ? `构建成功后自动发布 · <a class="mono" href="#/builds/${dep.trigger_build_id}">${esc(dep.trigger_build_id.slice(0, 8))}</a>` : "手动部署"}</div></div>
+            <div class="meta-item"><div class="m-label">晋级自</div><div class="m-value">${dep.promoted_from ? `<a class="mono" href="#/deployments/${esc(dep.promoted_from)}" title="${esc(dep.promoted_from)}">${esc(dep.promoted_from.slice(0, 8))}</a>` : "—"}</div></div>
+            <div class="meta-item"><div class="m-label">触发方式</div><div class="m-value">${dep.trigger_build_id ? `构建成功后自动发布 · <a class="mono" href="#/builds/${dep.trigger_build_id}" title="${esc(dep.trigger_build_id)}">${esc(dep.trigger_build_id.slice(0, 8))}</a>` : "手动部署"}</div></div>
           </div>
         </div>
       </div>
@@ -4273,7 +4293,7 @@ function wizardPreflight(project) {
   const targetReady = Boolean(project && project.target_id);
   const registryReady = Boolean(project && project.registry_credential_id) || registries.length > 0;
   const targetDetail = targetReady
-    ? `已绑定 ${esc(target ? `${target.name} · ${target.namespace}` : shortDigest(project.target_id, 12))}${target ? ` · 配额 ${esc(quotaBrief(target))}` : ""}`
+    ? `已绑定 ${target ? esc(`${target.name} · ${target.namespace}`) : truncHtml(project.target_id, 12, "")}${target ? ` · 配额 ${esc(quotaBrief(target))}` : ""}`
     : "项目未绑定 target；部署需要集群地址、namespace 与域名";
   const registryDetail = project && project.registry_credential_id
     ? "项目已绑定镜像仓库凭证"
@@ -4337,14 +4357,15 @@ function wizardStepBasic(wizard, project, builds) {
   const spec = wizard.raw;
   const projectOptions = state.projects.map((item) => `<option value="${item.id}" ${item.id === wizard.projectId ? "selected" : ""}>${esc(item.name)} · ${esc(item.status)}</option>`).join("");
   const buildOptions = builds.length
-    ? builds.map((build) => `<option value="${build.id}" ${build.id === wizard.buildId ? "selected" : ""}>${esc((build.commit_sha || build.id).slice(0, 8))} · ${esc(build.ref || "—")} · ${esc(fmtTime(build.created_at))}</option>`).join("")
+    ? builds.map((build) => `<option value="${build.id}" title="${esc(build.commit_sha || build.id)}" ${build.id === wizard.buildId ? "selected" : ""}>${esc((build.commit_sha || build.id).slice(0, 8))} · ${esc(build.ref || "—")} · ${esc(fmtTime(build.created_at))}</option>`).join("")
     : `<option value="">暂无成功构建</option>`;
   const images = projectImagesOf(wizard.projectId);
   const buildVersions = new Map(builds.map((build) => [build.id, pickVersionArg(parseBuildArgsObject(build.build_args)).version]));
   const imageOptions = images.length
     ? images.map((img) => {
         const version = buildVersions.get(img.build_id);
-        return `<option value="${img.id}" ${img.id === wizard.artifactId ? "selected" : ""}>${esc(img.repository || "镜像")} · ${esc(img.dockerfile_path || "Dockerfile")} · ${esc(shortDigest(img.digest, 19))}${version ? ` · ${esc(version)}` : ""}${img.commit_sha ? ` · ${esc(img.commit_sha.slice(0, 8))}` : ""}</option>`;
+        const optTitle = [img.digest, img.commit_sha].filter(Boolean).join(" · ");
+        return `<option value="${img.id}" title="${esc(optTitle)}" ${img.id === wizard.artifactId ? "selected" : ""}>${esc(img.repository || "镜像")} · ${esc(img.dockerfile_path || "Dockerfile")} · ${esc(shortDigest(img.digest, 19))}${version ? ` · ${esc(version)}` : ""}${img.commit_sha ? ` · ${esc(img.commit_sha.slice(0, 8))}` : ""}</option>`;
       }).join("")
     : `<option value="">暂无成功构建的镜像</option>`;
   const credKnown = can("credential.read");
@@ -4383,7 +4404,7 @@ function wizardStepBasic(wizard, project, builds) {
       </div>
       <div class="wz-actions">
         <button class="btn primary" type="button" data-action="wizard-generate" ${generateReason ? `disabled title="${esc(generateReason)}"` : ""}>生成 AppSpec</button>
-        ${wizard.artifact && wizard.artifact.digest ? `<span class="hint mono">digest ${esc(shortDigest(wizard.artifact.digest, 24))}</span>` : `<span class="hint">会重新读取只读快照并抽取证据</span>`}
+        ${wizard.artifact && wizard.artifact.digest ? `<span class="hint mono" title="${esc(wizard.artifact.digest)}">digest ${esc(shortDigest(wizard.artifact.digest, 24))}</span>` : `<span class="hint">会重新读取只读快照并抽取证据</span>`}
       </div>
       ${generateReason ? `<p class="preflight-reason" role="note">生成 AppSpec 暂不可用：${esc(generateReason)}${project && !wizard.buildId ? ` <a class="help-inline-link" href="#/projects/${project.id}/builds">去项目构建页触发构建</a>` : ""}</p>` : ""}
     </div>
@@ -4968,11 +4989,11 @@ function wizardStepConfirm(wizard) {  const spec = wizard.raw;
   const namespace = (wizard.plan && wizard.plan.namespace) || (target && target.namespace) || "未绑定 target";
   const host = (wizard.plan && wizard.plan.ingress_host) || (ingress.enabled ? ingress.host : "");
   const digest = (spec.image && spec.image.digest) || "—";
-  const oneLine = `把 ${shortDigest(digest, 26)}（构建 #${String(wizard.buildId || "").slice(0, 8)}）部署到 ${namespace}。${host ? `对外地址 ${host}，` : ""}首次部署为 revision 1。`;
+  const oneLine = `把 ${truncHtml(digest, 26)}（构建 #<span title="${esc(String(wizard.buildId || ""))}">${esc(String(wizard.buildId || "").slice(0, 8))}</span>）部署到 ${esc(namespace)}。${host ? `对外地址 ${esc(host)}，` : ""}首次部署为 revision 1。`;
   return `<div class="stack">
     ${lowFields.length ? `<div class="notice warn low-confidence">${lowFields.length} 个字段置信度较低：${lowFields.slice(0, 4).map((path) => `${esc(path)}（${Math.round((fields[path].confidence || 0) * 100)}%）`).join("、")}。<button class="help-inline-link" type="button" data-action="wizard-accept-recs">使用全部推荐值</button></div>` : ""}
     <div class="wizard-body">
-    <div class="one-line-summary">${esc(oneLine)}</div>
+    <div class="one-line-summary">${oneLine}</div>
     <div class="card">
       <div class="card-head"><div><div class="card-title">部署摘要</div><div class="card-sub">确认前请检查镜像 digest、端口与资源</div></div><div class="right">${ready ? `<span class="badge ok">${status === "CONFIRMED" ? "已确认" : "可确认"}</span>` : `<span class="badge warn">${esc(status || "待校验")}</span>`}</div></div>
       <div class="card-body">
@@ -5224,10 +5245,10 @@ function renderCredentials() {
     const testTip = revoked ? revokedTip : !testableType ? "该类凭证在连接向导或项目校验中测试" : privateCred ? permissionTip("credential.test_own", "private 仅创建者可测试") : permissionTip("credential.test_shared", "shared 由具备 shared 权限的角色测试");
     const uses = cred.usage_count || 0;
     return [
-      td(`<span class="cell-title">${esc(credentialProviderLabel(cred))}</span>${revoked ? ` <span class="badge err">已撤销</span>` : ""}<div class="cell-sub mono">${esc(cred.id.slice(0, 8))}</div>`),
+      td(`<span class="cell-title">${esc(credentialProviderLabel(cred))}</span>${revoked ? ` <span class="badge err">已撤销</span>` : ""}<div class="cell-sub mono" title="${esc(cred.id)}">${esc(cred.id.slice(0, 8))}</div>`),
       td(esc(privateCred ? "仅本人" : "空间共享") + (privateCred && !own ? `<div class="cell-sub">他人 private（不可操作）</div>` : ""), "col-optional"),
       td(esc((cred.allowed_uses || []).join(", ") || "—") + (uses ? `<div class="cell-sub"><span class="badge ${uses ? "warn" : "muted"}">引用 ${uses} 处</span></div>` : `<div class="cell-sub">未被引用</div>`), "col-optional"),
-      td(`<span class="mono">${esc(shortDigest(cred.fingerprint, 22))}</span>`, "col-optional"),
+      td(truncHtml(cred.fingerprint, 22), "col-optional"),
       td(esc(fmtTime(cred.created_at)), "col-optional"),
       td(`<div class="actions">
         <button class="btn sm" type="button" data-action="credential-references" data-id="${cred.id}">引用 ${uses}</button>
@@ -5494,8 +5515,8 @@ function renderTargets() {
     let credCell = `<span class="hint">未加载凭证</span>`;
     if (can("credential.read")) {
       if (!cred) credCell = `<span class="badge err">凭证缺失</span>`;
-      else if (cred.revoked_at) credCell = `<span class="badge err">凭证已撤销</span><div class="cell-sub mono">${esc(shortDigest(cred.fingerprint || "", 18))}</div>`;
-      else credCell = `<span class="badge ok">凭证有效</span><div class="cell-sub mono">${esc(shortDigest(cred.fingerprint || "", 18))} · ${esc(credentialProviderLabel(cred))}</div>`;
+      else if (cred.revoked_at) credCell = `<span class="badge err">凭证已撤销</span><div class="cell-sub mono">${truncHtml(cred.fingerprint || "", 18, "")}</div>`;
+      else credCell = `<span class="badge ok">凭证有效</span><div class="cell-sub mono">${truncHtml(cred.fingerprint || "", 18, "")} · ${esc(credentialProviderLabel(cred))}</div>`;
     } else {
       credCell = `<span class="hint">无 credential.read 权限</span>`;
     }
@@ -5503,7 +5524,7 @@ function renderTargets() {
       ? `<div class="cell-sub">当前实际连接：<span class="mono">${esc(target.effective_api_server)}</span></div>`
       : "";
     return [
-      td(`<span class="cell-title">${esc(target.name)}</span><div class="cell-sub mono">${esc(target.id.slice(0, 8))}</div>`),
+      td(`<span class="cell-title">${esc(target.name)}</span><div class="cell-sub mono" title="${esc(target.id)}">${esc(target.id.slice(0, 8))}</div>`),
       td(esc(target.namespace || "—")),
       td(credCell, "col-optional"),
       td(`<span class="hint">${esc(quotaBriefText)}</span>`, "col-optional"),
@@ -6159,7 +6180,7 @@ function renderRunners() {
       td(esc(runner.version || "—"), "col-optional"),
       td(esc(runner.hostname || "—"), "col-optional"),
       td(esc(fmtTime(runner.last_seen_at)), "col-optional"),
-      td(runner.active_build_id ? `<a href="#/builds/${esc(runner.active_build_id)}">${esc(String(runner.active_build_id).slice(0, 8))}</a>` : "—", "col-optional"),
+      td(runner.active_build_id ? `<a href="#/builds/${esc(runner.active_build_id)}" title="${esc(runner.active_build_id)}">${esc(String(runner.active_build_id).slice(0, 8))}</a>` : "—", "col-optional"),
       td(`<div class="actions">${tokenActions}<button class="btn sm" type="button" data-action="runner-drain-toggle" data-id="${esc(runner.id)}" data-draining="${runner.draining ? "1" : "0"}" ${disabledAttr(manage, "runner.manage")}>${runner.draining ? "恢复领取" : "排空"}</button></div>`, "right"),
     ];
   });
@@ -6328,7 +6349,7 @@ function renderCliAccess() {
   const canRead = can("agent_token.read");
   const canManage = can("agent_token.manage");
   const serverUrl = location.origin;
-  const version = state.serverVersion || "0.1.57";
+  const version = state.serverVersion || "0.1.58";
   const installCommand = cliInstallCommand(serverUrl);
   const docsUrl = `${serverUrl}/cli.md`;
   const prompt = cliAgentPrompt(serverUrl);
@@ -6991,7 +7012,7 @@ function renderAdminUsers() {
       : `<button class="btn sm" type="button" data-action="admin-reset-password" data-id="${esc(user.id)}">重置密码</button>
          <button class="btn sm ${nextStatus === "DISABLED" ? "danger" : ""}" type="button" data-action="admin-toggle-status" data-id="${esc(user.id)}" data-status="${nextStatus}">${nextStatus === "DISABLED" ? "禁用" : "启用"}</button>`;
     return [
-      td(`<span class="cell-title">${esc(user.display_name || user.email)}</span>${self ? ` <span class="badge outline">当前</span>` : ""}<div class="cell-sub">${esc(user.email)} · <span class="mono">${esc(String(user.id).slice(0, 8))}</span></div>`),
+      td(`<span class="cell-title">${esc(user.display_name || user.email)}</span>${self ? ` <span class="badge outline">当前</span>` : ""}<div class="cell-sub">${esc(user.email)} · <span class="mono" title="${esc(user.id)}">${esc(String(user.id).slice(0, 8))}</span></div>`),
       td(badge(user.status)),
       td(user.is_platform_admin ? `<span class="badge ai">平台管理员</span>` : `<span class="hint">—</span>`),
       td(esc(fmtTime(user.created_at)), "col-optional"),
@@ -7372,7 +7393,7 @@ function renderSelfHistory() {
   const rows = items.map((item) => [
     td(esc(fmtTime(item.created_at))),
     td(badge(item.status)),
-    td(`<span class="mono">${esc(shortDigest(item.from_image, 34))}</span><div class="cell-sub mono">${esc(shortDigest(item.to_image, 34))}</div>`),
+    td(`${truncHtml(item.from_image, 34)}<div class="cell-sub mono">${truncHtml(item.to_image, 34, "")}</div>`),
     td(esc(item.job_name || "—"), "col-optional mono"),
     td(esc(item.error_code || "—"), "col-optional"),
   ]);
@@ -7584,7 +7605,7 @@ function openProjectDrawer() {
         <div class="form-section-title">1 · 代码来源</div>
         <div class="form-grid">
           <label class="field">源码凭证<select name="credential_id" data-project-cred required>
-            ${sourceCreds.map((cred) => `<option value="${cred.id}" data-kind="${credentialProviderOf(cred)}" ${first && cred.id === first.id ? "selected" : ""}>${esc(credentialProviderLabel(cred))} · ${esc(cred.fingerprint.slice(0, 10))}</option>`).join("")}
+            ${sourceCreds.map((cred) => `<option value="${cred.id}" data-kind="${credentialProviderOf(cred)}" title="${esc(cred.fingerprint || "")}" ${first && cred.id === first.id ? "selected" : ""}>${esc(credentialProviderLabel(cred))} · ${esc(cred.fingerprint.slice(0, 10))}</option>`).join("")}
           </select></label>
           <label class="field"><span class="label">仓库 / 路径<span class="req-badge">必填</span></span><span class="tip" title="GitHub 填 owner/repo；GitLab 填 group/project；SSH 填服务器目录。">?</span>
             <input name="repo" placeholder="${first && first.type === "ssh" ? "/srv/repos/demo" : "acme/demo-node"}" required>
@@ -7627,7 +7648,7 @@ function openProjectDrawer() {
             <div class="form-grid">
               <label class="field">Harbor 凭证<select name="registry_credential_id">
                 <option value="">不设置</option>
-                ${regCreds.map((cred) => `<option value="${cred.id}" ${regCreds.length === 1 ? "selected" : ""}>${esc(cred.fingerprint.slice(0, 10))}</option>`).join("")}
+                ${regCreds.map((cred) => `<option value="${cred.id}" title="${esc(cred.fingerprint || "")}" ${regCreds.length === 1 ? "selected" : ""}>${esc(cred.fingerprint.slice(0, 10))}</option>`).join("")}
               </select></label>
               <label class="field">镜像仓库<input name="image_repository" placeholder="team/demo-app"></label>
             </div>
@@ -7795,7 +7816,7 @@ function openCredentialWizard(provider = "github", generated = null) {
         `只勾选读权限，不要勾 write access；仓库地址使用 <code>git@host:group/repo.git</code> 或 <code>ssh://git@host:2222/group/repo.git</code>。`,
         `粘贴 known_hosts（或 <code>ssh-keyscan host</code> 的输出）后测试连接；失败按错误码处理，不无限重试。`,
       ])}
-      ${saved ? `<div class="test-result ok"><b>已生成只读密钥</b><div class="mono mono-wrap">${esc(saved.public_key)}</div><div class="secret-note">指纹 ${esc(saved.fingerprint)} · 凭证 ${esc(saved.credential_id.slice(0, 8))}；私钥已加密保存，不会再次显示。</div></div>` : ""}
+      ${saved ? `<div class="test-result ok"><b>已生成只读密钥</b><div class="mono mono-wrap">${esc(saved.public_key)}</div><div class="secret-note">指纹 ${esc(saved.fingerprint)} · 凭证 <span title="${esc(saved.credential_id)}">${esc(saved.credential_id.slice(0, 8))}</span>；私钥已加密保存，不会再次显示。</div></div>` : ""}
       <form id="cred-wizard-form" data-form="credential" data-provider="ssh" class="stack-form">
         <input type="hidden" name="credential_id" value="${saved ? esc(saved.credential_id) : ""}">
         <div class="form-grid">
@@ -9902,14 +9923,14 @@ async function previewRollback(id, targetRevision = 0) {
     const digestNotice = diff.digest_changed === undefined
       ? ""
       : diff.digest_changed
-        ? notice("info", `镜像 digest 将变更：<span class="mono">${esc(shortDigest(diff.current_image_digest, 24))}</span> → <span class="mono">${esc(shortDigest(diff.target_image_digest, 24))}</span>`)
+        ? notice("info", `镜像 digest 将变更：${truncHtml(diff.current_image_digest, 24)} → ${truncHtml(diff.target_image_digest, 24)}`)
         : notice("ok", "镜像 digest 不变。");
     const diffHTML = diffText
       ? `<details class="advanced" open><summary>AppSpec 差异（当前 revision ${esc(diff.current_revision)} → 目标 revision ${esc(diff.target_revision)}）</summary><div class="advanced-body"><pre class="log">${esc(diffText)}</pre></div></details>`
       : (diff.app_spec_changed === false ? notice("ok", "AppSpec 与当前 revision 无差异。") : "");
     openModal("确认回滚", `
       <p>将回滚到历史成功 revision <b>${esc(targetRev)}</b>，复用历史镜像 digest：</p>
-      <p class="mono">${esc(shortDigest(data.target_digest || data.previous_digest, 34))}</p>
+      <p class="mono">${truncHtml(data.target_digest || data.previous_digest, 34, "")}</p>
       ${digestNotice}
       ${diffHTML}
       ${notice("warn", "回滚会创建新的 deployment revision，不重新构建；确认后立即执行。")}
@@ -9947,7 +9968,7 @@ async function previewPromote(id, projectId, env) {
     const needsApproval = !!data.approval_required;
     openModal(`晋级到 ${env}`, `
       <p>从 <b>${esc(data.from_environment || "上一环境")}</b> 的成功部署晋级到 <b>${esc(env)}</b>，复用镜像 digest，不重新构建：</p>
-      <p class="mono">${esc(shortDigest(data.source_deployment && data.source_deployment.image_digest, 34))}</p>
+      <p class="mono">${truncHtml(data.source_deployment && data.source_deployment.image_digest, 34, "")}</p>
       ${needsApproval
         ? notice("warn", `目标环境开启了审批保护：需要 <b>${esc(String(data.required_approvals || 1))}</b> 位不同审批人同意（发起人不能审批自己的请求）；确认后只提交审批，审批通过后才会部署。`)
         : notice("warn", "将为目标环境重新生成 AppSpec、创建 DeployPlan 并部署到该环境 target；确认后立即执行。")}
@@ -9989,7 +10010,7 @@ function openApprovalDecisionModal(projectId, approvalId, decision) {
   const isApprove = decision === "APPROVE";
   openModal(isApprove ? "同意环境审批" : "拒绝环境审批", `
     <p>${isApprove ? "同意后计入该请求的审批人数；达到要求人数时平台会立即创建并执行部署。" : "拒绝会立即结束该审批请求，不会执行部署。"}</p>
-    ${item ? `<p class="hint">目标环境 <b>${esc(item.target_environment)}</b> · 同意 ${(item.votes || []).filter((vote) => vote.decision === "APPROVE").length}/${esc(String(item.required_approvals || 1))} · digest <span class="mono">${esc(shortDigest(item.image_digest, 19))}</span></p>` : ""}
+    ${item ? `<p class="hint">目标环境 <b>${esc(item.target_environment)}</b> · 同意 ${(item.votes || []).filter((vote) => vote.decision === "APPROVE").length}/${esc(String(item.required_approvals || 1))} · digest ${truncHtml(item.image_digest, 19)}</p>` : ""}
     <label class="field">审批意见（可选）<textarea id="approval-comment" maxlength="500" rows="3" placeholder="填写审批说明"></textarea></label>
   `, `<button class="btn" type="button" data-action="close-modal">取消</button>
     <button class="btn ${isApprove ? "primary" : "danger"}" type="button" data-action="do-approval-decision" data-decision="${esc(decision)}" data-id="${esc(approvalId)}" data-project="${esc(projectId)}">${isApprove ? "确认同意" : "确认拒绝"}</button>`);
@@ -10077,7 +10098,8 @@ async function previewRetry(id) {
     const data = await api(`/deployments/${id}/retry`, { method: "POST", body: { apply: false } });
     openModal("重试部署", `
       <p>沿用该部署的同一 spec 重新生成 plan（不修改 spec、不新增 spec revision）：</p>
-      <p class="mono">plan ${esc(shortDigest(data.plan.plan_hash, 20))}</p>
+      <p class="mono" title="${esc(data.plan.plan_hash || "")}">plan ${esc(shortDigest(data.plan.plan_hash, 20))}</p>
+
       ${data.approval_required
         ? notice("warn", `目标环境开启了审批保护：需要 <b>${esc(String(data.required_approvals || 1))}</b> 位不同审批人同意；确认后只提交审批，审批通过后才会部署。`)
         : notice("warn", "确认后立即执行，会创建新的 deployment revision。")}
