@@ -2685,16 +2685,35 @@ function buildVersionAdvisorHTML(projectId, detail) {
     ? `当前已部署：<b class="mono">${esc(deployed.version)}</b>${deployed.deployment ? ` · ${esc(fmtTime(deployed.deployment.created_at))}` : ""}`
     : deployed.hasDeployment ? "已有部署记录，但未识别到版本号" : "尚未部署";
   const basis = deployed.version ? "" : history.version ? "（基于最近构建版本）" : draftVersion.version ? "（基于当前参数值）" : "";
-  const chip = (value, label, primary = false) => `<button class="version-chip ${primary ? "primary" : ""}" type="button" data-action="fill-build-arg" data-arg-key="${esc(argKey)}" data-value="${esc(value)}"><b class="mono">${esc(value)}</b><span>${esc(label)}</span></button>`;
+  const selectedKey = versionKey(draftVersion.version || "");
+  const chip = (value, label) => {
+    const selected = Boolean(selectedKey) && versionKey(value) === selectedKey;
+    return `<button class="version-chip ${selected ? "primary" : ""}" type="button" aria-pressed="${selected}" data-action="fill-build-arg" data-arg-key="${esc(argKey)}" data-value="${esc(value)}"><b class="mono">${esc(value)}</b><span>${esc(label)}</span></button>`;
+  };
   const groups = [
-    suggestions.length ? `<div class="version-group"><span class="version-group-title">推荐升级</span><div class="version-chips">${suggestions.map((item, index) => chip(item.value, item.label, index === 0)).join("")}</div></div>` : "",
+    suggestions.length ? `<div class="version-group"><span class="version-group-title">推荐升级</span><div class="version-chips">${suggestions.map((item) => chip(item.value, item.label)).join("")}</div></div>` : "",
     tagItems.length ? `<div class="version-group"><span class="version-group-title">Git tag</span><div class="version-chips">${tagItems.map((item) => chip(item.tag, "仓库标签")).join("")}</div></div>` : "",
     historyItems.length ? `<div class="version-group"><span class="version-group-title">最近构建版本</span><div class="version-chips">${historyItems.map((item) => chip(item.value, item.commit ? `commit ${item.commit}` : "历史构建")).join("")}</div></div>` : "",
   ].filter(Boolean).join("");
-  return `<div class="version-advisor">
+  return `<div class="version-advisor" data-version-advisor>
     <div class="version-advisor-head"><b>版本建议</b><span class="hint">${current}${basis}${baseVersion ? ` · 基于 <span class="mono">${esc(baseVersion)}</span>` : ""} · 点击填入 <span class="mono">${esc(argKey)}</span></span></div>
     ${groups || `<div class="hint">当前版本格式不是 x.y.z（如 1.2.3 / 1.2.3-beta.1），也未发现 semver 标签或历史版本，可直接编辑参数值。</div>`}
   </div>`;
+}
+
+function refreshBuildVersionAdvisor(form) {
+  const slot = form && form.querySelector("[data-version-advisor]");
+  if (!slot) return;
+  const projectId = form.dataset.project;
+  const html = buildVersionAdvisorHTML(projectId, detailOf(projectId));
+  if (!html) {
+    slot.remove();
+    return;
+  }
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html.trim();
+  const next = tpl.content.firstElementChild;
+  if (next) slot.replaceWith(next);
 }
 
 function projectBuildsTab(projectId, builds, project, detail) {
@@ -6475,7 +6494,7 @@ function renderCliAccess() {
   const canRead = can("agent_token.read");
   const canManage = can("agent_token.manage");
   const serverUrl = location.origin;
-  const version = state.serverVersion || "0.1.60";
+  const version = state.serverVersion || "0.1.61";
   const installCommand = cliInstallCommand(serverUrl);
   const docsUrl = `${serverUrl}/cli.md`;
   const prompt = cliAgentPrompt(serverUrl);
@@ -10788,7 +10807,10 @@ function onInput(event) {
     if (slot) slot.innerHTML = "";
   }
   const buildForm = element.closest && element.closest('[data-form="build"]');
-  if (buildForm) syncBuildDraftFromForm(buildForm);
+  if (buildForm) {
+    syncBuildDraftFromForm(buildForm);
+    refreshBuildVersionAdvisor(buildForm);
+  }
   if (element.matches("[data-filter]")) {
     const path = element.dataset.filter;
     setFilterValue(path, element.value);
@@ -10825,6 +10847,7 @@ async function onChange(event) {
       if (row) row.classList.toggle("disabled", !element.checked);
     }
     syncBuildDraftFromForm(buildForm);
+    refreshBuildVersionAdvisor(buildForm);
   }
   if (element.id === "space-select") {
     const space = state.spaces.find((item) => item.id === element.value);
