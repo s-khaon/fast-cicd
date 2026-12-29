@@ -8,7 +8,7 @@ COPY go.mod go.sum ./
 ARG GOPROXY=https://goproxy.cn,direct
 RUN go mod download
 COPY . .
-ARG VERSION=0.1.54
+ARG VERSION=0.1.55
 ARG COMMIT=dev
 ARG TARGETOS=linux
 ARG TARGETARCH

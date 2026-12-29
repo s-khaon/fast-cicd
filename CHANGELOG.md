@@ -5,6 +5,17 @@
 
 ## [Unreleased]
 
+## [0.1.55] - 2026-12-29
+
+### Added
+
+- 新增 tag 自动触发的 `cli-release.yml` 与 `.goreleaser.cli.yaml`：推送 `v*` 后自动构建并上传 Linux/macOS/Windows 多平台 CLI 资产、checksums，无需手动触发完整发布。
+- 控制面新增公开的 `GET /install.sh` 与 `GET /cli.md`：安装脚本自动匹配服务端版本、校验 SHA-256、失败回退源码构建；文档覆盖安装、浏览器授权、Agent 两阶段登录、验证与排错。
+
+### Changed
+
+- 控制台 CLI 接入页改为一行安装命令与短提示词（让 AI Agent 读取 `/cli.md`），不再内嵌长安装脚本；普通完整发布改为构建后统一上传 Release 资产，避免与 CLI 自动发布冲突。
+
 ## [0.1.54] - 2026-12-29
 
 ### Fixed

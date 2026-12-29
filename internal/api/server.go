@@ -38,7 +38,7 @@ import (
 	"github.com/fast-cicd/fast-cicd/internal/store"
 )
 
-//go:embed web/index.html web/app.js web/app.css
+//go:embed web/index.html web/app.js web/app.css web/cli.md web/install.sh
 var consoleAssets embed.FS
 
 const (
@@ -307,6 +307,8 @@ func (s *Server) Handler() http.Handler {
 	r.Get("/", s.handleConsoleAsset("web/index.html", "text/html; charset=utf-8"))
 	r.Get("/app.js", s.handleConsoleAsset("web/app.js", "application/javascript; charset=utf-8"))
 	r.Get("/app.css", s.handleConsoleAsset("web/app.css", "text/css; charset=utf-8"))
+	r.Get("/cli.md", s.handleCLIAsset("web/cli.md", "text/markdown; charset=utf-8"))
+	r.Get("/install.sh", s.handleCLIAsset("web/install.sh", "text/x-shellscript; charset=utf-8"))
 
 	r.Route("/internal/v1", func(r chi.Router) {
 		r.Use(s.requireRunner)
@@ -528,6 +530,24 @@ func (s *Server) handleConsoleAsset(name, contentType string) http.HandlerFunc {
 		w.Header().Set("Content-Type", contentType)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(body)
+	}
+}
+
+// handleCLIAsset 返回 CLI 文档与安装脚本，并把当前版本与控制面公开地址渲染进内容。
+func (s *Server) handleCLIAsset(name, contentType string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := consoleAssets.ReadFile(name)
+		if err != nil {
+			writeError(w, r, http.StatusNotFound, CodeNotFound, "资源不存在")
+			return
+		}
+		version := strings.TrimPrefix(strings.TrimSpace(s.build.Version), "v")
+		rendered := strings.ReplaceAll(string(body), "{{VERSION}}", version)
+		rendered = strings.ReplaceAll(rendered, "{{PUBLIC_URL}}", s.publicBaseURL(r))
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(rendered))
 	}
 }
 

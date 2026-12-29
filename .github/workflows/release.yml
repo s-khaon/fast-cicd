@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# 完整发布兜底流水线：仅在手动 workflow_dispatch 时触发（推送 v* 标签不再自动触发）。
+# 完整发布兜底流水线：仅在手动 workflow_dispatch 时触发（推送 v* 标签不再自动触发本流程）。
+# CLI 二进制资产由 tag 自动触发的 cli-release.yml 发布，供 /install.sh 直接下载；
 # 日常发布优先使用部署在 K3s 的 fast-cicd 服务构建自身镜像：bash scripts/ship.sh
 # （经平台 Build API 构建 amd64 控制面+Runner 推 CCR、校验 artifact、Helm 原子升级）。
-# 触发示例：gh workflow run release.yml -f tag=v0.1.54 -f platforms=linux/amd64,linux/arm64
+# 触发示例：gh workflow run release.yml -f tag=v0.1.55 -f platforms=linux/amd64,linux/arm64
 # 输入 tag 必须已存在且与 VERSION 一致；所有 job checkout 该 tag，确保构建内容与 git tag 一致。
 # 产物：多架构二进制（goreleaser）、checksums、SBOM、多架构镜像（控制面 + Runner，
 # 同时推送公开 GHCR 与腾讯云 CCR）、Helm chart（OCI + Release 附件）。
@@ -19,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "要发布的已存在 tag（如 v0.1.54）"
+        description: "要发布的已存在 tag（如 v0.1.55）"
         required: true
         type: string
       platforms:
@@ -158,15 +159,33 @@ jobs:
           cache: true
       - name: download syft
         uses: anchore/sbom-action/download-syft@v0
-      - name: goreleaser
+      - name: goreleaser build artifacts
         uses: goreleaser/goreleaser-action@v7
         with:
           distribution: goreleaser
           version: "~> v2"
-          args: release --clean
+          args: release --clean --skip=publish
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REF: refs/tags/${{ inputs.tag }}
+      - name: publish release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${RELEASE_TAG}"
+          if ! gh release view "${tag}" >/dev/null 2>&1; then
+            gh release create "${tag}" --verify-tag --title "fast-cicd ${tag}" --generate-notes
+          fi
+          shopt -s nullglob
+          assets=(dist/*.tar.gz dist/*.zip dist/checksums.txt)
+          for file in dist/*.sbom*; do
+            [ -f "${file}" ] && assets+=("${file}")
+          done
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "未找到可上传的发布产物" >&2
+            exit 1
+          fi
+          gh release upload "${tag}" "${assets[@]}" --clobber
 
   images:
     name: multi-arch images / ghcr + ccr

@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: Apache-2.0
+# CLI 轻量发布配置：tag 推送后由 .github/workflows/cli-release.yml 构建并上传
+# fast-cicd 多平台二进制、checksums；镜像与 Helm chart 仍由 release.yml 手动完整发布。
+version: 2
+
+project_name: fast-cicd
+
+before:
+  hooks:
+    - go mod verify
+
+builds:
+  - id: fast-cicd
+    main: ./cmd/fast-cicd
+    binary: fast-cicd
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }} -X main.commit={{ .Commit }}
+
+archives:
+  - id: cli
+    formats:
+      - tar.gz
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - LICENSE
+      - NOTICE
+      - README.md
+      - CHANGELOG.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  use: github
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "^ci:"
+      - "^style:"

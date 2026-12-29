@@ -408,6 +408,24 @@ else
   err "ship.sh 缺失或自构建快路径关键步骤不完整"
 fi
 
+# 6.3 CLI 轻量发布：tag 推送后自动构建并上传 CLI Release 资产，供 /install.sh 使用
+cli_release_yml=".github/workflows/cli-release.yml"
+cli_goreleaser=".goreleaser.cli.yaml"
+if [ -f "${cli_release_yml}" ] \
+  && [ -f "${cli_goreleaser}" ] \
+  && grep -qE '^  push:' "${cli_release_yml}" \
+  && grep -qF -- '- "v*"' "${cli_release_yml}" \
+  && grep -qF -- '--config .goreleaser.cli.yaml' "${cli_release_yml}" \
+  && grep -qF 'gh release upload' "${cli_release_yml}" \
+  && grep -qF 'contents: write' "${cli_release_yml}" \
+  && grep -qF 'dist/fast-cicd_"${version}"_*.tar.gz' "${cli_release_yml}" \
+  && grep -qF 'name_template' "${cli_goreleaser}" \
+  && grep -qF 'checksums.txt' "${cli_goreleaser}"; then
+  info "cli-release.yml tag 自动构建并上传 CLI 资产（goreleaser.cli.yaml）存在"
+else
+  err "cli-release.yml 缺失或 CLI 自动发布流程不完整"
+fi
+
 # 7. SPDX 与密钥扫描
 bash scripts/check-spdx.sh >/dev/null && info "SPDX 头通过" || err "SPDX 头缺失"
 if command -v gitleaks >/dev/null 2>&1; then

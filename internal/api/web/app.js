@@ -6290,54 +6290,18 @@ function cliClientName() {
   return `${agent}-cli`;
 }
 
-function cliInstallScript(version) {
-  return `set -e
-VERSION="${version}"
-OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-ARCH="$(uname -m)"
-case "$ARCH" in x86_64|amd64) ARCH="amd64" ;; arm64|aarch64) ARCH="arm64" ;; esac
-mkdir -p "$HOME/.local/bin"
-ASSET="fast-cicd_\${VERSION}_\${OS}_\${ARCH}.tar.gz"
-if curl -fsSL "https://github.com/s-khaon/fast-cicd/releases/download/v\${VERSION}/\${ASSET}" -o "/tmp/\${ASSET}"; then
-  tar -xzf "/tmp/\${ASSET}" -C /tmp fast-cicd
-  install -m 0755 /tmp/fast-cicd "$HOME/.local/bin/fast-cicd"
-else
-  # Release 资产不可用时回退源码构建（需要 git、make、Go）
-  TMP="$(mktemp -d)"
-  git clone --depth 1 --branch "v\${VERSION}" https://github.com/s-khaon/fast-cicd.git "$TMP/fast-cicd"
-  make -C "$TMP/fast-cicd" build
-  install -m 0755 "$TMP/fast-cicd/bin/fast-cicd" "$HOME/.local/bin/fast-cicd"
-fi
-export PATH="$HOME/.local/bin:$PATH"
-fast-cicd version`;
+function cliInstallCommand(serverUrl) {
+  return `curl -fsSL ${serverUrl}/install.sh | bash`;
 }
 
-function cliAgentPrompt(serverUrl, version) {
-  const install = cliInstallScript(version);
-  return `请帮我在这台机器上安装并登录 fast-cicd CLI，并验证可用。不要向我索要密码或 Token。
+function cliAgentPrompt(serverUrl) {
+  return `请运行下面命令阅读 fast-cicd CLI 安装文档，并按文档在这台机器上安装并登录 CLI（服务地址：${serverUrl}）：
 
-控制台：${serverUrl}
-
-1. 安装或升级 CLI（若 \`fast-cicd auth login --help\` 已能执行可跳过；旧版本没有 auth login，请执行下面脚本升级）：
 \`\`\`bash
-${install}
+curl -fsSL ${serverUrl}/cli.md
 \`\`\`
 
-2. 发起设备授权并等待我在浏览器确认：
-\`\`\`bash
-fast-cicd auth login --server ${serverUrl} --name "${cliClientName()}" --no-wait --json
-\`\`\`
-把返回的 verification_uri_complete（或 verification_uri 与 user_code）展示给我，请我在浏览器打开并点击“授权登录”。我确认后执行（把 device_code 替换为上一步返回值）：
-\`\`\`bash
-fast-cicd auth login --server ${serverUrl} --wait --device-code <device_code> --json
-\`\`\`
-
-3. 授权成功后 CLI 会自动写入 ~/.config/fast-cicd/config.yaml。再执行：
-\`\`\`bash
-fast-cicd auth whoami --json
-fast-cicd project list --json
-\`\`\`
-确认连接成功，并告诉我绑定到的账号、空间与项目。若授权过期或被拒绝，请从第 2 步重试；不要在输出中回显 Token 明文。`;
+需要浏览器授权时，把授权链接发给我确认；不要向我索要密码或 Token，也不要回显 Token 明文。完成后执行 \`fast-cicd auth whoami\` 与 \`fast-cicd project list\` 验证并告诉我结果。`;
 }
 
 function agentTokenStatusHtml(token) {
@@ -6357,9 +6321,10 @@ function renderCliAccess() {
   const canRead = can("agent_token.read");
   const canManage = can("agent_token.manage");
   const serverUrl = location.origin;
-  const version = state.serverVersion || "0.1.54";
-  const installScript = cliInstallScript(version);
-  const prompt = cliAgentPrompt(serverUrl, version);
+  const version = state.serverVersion || "0.1.55";
+  const installCommand = cliInstallCommand(serverUrl);
+  const docsUrl = `${serverUrl}/cli.md`;
+  const prompt = cliAgentPrompt(serverUrl);
 
   const loginScript = `# 交互式：终端打印授权链接与授权码，浏览器确认后自动保存配置
 fast-cicd auth login --server ${serverUrl}
@@ -6471,16 +6436,16 @@ fast-cicd approval list --project <project-id> --status PENDING --json`;
       </div>
       <div class="card-body">
         ${cliSnippet("复制以下提示词给 AI Agent", prompt)}
-        <p class="hint">提示词只包含公开控制台地址与安装命令，不含密码或 Token。授权时浏览器会打开 <a href="#/cli/authorize">CLI 授权页</a>，需要你已登录本平台并选择要绑定的空间。</p>
+        <p class="hint">提示词只包含公开控制台地址与文档链接，不含密码或 Token。授权时浏览器会打开 <a href="#/cli/authorize">CLI 授权页</a>，需要你已登录本平台并选择要绑定的空间。完整步骤见 <a href="${esc(docsUrl)}" target="_blank" rel="noopener noreferrer"><span class="mono">/cli.md</span></a>。</p>
       </div>
     </div>
     <div class="card">
       <div class="card-head">
-        <div><div class="card-title">安装 Agent CLI 并登录</div><div class="card-sub">支持 Linux / macOS / Windows（amd64 / arm64）；Windows 建议使用 WSL</div></div>
+        <div><div class="card-title">安装 Agent CLI 并登录</div><div class="card-sub">支持 Linux / macOS（amd64 / arm64）；Windows 建议使用 WSL</div></div>
       </div>
       <div class="card-body">
-        ${cliSnippet("安装脚本（优先下载 Release 资产，不可用时回退源码构建）", installScript)}
-        <p class="hint">Release 资产命名如 <span class="mono">fast-cicd_&lt;version&gt;_linux_amd64.tar.gz</span>，与 <span class="mono">checksums.txt</span> 一起由仓库 release 流水线发布。回退源码构建需要本机有 git、make 与 Go 工具链。</p>
+        ${cliSnippet("一键安装 / 升级 CLI", installCommand)}
+        <p class="hint">安装脚本由当前控制面提供，自动匹配版本 <span class="mono">v${esc(version)}</span>、下载 Release 资产并校验 SHA-256 后安装到 <span class="mono">~/.local/bin</span>；失败时回退源码构建（需要 git、make、Go）。详细说明与排错见 <a href="${esc(docsUrl)}" target="_blank" rel="noopener noreferrer"><span class="mono">/cli.md</span></a>。</p>
       </div>
     </div>
     <div class="card">

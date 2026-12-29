@@ -227,7 +227,7 @@ Token 的操作审计复用现有 `/audit-events`，按 `actor_type=agent_token`
     "expires_at": "2027-03-01T00:00:00Z"
   },
   "server": {
-    "version": "v0.1.54",
+    "version": "v0.1.55",
     "api_version": "v1",
     "openapi": "/api/v1/openapi.yaml"
   }
@@ -360,7 +360,7 @@ Token 不允许写入命令行日志或 JSON 输出；CLI 必须把 `Authorizati
   "meta": {
     "request_id": "01J...",
     "server": "https://cicd.petpat.top",
-    "server_version": "v0.1.54"
+    "server_version": "v0.1.55"
   }
 }
 ```
@@ -412,6 +412,7 @@ fast-cicd auth whoami [--json]
 - `auth login`：浏览器设备授权。默认（交互式）调用 `POST /api/v1/auth/cli/start`，打印授权链接与授权码，轮询 `POST /api/v1/auth/cli/token`，用户在控制台确认后自动把 `server` 与 `token` 写入配置文件（目录 0700、文件 0600；保留已有超时/JSON 等选项），不会输出 Token 明文。
 - 给 AI Agent 使用时推荐两阶段：先 `auth login --server URL --no-wait --json` 拿到 `verification_uri_complete` / `user_code` / `device_code`，展示给用户；再 `auth login --server URL --wait --device-code <device_code> --json` 等待批准并保存配置。设备码 10 分钟有效。
 - `auth login` 无需已有 Token；与 OpenAPI 的机器接口不同，这是面向人类账号的自助授权流程。授权被拒绝退出码 4（`CLI_AUTH_DENIED`），过期或已使用退出码 6（`CLI_AUTH_EXPIRED` / `CLI_AUTH_CONSUMED`）。
+- 控制面提供公开的 `GET /install.sh`（自动匹配当前服务端版本、下载 GitHub Release 资产、校验 SHA-256、失败回退源码构建）和 `GET /cli.md`（完整安装、登录与排错文档）；控制台「CLI 接入」页的 AI Agent 提示词只需让 Agent 读取 `/cli.md`，不再内嵌长安装脚本。
 - `auth whoami`：调用 `getAgentMe`，展示 token 名称、scope、项目/环境约束、过期时间。
 
 #### 项目与环境
@@ -579,7 +580,7 @@ fast-cicd approval cancel <approval-id> --project <project-id> \
   "meta": {
     "request_id": "01J...",
     "server": "https://cicd.petpat.top",
-    "server_version": "v0.1.54"
+    "server_version": "v0.1.55"
   }
 }
 ```
