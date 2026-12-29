@@ -6318,7 +6318,7 @@ function cliAgentPrompt(serverUrl, version) {
 
 控制台：${serverUrl}
 
-1. 安装 CLI（若 \`fast-cicd version\` 已能执行可跳过）：
+1. 安装或升级 CLI（若 \`fast-cicd auth login --help\` 已能执行可跳过；旧版本没有 auth login，请执行下面脚本升级）：
 \`\`\`bash
 ${install}
 \`\`\`
@@ -6357,7 +6357,7 @@ function renderCliAccess() {
   const canRead = can("agent_token.read");
   const canManage = can("agent_token.manage");
   const serverUrl = location.origin;
-  const version = state.serverVersion || "0.1.52";
+  const version = state.serverVersion || "0.1.53";
   const installScript = cliInstallScript(version);
   const prompt = cliAgentPrompt(serverUrl, version);
 
