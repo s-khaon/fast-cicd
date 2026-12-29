@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 
@@ -124,7 +125,18 @@ func (s *Server) verifyArtifactAttestation(a model.ImageArtifact, b model.Build)
 	if err != nil {
 		return false, "证明载荷无法规范化"
 	}
-	if !bytes.Equal(canonical, a.AttestationPayload) {
+	// 载荷列是 JSONB，落库后会按数据库规则重排键顺序并格式化空白，
+	// 因此不能用原始字节与 canonical 比较；先按结构比对，再对规范化字节验签。
+	var stored, want artifactAttestationPayload
+	dec := json.NewDecoder(bytes.NewReader(a.AttestationPayload))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&stored); err != nil {
+		return false, "证明载荷无法解析"
+	}
+	if err := json.Unmarshal(canonical, &want); err != nil {
+		return false, "证明载荷无法规范化"
+	}
+	if !reflect.DeepEqual(stored, want) {
 		return false, "证明载荷与产物元数据不一致"
 	}
 	priv, keyID, _ := s.attestationKeyMaterial()
@@ -136,7 +148,7 @@ func (s *Server) verifyArtifactAttestation(a model.ImageArtifact, b model.Build)
 		return false, "签名编码非法"
 	}
 	pub := priv.Public().(ed25519.PublicKey)
-	if !ed25519.Verify(pub, a.AttestationPayload, signature) {
+	if !ed25519.Verify(pub, canonical, signature) {
 		return false, "签名校验失败"
 	}
 	return true, ""
@@ -279,8 +291,14 @@ func (s *Server) handleArtifactAttestation(w http.ResponseWriter, r *http.Reques
 		view.Algorithm = attestationAlgorithm
 	}
 	if len(artifact.AttestationPayload) > 0 {
-		view.Payload = artifact.AttestationPayload
-		sum := sha256.Sum256(artifact.AttestationPayload)
+		payload := artifact.AttestationPayload
+		if verified && artifact.SignedAt != nil {
+			if canonical, err := canonicalAttestationPayload(artifact, build, *artifact.SignedAt); err == nil {
+				payload = canonical
+			}
+		}
+		view.Payload = payload
+		sum := sha256.Sum256(payload)
 		view.PayloadDigest = "sha256:" + hex.EncodeToString(sum[:])
 	}
 	var sbom *artifactSBOMView
