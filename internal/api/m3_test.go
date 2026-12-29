@@ -437,6 +437,48 @@ func TestM3ReadinessFailureAutoRollback(t *testing.T) {
 	}
 }
 
+// TestAutoRollbackDetachesFromExpiredContext 回归：失败部署在等待 readiness 超时后，
+// 原 runCtx 仅剩很短余量；自动回滚必须使用独立上下文，不能继承即将过期的 deadline。
+func TestAutoRollbackDetachesFromExpiredContext(t *testing.T) {
+	st := newM2Store()
+	srv, token, spaceID, seeded, fake := newM3Server(t, st, map[string]string{
+		"Dockerfile": "FROM node:20\nEXPOSE 3000\n",
+	})
+	h := srv.Handler()
+	digest1 := "sha256:" + strings.Repeat("a", 64)
+	digest2 := "sha256:" + strings.Repeat("b", 64)
+	setArtifactDigest(st, seeded, digest1)
+	_, plan1 := preparePlan(t, h, token, spaceID, seeded.project.ID)
+	dep1 := deployPlan(t, h, token, plan1.PlanHash)
+	if dep1.Status != model.DeploySucceeded {
+		t.Fatalf("first deployment = %s", dep1.Status)
+	}
+
+	setArtifactDigest(st, seeded, digest2)
+	_, plan2 := preparePlan(t, h, token, spaceID, seeded.project.ID)
+	// ImagePullBackOff 不触发自动回滚，先制造一条可回滚的失败部署。
+	fake.RolloutQueue = []deploy.FakeRollout{{Err: deploy.NewError(deploy.ErrImagePullBackOff, "镜像拉取失败")}}
+	failed := deployPlan(t, h, token, plan2.PlanHash)
+	if failed.Status != model.DeployFailed {
+		t.Fatalf("failed deployment = %+v", failed)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	srv.autoRollback(ctx, failed, &st.user.ID)
+
+	items, _ := st.ListDeploymentsByProject(context.Background(), seeded.project.ID, 20)
+	rollbackFailed := false
+	for _, item := range items {
+		if item.Status == model.DeployRolledBack && item.ErrorCode == deploy.ErrImagePullBackOff {
+			rollbackFailed = true
+		}
+	}
+	if !rollbackFailed {
+		t.Fatalf("auto rollback should succeed with independent context, deployments=%+v", items)
+	}
+}
+
 func TestM3ImagePullBackOffHasActionableHint(t *testing.T) {
 	st := newM2Store()
 	srv, token, spaceID, seeded, fake := newM3Server(t, st, map[string]string{

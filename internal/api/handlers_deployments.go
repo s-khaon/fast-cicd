@@ -340,6 +340,16 @@ func (s *Server) finishDeployment(ctx context.Context, deployment model.Deployme
 
 // autoRollback 使用上一成功 revision 的 AppSpec 与历史 digest 重新渲染并部署。
 func (s *Server) autoRollback(ctx context.Context, failed model.Deployment, actor *uuid.UUID) {
+	// 自动回滚通常由 READINESS_TIMEOUT 触发，此时原部署的 runCtx 只剩约 30 秒余量。
+	// 回滚部署必须使用独立的新超时上下文，否则会继承即将到期的 deadline，
+	// 导致回滚刚开始就因 context deadline exceeded 中断，并最终被标记为 DEPLOY_INTERRUPTED。
+	base := context.WithoutCancel(ctx)
+	timeout := s.deployTimeoutFor(base)
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(base, timeout+2*time.Minute)
+	defer cancel()
 	s.addDeployEvent(ctx, failed.ID, "ROLLBACK", "检测到可回滚失败，尝试自动回滚上一成功 revision")
 	previous, err := s.store.LatestSuccessfulDeployment(ctx, failed.TargetID, failed.Namespace, failed.AppName, failed.Revision)
 	if err != nil {
