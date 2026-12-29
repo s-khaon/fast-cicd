@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+## [0.1.64] - 2026-12-29
+
+### Fixed
+
+- `scripts/ship.sh` 排空范围收敛为本次 Helm 管理的 in-cluster Runner Pod，避免把历史 Runner 记录全部标记为 draining；Runner ID 仍兼容自定义 `FAST_CICD_RUNNER_ID`。
+
 ## [0.1.63] - 2026-12-29
 
 ### Fixed

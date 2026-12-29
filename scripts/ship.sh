@@ -78,7 +78,7 @@ usage() {
   cat <<'EOF'
 用法: bash scripts/ship.sh [选项]
 
-使用部署在 K3s 的 fast-cicd 服务构建自身镜像并发布当前 VERSION（例如 0.1.63 -> tag v0.1.63）：
+使用部署在 K3s 的 fast-cicd 服务构建自身镜像并发布当前 VERSION（例如 0.1.64 -> tag v0.1.64）：
   release-check -> 平台 Build API 触发自身多 Dockerfile 构建 -> 校验 artifact
   -> Runner 排空并等待活跃构建结束 -> Helm 原子升级 -> 健康校验 -> 推送 tag
 
@@ -649,73 +649,66 @@ undrain_runners_best_effort() {
   DRAINED_RUNNER_IDS=""
 }
 
-runner_rows() {
-  printf '%s' "${API_BODY}" | python3 -c '
-import json, sys
-from datetime import datetime, timezone
-
-def parse_ts(raw):
-    if not raw:
-        return None
-    try:
-        return datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-
-data = json.load(sys.stdin)
-now = parse_ts(data.get("server_time")) or datetime.now(timezone.utc)
-for item in data.get("items") or []:
-    last_seen = parse_ts(item.get("last_seen_at"))
-    recent = "1" if last_seen and abs((now - last_seen).total_seconds()) <= 600 else "0"
-    print("%s\t%s\t%s\t%s\t%s" % (
-        item.get("id") or "",
-        "1" if item.get("draining") else "0",
-        item.get("active_build_id") or "",
-        item.get("status") or "",
-        recent,
-    ))
-'
+current_runner_ids() {
+  local env_id pod_ids
+  env_id="$(kubectl -n "${NAMESPACE}" get deploy \
+    -l "app.kubernetes.io/instance=${RELEASE_NAME},app.kubernetes.io/component=runner" \
+    -o jsonpath='{.items[0].spec.template.spec.containers[0].env[?(@.name=="FAST_CICD_RUNNER_ID")].value}' \
+    2>/dev/null || true)"
+  if [ -n "${env_id}" ]; then
+    printf '%s\n' "${env_id}"
+    return 0
+  fi
+  pod_ids="$(kubectl -n "${NAMESPACE}" get pods \
+    -l "app.kubernetes.io/instance=${RELEASE_NAME},app.kubernetes.io/component=runner" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)"
+  printf '%s\n' "${pod_ids}" | sed '/^$/d' | sort -u
 }
 
-active_runner_builds() {
-  printf '%s' "${API_BODY}" | python3 -c '
-import json, sys
+active_target_builds() {
+  TARGET_RUNNER_IDS="$1" printf '%s' "${API_BODY}" | python3 -c '
+import json, os, sys
+targets = set(filter(None, os.environ.get("TARGET_RUNNER_IDS", "").splitlines()))
 for item in json.load(sys.stdin).get("items") or []:
+    runner_id = item.get("id") or ""
     build_id = item.get("active_build_id") or ""
-    if build_id:
-        print("%s=%s" % (item.get("id") or "", build_id))
+    if build_id and (not targets or runner_id in targets):
+        print("%s=%s" % (runner_id, build_id))
 '
 }
 
-# drain_runners_for_upgrade 在 Helm 升级前停止 Runner 领取新任务，并等待当前活跃构建结束，
-# 避免滚动重启 Runner 时把用户正在执行的构建标记为 CANCELED。升级后新 Runner Pod 使用新的
-# Runner ID，不会继承 draining；旧 Runner ID 在 cleanup 中兜底恢复。
+# drain_runners_for_upgrade 在 Helm 升级前停止 in-cluster Runner 领取新任务，并等待其当前构建结束，
+# 避免滚动重启 Runner 时把用户正在执行的构建标记为 CANCELED。只处理本次 Helm 会重启的 Runner Pod，
+# 不触碰历史 Runner 记录；升级后新 Pod 使用新的 Runner ID，不会继承 draining。
 drain_runners_for_upgrade() {
   if [ "${SKIP_DRAIN}" = "1" ]; then
     warn "已跳过升级前排空 Runner（--no-drain），正在执行的构建可能被中断"
     return 0
   fi
   if [ "${DRY_RUN}" = "1" ]; then
-    log "dry-run: GET /api/v1/spaces/<sid>/runners，标记 Runner draining 并等待 active_build_id 清空（最多 ${DRAIN_TIMEOUT_SECONDS}s）"
+    log "dry-run: 将本次升级涉及的 Runner 标记 draining，并等待其 active_build_id 清空（最多 ${DRAIN_TIMEOUT_SECONDS}s）"
     return 0
   fi
 
-  log "升级前排空 Runner：停止领取新构建并等待活跃构建结束（最多 ${DRAIN_TIMEOUT_SECONDS}s）"
-  api_request GET "/api/v1/spaces/${SPACE_ID}/runners"
-  local rows runner_id draining active_build_id runner_status runner_recent marked=0
-  rows="$(runner_rows)"
-  if [ -z "${rows}" ]; then
-    warn "未发现已注册 Runner，跳过排空等待"
+  local runner_ids runner_id marked=0
+  runner_ids="$(current_runner_ids)"
+  if [ -z "${runner_ids}" ]; then
+    warn "未发现本次 Helm 管理的 in-cluster Runner Pod，跳过排空等待"
     return 0
   fi
-  while IFS=$'\t' read -r runner_id draining active_build_id runner_status runner_recent; do
+  log "升级前排空 Runner：停止领取新构建并等待活跃构建结束（最多 ${DRAIN_TIMEOUT_SECONDS}s）"
+  while IFS= read -r runner_id; do
     [ -n "${runner_id}" ] || continue
-    if [ "${draining}" = "1" ]; then
-      continue
-    fi
-    # status 由最近 30 秒心跳计算；同时保留最近 10 分钟活跃过的 Runner 作为兜底，
-    # 避免刚结束构建、状态短暂变为 OFFLINE 时漏掉排空。
-    if [ "${runner_status}" != "ONLINE" ] && [ "${runner_recent}" != "1" ] && [ -z "${active_build_id}" ]; then
+    api_request GET "/api/v1/spaces/${SPACE_ID}/runners"
+    if printf '%s' "${API_BODY}" | RUNNER_ID="${runner_id}" python3 -c '
+import json, os, sys
+rid = os.environ["RUNNER_ID"]
+for item in json.load(sys.stdin).get("items") or []:
+    if item.get("id") == rid and item.get("draining"):
+        sys.exit(0)
+sys.exit(1)
+'; then
+      log "Runner ${runner_id} 已处于 draining"
       continue
     fi
     api_request PATCH "/api/v1/spaces/${SPACE_ID}/runners/${runner_id}" '{"draining":true}'
@@ -726,16 +719,16 @@ drain_runners_for_upgrade() {
       DRAINED_RUNNER_IDS="${DRAINED_RUNNER_IDS}"$'\n'"${runner_id}"
     fi
     log "Runner ${runner_id} 已标记为 draining"
-  done <<< "${rows}"
+  done <<< "${runner_ids}"
   if [ "${marked}" = "0" ]; then
-    warn "没有需要排空的在线 Runner（可能已处于 draining 状态）"
+    log "Runner 均已处于 draining，等待活跃构建结束"
   fi
 
   local deadline last_summary="" summary
   deadline=$(( $(date +%s) + DRAIN_TIMEOUT_SECONDS ))
   while :; do
     api_request GET "/api/v1/spaces/${SPACE_ID}/runners"
-    summary="$(active_runner_builds | tr '\n' ' ')"
+    summary="$(active_target_builds "${runner_ids}" | tr '\n' ' ')"
     summary="${summary% }"
     if [ -z "${summary}" ]; then
       log "活跃构建已结束，开始 Helm 升级"
