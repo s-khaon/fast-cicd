@@ -162,7 +162,7 @@ func (c *KubeCluster) ReadLive(ctx context.Context, namespace, appName string) (
 		case volume.PersistentVolumeClaim != nil:
 			state.Volumes = append(state.Volumes, appspec.Volume{
 				Name: volume.Name,
-				PersistentVolumeClaim: appspec.PersistentVolumeClaim{
+				PersistentVolumeClaim: &appspec.PersistentVolumeClaim{
 					ClaimName: volume.PersistentVolumeClaim.ClaimName,
 					ReadOnly:  volume.PersistentVolumeClaim.ReadOnly,
 				},
@@ -175,6 +175,27 @@ func (c *KubeCluster) ReadLive(ctx context.Context, namespace, appName string) (
 					ReadOnly:  mount.ReadOnly || volume.PersistentVolumeClaim.ReadOnly,
 				})
 			}
+		case volume.HostPath != nil:
+			hpType := ""
+			if volume.HostPath.Type != nil {
+				hpType = string(*volume.HostPath.Type)
+			}
+			if !appspec.SupportedHostPathType(hpType) || !appspec.ValidHostPath(volume.HostPath.Path) {
+				state.Warnings = append(state.Warnings, "线上 hostPath 卷 "+volume.Name+" 的路径或类型不安全/不受支持，未同步")
+				continue
+			}
+			state.Volumes = append(state.Volumes, appspec.Volume{
+				Name:     volume.Name,
+				HostPath: &appspec.HostPathVolume{Path: volume.HostPath.Path, Type: hpType},
+			})
+			if hasMount {
+				state.VolumeMounts = append(state.VolumeMounts, appspec.VolumeMount{
+					Name:      volume.Name,
+					MountPath: mount.MountPath,
+					SubPath:   mount.SubPath,
+					ReadOnly:  mount.ReadOnly,
+				})
+			}
 		case volume.ConfigMap != nil:
 			cmRefs[volume.ConfigMap.Name] = true
 			if hasMount {
@@ -185,8 +206,8 @@ func (c *KubeCluster) ReadLive(ctx context.Context, namespace, appName string) (
 			if hasMount {
 				objectMounts["secret:"+volume.Secret.SecretName] = mount.MountPath
 			}
-		case volume.EmptyDir != nil || volume.HostPath != nil || volume.NFS != nil:
-			state.Warnings = append(state.Warnings, "线上卷 "+volume.Name+" 的类型不受 AppSpec 支持（仅 PVC 与平台管理的 ConfigMap/Secret），未同步")
+		case volume.EmptyDir != nil || volume.NFS != nil:
+			state.Warnings = append(state.Warnings, "线上卷 "+volume.Name+" 的类型不受 AppSpec 支持（仅 PVC、hostPath 与平台管理的 ConfigMap/Secret），未同步")
 		}
 	}
 

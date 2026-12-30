@@ -191,16 +191,23 @@ type ConfigMapKeyRef struct {
 	Key  string `json:"key" yaml:"key"`
 }
 
-// Volume 引用目标 namespace 中已存在的 PVC；唯一支持的卷来源是 PVC。
+// Volume 的卷来源二选一：已有 PVC 或宿主目录 hostPath。
 type Volume struct {
-	Name                  string                `json:"name" yaml:"name"`
-	PersistentVolumeClaim PersistentVolumeClaim `json:"persistent_volume_claim" yaml:"persistent_volume_claim"`
+	Name                  string                 `json:"name" yaml:"name"`
+	PersistentVolumeClaim *PersistentVolumeClaim `json:"persistent_volume_claim,omitempty" yaml:"persistent_volume_claim,omitempty"`
+	HostPath              *HostPathVolume        `json:"host_path,omitempty" yaml:"host_path,omitempty"`
 }
 
 // PersistentVolumeClaim 是已有的 PVC 引用，claim_name 必须存在于目标 namespace。
 type PersistentVolumeClaim struct {
 	ClaimName string `json:"claim_name" yaml:"claim_name"`
 	ReadOnly  bool   `json:"read_only,omitempty" yaml:"read_only,omitempty"`
+}
+
+// HostPathVolume 挂载宿主机目录；仅适用于单节点或可接受节点亲和差异的场景。
+type HostPathVolume struct {
+	Path string `json:"path" yaml:"path"`
+	Type string `json:"type,omitempty" yaml:"type,omitempty"`
 }
 
 // VolumeMount 把本 AppSpec 的某个 volume 挂载到容器路径。

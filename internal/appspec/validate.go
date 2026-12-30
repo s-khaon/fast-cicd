@@ -358,7 +358,7 @@ func scanForbidden(raw json.RawMessage) []Issue {
 	return issues
 }
 
-// scanVolumePolicy 扫描原始 JSON：volumes 只允许 PVC 来源，挂载不能直接写 claim_name。
+// scanVolumePolicy 扫描原始 JSON：volumes 只允许 PVC 或 host_path 来源，挂载不能直接写 claim_name。
 // 这些字段不在结构体中，用原始 JSON 拦截可给出明确错误码，而不是笼统的反序列化失败。
 func scanVolumePolicy(raw json.RawMessage) []Issue {
 	var root map[string]json.RawMessage
@@ -371,13 +371,13 @@ func scanVolumePolicy(raw json.RawMessage) []Issue {
 		if err := json.Unmarshal(body, &volumes); err == nil {
 			for i, volume := range volumes {
 				for key := range volume {
-					if key == "name" || key == "persistent_volume_claim" {
+					if key == "name" || key == "persistent_volume_claim" || key == "host_path" {
 						continue
 					}
 					issues = append(issues, Issue{
 						Field:    fmt.Sprintf("volumes[%d].%s", i, key),
 						Code:     CodeVolumeInvalid,
-						Message:  "volumes 只支持 persistentVolumeClaim 来源（不做 hostPath/NFS/emptyDir/secret/configMap）",
+						Message:  "volumes 只支持 persistent_volume_claim 或 host_path 来源（不做 NFS/emptyDir/secret/configMap）",
 						Severity: SeverityError,
 					})
 				}
@@ -392,6 +392,22 @@ func scanVolumePolicy(raw json.RawMessage) []Issue {
 								Field:    fmt.Sprintf("volumes[%d].persistent_volume_claim.%s", i, key),
 								Code:     CodeVolumeInvalid,
 								Message:  "persistent_volume_claim 只支持 claim_name 与 read_only",
+								Severity: SeverityError,
+							})
+						}
+					}
+				}
+				if hp, ok := volume["host_path"]; ok {
+					var source map[string]json.RawMessage
+					if err := json.Unmarshal(hp, &source); err == nil {
+						for key := range source {
+							if key == "path" || key == "type" {
+								continue
+							}
+							issues = append(issues, Issue{
+								Field:    fmt.Sprintf("volumes[%d].host_path.%s", i, key),
+								Code:     CodeVolumeInvalid,
+								Message:  "host_path 只支持 path 与 type",
 								Severity: SeverityError,
 							})
 						}

@@ -259,6 +259,7 @@ input.invalid:focus, select.invalid:focus, textarea.invalid:focus { border-color
   border: 1px solid var(--line); border-radius: 10px; background: #fff;
 }
 .volume-row .check-field { min-height: 35px; white-space: nowrap; }
+.volume-row select { height: 35px; }
 .managed-list { display: flex; flex-direction: column; gap: 10px; }
 .managed-row { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
 .managed-row-head { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto; gap: 10px; align-items: end; }
@@ -961,7 +962,7 @@ details.advanced .advanced-body { padding: 2px 0 14px; }
 .kv-row { gap: 8px; }
 .kv-row input { height: 36px; border-radius: 9px; font-size: 12.5px; }
 .volume-row { padding: 14px; border-radius: 12px; border-color: var(--line); gap: 12px; }
-.volume-row input, .volume-row .check-field { height: 40px; min-height: 40px; }
+.volume-row input, .volume-row select, .volume-row .check-field { height: 40px; min-height: 40px; }
 .envfrom-row { padding: 14px; border-radius: 12px; border-color: var(--line); gap: 12px; }
 .envfrom-row input, .envfrom-row select { height: 40px; }
 .wz-subhead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

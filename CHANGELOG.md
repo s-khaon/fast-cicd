@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+## [0.1.65] - 2026-12-30
+
+### Added
+
+- AppSpec `volumes` 新增受限 `host_path` 来源（与 PVC 二选一），支持挂载宿主机目录并同步线上已有 hostPath 卷；仅允许安全绝对路径与 `DirectoryOrCreate`/`Directory`/`FileOrCreate`/`File` 类型，拒绝 `/`、`/etc`、`/proc`、`/sys`、`/dev`、`/var/run` 等系统路径及设备类型。
+- 部署向导「存储卷」支持选择 PVC 或 hostPath（含类型选择），并同步更新校验、渲染、live 同步与 `docs/storage.md`。
+
 ## [0.1.64] - 2026-12-29
 
 ### Fixed

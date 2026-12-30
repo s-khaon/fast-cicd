@@ -205,8 +205,8 @@ func volumeSpec() AppSpec {
 	spec := legacySpec()
 	spec.Ingress = Ingress{Enabled: false}
 	spec.Volumes = []Volume{
-		{Name: "zeta", PersistentVolumeClaim: PersistentVolumeClaim{ClaimName: "pvc-zeta"}},
-		{Name: "alpha", PersistentVolumeClaim: PersistentVolumeClaim{ClaimName: "pvc-alpha", ReadOnly: true}},
+		{Name: "zeta", PersistentVolumeClaim: &PersistentVolumeClaim{ClaimName: "pvc-zeta"}},
+		{Name: "alpha", PersistentVolumeClaim: &PersistentVolumeClaim{ClaimName: "pvc-alpha", ReadOnly: true}},
 	}
 	spec.VolumeMounts = []VolumeMount{
 		{Name: "zeta", MountPath: "/var/lib/zeta", SubPath: "tenant-a"},
@@ -274,7 +274,7 @@ func TestVolumeSchemaValidation(t *testing.T) {
 	}, testOptions("web"))
 	makeInput := func(mutate func(*AppSpec)) ValidationInput {
 		spec := base.Spec
-		spec.Volumes = []Volume{{Name: "data", PersistentVolumeClaim: PersistentVolumeClaim{ClaimName: "app-data"}}}
+		spec.Volumes = []Volume{{Name: "data", PersistentVolumeClaim: &PersistentVolumeClaim{ClaimName: "app-data"}}}
 		spec.VolumeMounts = []VolumeMount{{Name: "data", MountPath: "/data"}}
 		mutate(&spec)
 		return ValidationInput{
@@ -292,6 +292,24 @@ func TestVolumeSchemaValidation(t *testing.T) {
 		{"volume_name_invalid", func(s *AppSpec) { s.Volumes[0].Name = "Data_1" }, CodeVolumeInvalid},
 		{"volume_name_duplicate", func(s *AppSpec) { s.Volumes = append(s.Volumes, s.Volumes[0]) }, CodeVolumeInvalid},
 		{"claim_invalid", func(s *AppSpec) { s.Volumes[0].PersistentVolumeClaim.ClaimName = "App_Data" }, CodeVolumeInvalid},
+		{"host_path_forbidden", func(s *AppSpec) {
+			s.Volumes[0].PersistentVolumeClaim = nil
+			s.Volumes[0].HostPath = &HostPathVolume{Path: "/etc"}
+		}, CodeVolumeInvalid},
+		{"host_path_relative", func(s *AppSpec) {
+			s.Volumes[0].PersistentVolumeClaim = nil
+			s.Volumes[0].HostPath = &HostPathVolume{Path: "data/app"}
+		}, CodeVolumeInvalid},
+		{"host_path_dotdot", func(s *AppSpec) {
+			s.Volumes[0].PersistentVolumeClaim = nil
+			s.Volumes[0].HostPath = &HostPathVolume{Path: "/data/../etc"}
+		}, CodeVolumeInvalid},
+		{"host_path_type_unsupported", func(s *AppSpec) {
+			s.Volumes[0].PersistentVolumeClaim = nil
+			s.Volumes[0].HostPath = &HostPathVolume{Path: "/data/app", Type: "Socket"}
+		}, CodeVolumeInvalid},
+		{"volume_source_missing", func(s *AppSpec) { s.Volumes[0].PersistentVolumeClaim = nil }, CodeVolumeInvalid},
+		{"volume_source_both", func(s *AppSpec) { s.Volumes[0].HostPath = &HostPathVolume{Path: "/data/app"} }, CodeVolumeInvalid},
 		{"mount_missing_volume", func(s *AppSpec) { s.VolumeMounts[0].Name = "other" }, CodeVolumeMountInvalid},
 		{"mount_duplicate_name", func(s *AppSpec) {
 			s.VolumeMounts = append(s.VolumeMounts, VolumeMount{Name: "data", MountPath: "/data-2"})
@@ -302,7 +320,7 @@ func TestVolumeSchemaValidation(t *testing.T) {
 		{"mount_path_dev", func(s *AppSpec) { s.VolumeMounts[0].MountPath = "/dev" }, CodeVolumeMountInvalid},
 		{"mount_path_dotdot", func(s *AppSpec) { s.VolumeMounts[0].MountPath = "/data/../etc" }, CodeVolumeMountInvalid},
 		{"mount_path_duplicate", func(s *AppSpec) {
-			s.Volumes = append(s.Volumes, Volume{Name: "logs", PersistentVolumeClaim: PersistentVolumeClaim{ClaimName: "app-logs"}})
+			s.Volumes = append(s.Volumes, Volume{Name: "logs", PersistentVolumeClaim: &PersistentVolumeClaim{ClaimName: "app-logs"}})
 			s.VolumeMounts = append(s.VolumeMounts, VolumeMount{Name: "logs", MountPath: "/data"})
 		}, CodeVolumeMountInvalid},
 		{"sub_path_absolute", func(s *AppSpec) { s.VolumeMounts[0].SubPath = "/tenant" }, CodeVolumeMountInvalid},
@@ -318,6 +336,35 @@ func TestVolumeSchemaValidation(t *testing.T) {
 	if valid.Status != StatusPendingConfirm {
 		t.Fatalf("valid volumes status = %s issues=%+v", valid.Status, valid.Issues)
 	}
+
+	hostPathSpec := base.Spec
+	hostPathSpec.Volumes = []Volume{{Name: "data", HostPath: &HostPathVolume{Path: "/data/esp-control-web", Type: "DirectoryOrCreate"}}}
+	hostPathSpec.VolumeMounts = []VolumeMount{{Name: "data", MountPath: "/data"}}
+	if got := Validate(ValidationInput{
+		Spec: hostPathSpec, Evidence: base.Evidence, AllowedDigests: []string{testDigest}, RawJSON: mustJSON(hostPathSpec),
+	}); got.Status != StatusPendingConfirm {
+		t.Fatalf("valid hostPath status = %s issues=%+v", got.Status, got.Issues)
+	}
+}
+
+func TestRenderHostPathVolume(t *testing.T) {
+	spec := legacySpec()
+	spec.Ingress = Ingress{Enabled: false}
+	spec.Volumes = []Volume{{Name: "data", HostPath: &HostPathVolume{Path: "/data/esp-control-web", Type: "DirectoryOrCreate"}}}
+	spec.VolumeMounts = []VolumeMount{{Name: "data", MountPath: "/data"}}
+	manifest, err := Render(spec, legacyRenderOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(manifest)
+	for _, want := range []string{
+		"volumes:\n        - name: data\n          hostPath:\n            path: /data/esp-control-web\n            type: DirectoryOrCreate",
+		"volumeMounts:\n            - name: data\n              mountPath: /data",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("manifest missing %q:\n%s", want, text)
+		}
+	}
 }
 
 func TestVolumePolicyRawJSON(t *testing.T) {
@@ -329,13 +376,23 @@ func TestVolumePolicyRawJSON(t *testing.T) {
 		t.Fatalf("legacy spec status = %s issues=%+v", err.Status, err.Issues)
 	}
 
+	hostPathSpec := base.Spec
+	hostPathSpec.Volumes = []Volume{{Name: "data", HostPath: &HostPathVolume{Path: "/etc"}}}
 	hostPath := ValidationInput{
+		Spec:           hostPathSpec,
+		Evidence:       base.Evidence,
+		AllowedDigests: []string{testDigest},
+		RawJSON:        mustJSON(hostPathSpec),
+	}
+	assertIssueCode(t, Validate(hostPath), CodeVolumeInvalid)
+
+	hostPathExtra := ValidationInput{
 		Spec:           base.Spec,
 		Evidence:       base.Evidence,
 		AllowedDigests: []string{testDigest},
-		RawJSON:        []byte(`{"volumes":[{"name":"data","host_path":{"path":"/etc"}}]}`),
+		RawJSON:        []byte(`{"volumes":[{"name":"data","host_path":{"path":"/data/app","read_only":true}}]}`),
 	}
-	assertIssueCode(t, Validate(hostPath), CodeVolumeInvalid)
+	assertIssueCode(t, Validate(hostPathExtra), CodeVolumeInvalid)
 
 	nfs := ValidationInput{
 		Spec:           base.Spec,

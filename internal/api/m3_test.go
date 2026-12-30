@@ -612,7 +612,7 @@ func patchSpecVolumes(t *testing.T, h http.Handler, token string, generated gene
 	}
 	spec.Volumes = []appspec.Volume{{
 		Name:                  "data",
-		PersistentVolumeClaim: appspec.PersistentVolumeClaim{ClaimName: "app-data"},
+		PersistentVolumeClaim: &appspec.PersistentVolumeClaim{ClaimName: "app-data"},
 	}}
 	spec.VolumeMounts = []appspec.VolumeMount{{Name: "data", MountPath: "/var/lib/app", SubPath: "tenant-a"}}
 	rec := doRequest(t, h, http.MethodPatch, "/api/v1/specs/"+generated.Spec.ID.String(),
@@ -634,7 +634,7 @@ func patchSpecVolumes(t *testing.T, h http.Handler, token string, generated gene
 	if err := json.Unmarshal(patched.Spec.AppSpecJSON, &roundTrip); err != nil {
 		t.Fatal(err)
 	}
-	if len(roundTrip.Volumes) != 1 || roundTrip.Volumes[0].PersistentVolumeClaim.ClaimName != "app-data" {
+	if len(roundTrip.Volumes) != 1 || roundTrip.Volumes[0].PersistentVolumeClaim == nil || roundTrip.Volumes[0].PersistentVolumeClaim.ClaimName != "app-data" {
 		t.Fatalf("volumes round trip = %+v", roundTrip.Volumes)
 	}
 	if len(roundTrip.VolumeMounts) != 1 || roundTrip.VolumeMounts[0].MountPath != "/var/lib/app" || roundTrip.VolumeMounts[0].SubPath != "tenant-a" {

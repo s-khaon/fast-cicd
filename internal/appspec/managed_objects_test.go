@@ -184,7 +184,7 @@ func TestManagedObjectsValidation(t *testing.T) {
 			name: "挂载路径与 PVC 挂载冲突",
 			mutate: func(spec *AppSpec) {
 				spec.VolumeMounts = []VolumeMount{{Name: "data", MountPath: "/etc/web"}}
-				spec.Volumes = []Volume{{Name: "data", PersistentVolumeClaim: PersistentVolumeClaim{ClaimName: "data"}}}
+				spec.Volumes = []Volume{{Name: "data", PersistentVolumeClaim: &PersistentVolumeClaim{ClaimName: "data"}}}
 				spec.ConfigMaps = []ConfigMap{{Name: "web-config", MountPath: "/etc/web"}}
 			},
 			wantBad: CodeConfigMapInvalid,

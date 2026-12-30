@@ -358,7 +358,7 @@ const ERROR_HELP = {
   PLAN_EXPIRED: { title: "DeployPlan 已过期", what: "确认后超过有效期，计划不可再用。", steps: ["回到部署第 4 步重新生成 DeployPlan", "确认期间没有修改字段", "立即执行部署"] },
   PLAN_INVALIDATED: { title: "DeployPlan 已失效", what: "字段修改或生成新计划使旧计划失效。", steps: ["重新确认并生成 DeployPlan", "核对摘要后部署"] },
   TARGET_REQUIRED: { title: "缺少 K8s target", what: "部署需要至少一个 target 提供集群、namespace 与域名。", steps: ["添加 Kubernetes target", "namespace 使用项目名推荐值", "保存后回到部署向导"] },
-  VOLUME_INVALID: { title: "存储卷配置不合法", what: "volumes 只支持引用已有 PVC（persistentVolumeClaim），卷名与 claimName 必须是合法 DNS label。", steps: ["卷名与 PVC 名使用小写字母、数字与连字符", "不要使用 hostPath / NFS / emptyDir / secret / configMap", "先在目标 namespace 创建 PVC 再引用"] },
+  VOLUME_INVALID: { title: "存储卷配置不合法", what: "volumes 支持引用已有 PVC（persistent_volume_claim）或宿主机目录（host_path），二者必须二选一。", steps: ["卷名与 PVC 名使用小写字母、数字与连字符", "hostPath 必须是安全的绝对路径（禁止 /etc、/proc、/sys、/dev、/var/run 等系统路径与 ..）", "不要使用 NFS / emptyDir / secret / configMap", "引用 PVC 前先在目标 namespace 创建并确认 Bound"] },
   VOLUME_MOUNT_INVALID: { title: "存储挂载配置不合法", what: "挂载只能通过 name 引用本 AppSpec 的存储卷，路径必须绝对且不能覆盖系统目录。", steps: ["挂载名必须与某个存储卷名一致", "mountPath 使用 /data 这类绝对路径，禁止 /、/proc、/sys、/dev", "subPath 不能以 / 开头，也不能包含 .."] },
   PVC_NOT_FOUND: { title: "引用的 PVC 不存在", what: "部署预检在目标 namespace 中没有找到 AppSpec 引用的 PVC。", steps: ["kubectl -n <namespace> apply 你的 PVC 清单", "确认 PVC 与 target 在同一 namespace", "若权限自检提示缺少 persistentvolumeclaims get，请让管理员补 Role"] },
   PVC_NOT_BOUND: { title: "PVC 尚未 Bound", what: "PVC 存在但未绑定到 PV，容器无法挂载。", steps: ["kubectl -n <namespace> get pvc 查看状态", "检查 StorageClass 与容量是否可满足", "状态为 Bound 后重新部署"] },
@@ -4824,12 +4824,12 @@ function wizardStepNetwork(wizard) {
 
   const storageOpen = wizardSectionOpen(wizard, "storage", volumes.length > 0);
   const storageCard = `<div class="wz-card">
-    ${head("存储卷", "PVC", "只引用目标 namespace 中已存在的 PVC；平台不会创建或删除 PVC。", `<span class="wz-count ${volumes.length ? "on" : ""}">${volumes.length ? `${volumes.length} 个卷` : "未配置"}</span>${helpPop("存储卷只引用目标 namespace 中已存在的 PVC。请先 <code>kubectl apply</code> 并确认状态为 Bound；RWO 卷建议使用 Recreate 策略。<br><br>卷名与挂载名一致；只读挂载请开启「只读」；subPath 可选。")}${toggleBtn("storage", storageOpen)}`)}
+    ${head("存储卷", "PVC / hostPath", "支持引用已有 PVC 或挂载宿主机目录 hostPath；平台不会创建或删除 PVC。", `<span class="wz-count ${volumes.length ? "on" : ""}">${volumes.length ? `${volumes.length} 个卷` : "未配置"}</span>${helpPop("PVC 只引用目标 namespace 中已存在的 PVC，请先 <code>kubectl apply</code> 并确认状态为 Bound；RWO 卷建议使用 Recreate 策略。<br><br><b>hostPath</b> 直接挂载节点目录（如 <code>/data/app</code>），仅适用于单节点或可接受节点差异的场景；禁止系统敏感目录。平台不负责创建或备份目录。<br><br>卷名与挂载名一致；只读挂载请开启「只读」；subPath 可选。")}${toggleBtn("storage", storageOpen)}`)}
     <div class="wz-body" data-wz-body="storage" ${storageOpen ? "" : "hidden"}>
       <div class="preset-row">
         <span class="preset-label"><span class="spark">✦</span>示例</span>
         <button class="preset-chip" type="button" data-action="wizard-preset" data-preset="volume-data">数据目录 /data</button>
-        <span class="hint">会填入卷名 data、PVC ${esc(appName)}-data；PVC 名可按实际集群修改。</span>
+        <span class="hint">默认填入 PVC ${esc(appName)}-data；也可把卷来源切换为 hostPath 并填节点绝对路径。</span>
       </div>
       <div class="volume-list" data-volume-list>${volumeRows(wizard)}</div>
       <div class="wz-actions">
@@ -4930,21 +4930,36 @@ function volumeRowPairs(spec) {
   volumes.forEach((volume) => {
     const name = (volume && volume.name) || "";
     const claim = (volume && volume.persistent_volume_claim) || {};
+    const hostPath = (volume && volume.host_path) || null;
     const mount = (name && mountsByName.get(name)) || {};
     if (name) used.add(name);
-    rows.push({ name, claim: claim.claim_name || "", path: mount.mount_path || "", sub: mount.sub_path || "", ro: !!claim.read_only || !!mount.read_only });
+    const source = hostPath ? `hostPath:${hostPath.type || ""}` : "pvc";
+    const target = hostPath ? (hostPath.path || "") : (claim.claim_name || "");
+    rows.push({ name, source, target, path: mount.mount_path || "", sub: mount.sub_path || "", ro: !!claim.read_only || !!mount.read_only });
   });
   mounts.forEach((mount) => {
     if (!mount || !mount.name || used.has(mount.name)) return;
-    rows.push({ name: mount.name, claim: "", path: mount.mount_path || "", sub: mount.sub_path || "", ro: !!mount.read_only });
+    rows.push({ name: mount.name, source: "pvc", target: "", path: mount.mount_path || "", sub: mount.sub_path || "", ro: !!mount.read_only });
   });
   return rows;
+}
+
+function volumeSourceSelect(selected) {
+  const options = [
+    ["pvc", "PVC"],
+    ["hostPath:", "hostPath（不校验类型）"],
+    ["hostPath:DirectoryOrCreate", "hostPath: DirectoryOrCreate"],
+    ["hostPath:Directory", "hostPath: Directory"],
+    ["hostPath:FileOrCreate", "hostPath: FileOrCreate"],
+    ["hostPath:File", "hostPath: File"],
+  ];
+  return options.map(([value, label]) => `<option value="${value}" ${selected === value ? "selected" : ""}>${label}</option>`).join("");
 }
 
 function volumeRowHtml(row, index) {
   return `<div class="volume-row" data-volume-row>
     <label class="field">卷名<input data-vol-name value="${esc(row.name)}" placeholder="data"></label>
-    <label class="field">PVC 名<input data-vol-claim value="${esc(row.claim)}" placeholder="app-data"></label>
+    <label class="field">来源 / PVC 名或宿主机路径<select data-vol-source>${volumeSourceSelect(row.source || "pvc")}</select><input data-vol-target value="${esc(row.target || "")}" placeholder="app-data 或 /data/esp-control-web"></label>
     <label class="field">挂载路径<input data-vol-path value="${esc(row.path)}" placeholder="/data"></label>
     <label class="field">subPath（可选）<input data-vol-sub value="${esc(row.sub)}" placeholder="可选"></label>
     <label class="check-field"><input type="checkbox" data-vol-ro ${row.ro ? "checked" : ""}><span>只读</span></label>
@@ -4957,9 +4972,9 @@ function volumeRows(wizard) {
   const extra = Math.max(0, Number(wizard.volumeRowsExtra) || 0);
   const html = rows.map((row, index) => volumeRowHtml(row, index));
   for (let i = 0; i < extra; i += 1) {
-    html.push(volumeRowHtml({ name: "", claim: "", path: "", sub: "", ro: false }, rows.length + i));
+    html.push(volumeRowHtml({ name: "", source: "pvc", target: "", path: "", sub: "", ro: false }, rows.length + i));
   }
-  if (!html.length) return `<div class="empty-inline">未配置存储卷。需要持久化时点击「添加存储卷」并填写目标 namespace 中已存在的 PVC。</div>`;
+  if (!html.length) return `<div class="empty-inline">未配置存储卷。需要持久化时点击「添加存储卷」，选择已有 PVC 或 hostPath 宿主机目录。</div>`;
   return html.join("");
 }
 
@@ -5079,9 +5094,10 @@ function wizardStepHealth(wizard) {
 function storageSummary(spec) {
   const volumes = Array.isArray(spec.volumes) ? spec.volumes : [];
   const mounts = Array.isArray(spec.volume_mounts) ? spec.volume_mounts : [];
-  if (!volumes.length) return "未引用 PVC";
+  if (!volumes.length) return "未配置存储卷";
   return volumes.map((volume) => {
-    const claim = (volume.persistent_volume_claim && volume.persistent_volume_claim.claim_name) || "—";
+    const hostPath = volume.host_path || null;
+    const claim = hostPath ? `hostPath ${hostPath.path || "—"}${hostPath.type ? ` (${hostPath.type})` : ""}` : ((volume.persistent_volume_claim && volume.persistent_volume_claim.claim_name) || "—");
     const mount = mounts.find((item) => item && item.name === volume.name) || {};
     const readOnly = (volume.persistent_volume_claim && volume.persistent_volume_claim.read_only) || mount.read_only;
     const sub = mount.sub_path ? `（subPath ${mount.sub_path}）` : "";
@@ -6494,7 +6510,7 @@ function renderCliAccess() {
   const canRead = can("agent_token.read");
   const canManage = can("agent_token.manage");
   const serverUrl = location.origin;
-  const version = state.serverVersion || "0.1.64";
+  const version = state.serverVersion || "0.1.65";
   const installCommand = cliInstallCommand(serverUrl);
   const docsUrl = `${serverUrl}/cli.md`;
   const prompt = cliAgentPrompt(serverUrl);
@@ -9124,8 +9140,10 @@ function syncWizardForm() {
     const dnsLabel = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
     const configKeyRe = /^[A-Za-z0-9]([A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$/;
     const blockedPath = (path) => path === "/" || ["/proc", "/sys", "/dev"].some((blocked) => path === blocked || path.startsWith(blocked + "/"));
+    const blockedHostPath = (path) => path === "/" || ["/boot", "/dev", "/etc", "/proc", "/root", "/run", "/sys", "/var/run", "/var/lib/kubelet", "/var/lib/rancher", "/var/lib/docker", "/var/lib/containerd"].some((blocked) => path === blocked || path.startsWith(blocked + "/"));
+    const hostPathTypes = ["", "DirectoryOrCreate", "Directory", "FileOrCreate", "File"];
     const appName = (spec.app && spec.app.name) || "";
-    // 挂载路径全局查重：PVC、ConfigMap、Secret 的挂载不能互相覆盖。
+    // 挂载路径全局查重：PVC、hostPath、ConfigMap、Secret 的挂载不能互相覆盖。
     const mountRefs = [];
     const rows = Array.from(form.querySelectorAll("[data-volume-row]"));
     const volumes = [];
@@ -9134,16 +9152,18 @@ function syncWizardForm() {
     let emptyRows = 0;
     rows.forEach((row, index) => {
       const nameInput = row.querySelector("[data-vol-name]");
-      const claimInput = row.querySelector("[data-vol-claim]");
+      const sourceInput = row.querySelector("[data-vol-source]");
+      const targetInput = row.querySelector("[data-vol-target]");
       const pathInput = row.querySelector("[data-vol-path]");
       const subInput = row.querySelector("[data-vol-sub]");
       const roInput = row.querySelector("[data-vol-ro]");
       const name = nameInput ? nameInput.value.trim() : "";
-      const claim = claimInput ? claimInput.value.trim() : "";
+      const source = sourceInput ? sourceInput.value : "pvc";
+      const target = targetInput ? targetInput.value.trim() : "";
       const mountPath = pathInput ? pathInput.value.trim() : "";
       const subPath = subInput ? subInput.value.trim() : "";
       const readOnly = !!(roInput && roInput.checked);
-      if (!name && !claim && !mountPath && !subPath) {
+      if (!name && !target && !mountPath && !subPath) {
         emptyRows += 1;
         return;
       }
@@ -9152,8 +9172,13 @@ function syncWizardForm() {
       else if (!dnsLabel.test(name)) fail(nameInput, `${label}：卷名需符合 DNS-1123`);
       else if (usedNames.has(name)) fail(nameInput, `${label}：卷名重复`);
       usedNames.add(name);
-      if (!claim) fail(claimInput, `${label}：PVC 名不能为空`);
-      else if (!dnsLabel.test(claim)) fail(claimInput, `${label}：PVC 名需符合 DNS-1123`);
+      const isHostPath = source.startsWith("hostPath:");
+      if (!target) fail(targetInput, `${label}：${isHostPath ? "宿主机路径" : "PVC 名"}不能为空`);
+      else if (isHostPath) {
+        if (!target.startsWith("/")) fail(targetInput, `${label}：hostPath 必须是绝对路径`);
+        else if (blockedHostPath(target)) fail(targetInput, `${label}：禁止使用系统路径 ${target}`);
+        else if (target.split("/").includes("..")) fail(targetInput, `${label}：hostPath 不得包含 ..`);
+      } else if (!dnsLabel.test(target)) fail(targetInput, `${label}：PVC 名需符合 DNS-1123`);
       if (!mountPath) fail(pathInput, `${label}：挂载路径不能为空`);
       else if (!mountPath.startsWith("/")) fail(pathInput, `${label}：挂载路径必须是绝对路径`);
       else if (blockedPath(mountPath)) fail(pathInput, `${label}：禁止挂载到 ${mountPath}`);
@@ -9164,7 +9189,13 @@ function syncWizardForm() {
         else if (subPath.split("/").includes("..")) fail(subInput, `${label}：subPath 不得包含 ..`);
       }
       if (name) {
-        volumes.push({ name, persistent_volume_claim: { claim_name: claim, read_only: readOnly } });
+        if (isHostPath) {
+          const hostType = source.slice("hostPath:".length);
+          if (!hostPathTypes.includes(hostType)) fail(sourceInput, `${label}：hostPath 类型不受支持`);
+          volumes.push({ name, host_path: { path: target, ...(hostType ? { type: hostType } : {}) } });
+        } else {
+          volumes.push({ name, persistent_volume_claim: { claim_name: target, read_only: readOnly } });
+        }
         mounts.push({ name, mount_path: mountPath, sub_path: subPath, read_only: readOnly });
       }
     });

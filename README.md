@@ -3,7 +3,7 @@
 给「已经有 Dockerfile 和 Kubernetes、发布还在手写 YAML」的小团队，一条 15 分钟跑通的路径：
 **接仓库 → 构建镜像 → AI 补全 AppSpec → 人工确认 → 部署到指定 namespace → 一键回滚。**
 
-当前版本 **0.1.64**（MVP + 运维增强）· Apache-2.0 · Go 1.25 · Kubernetes ≥ v1.27（默认验证 K3s）
+当前版本 **0.1.65**（MVP + 运维增强）· Apache-2.0 · Go 1.25 · Kubernetes ≥ v1.27（默认验证 K3s）
 
 ![架构](docs/assets/architecture.svg)
 
@@ -27,7 +27,7 @@ fast-cicd 把这条链路收进一个自托管平台：**平台不安装/不升�
 | 触发 | 手动构建；GitHub / 自建 GitLab Webhook push/tag 自动触发构建，精确分支/tag 白名单；项目级自动发布规则（分支/Tag、通配符/精确/正则、优先级、目标环境）；GitHub HMAC-SHA256 签名与 GitLab Token 校验，事件幂等去重 |
 | 构建 | rootless BuildKit Runner（pull 模型），无 `docker.sock`、无 `privileged`/`hostPath`；构建参数与 `--secret`；代理与镜像源；Harbor digest 回读；SSE 日志与失败分类；幂等构建；项目级构建并发上限与排队（`max_concurrent_builds`）；租约过期构建后台自动回收（重排或失败收敛）；构建上下文依赖清单生成 CycloneDX SBOM、产物 Ed25519 证明与验签 |
 | AI AppSpec | 从 Dockerfile、已有 K8s 清单、`.env.example` 抽取证据（文件 + 行号）；固定 Schema；逐字段置信度；内置规则 Provider 离线可用，可接 OpenAI 兼容网关 |
-| 确认闸门 | 语义校验拦截端口、digest、privileged、hostPath、hostNetwork、Ingress host 冲突；确定性渲染；清单预览与 diff；不可变 DeployPlan（默认 30 分钟过期） |
+| 确认闸门 | 语义校验拦截端口、digest、privileged、任意 hostPath 注入（仅接受 `volumes[].host_path` 安全路径）、hostNetwork、Ingress host 冲突；确定性渲染；清单预览与 diff；不可变 DeployPlan（默认 30 分钟过期） |
 | 部署 | 预检（namespace/RBAC、ResourceQuota、host 冲突、仓库可达、imagePullSecret）→ server-side apply → rollout/readiness；Pod 状态与日志；revision、部署详情与故障诊断（实时状态/事件/日志聚合、根因与排查建议）；部署详情实时展示平台托管 ConfigMap / Secret 的名称、类型与键名（不读取 Secret 值） |
 | 环境晋级 | 项目可配置多个有序部署环境（各绑定 target/namespace），项目概览展示环境晋级链、最近部署与直达部署入口；向导选择环境；成功部署一键晋级到下一环境，可 opt-in 自动晋级；按环境可配置审批开关、人数（1-5 人）与有效期（5-10080 分钟，默认 24h，默认关闭，发起人不可审批自己的请求）；审批请求/通过/拒绝/过期/催办推送通知、人工催办与过期前自动提醒；复用镜像 digest 重新生成目标环境 spec/plan 并部署，不重新构建 |
 | 回滚 | 失败自动回滚（CrashLoop、readiness/rollout 超时）；手动回滚支持上一成功 revision 与任意历史成功 revision（详情页列出候选），确认前展示 AppSpec/digest 差异；重新渲染历史 spec 并 apply，**不重新构建**、不依赖 `kubectl rollout undo` |
@@ -76,7 +76,7 @@ fast-cicd 把这条链路收进一个自托管平台：**平台不安装/不升�
 ```bash
 # 1. 安装（首次安装会生成主密钥、会话密钥、数据库密码、Runner 令牌与管理员初始密码）
 helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
-  --version 0.1.64 \
+  --version 0.1.65 \
   --namespace fast-cicd --create-namespace \
   --set ingress.host=fast-cicd.example.com
 
@@ -100,32 +100,32 @@ EMAIL=admin@example.com PASSWORD='<初始密码>' \
   浏览器不会回传会话 Cookie，表现为“登录后仍是未认证”。
 
 ```bash
-helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd --version 0.1.64 \
+helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd --version 0.1.65 \
   -n fast-cicd --create-namespace --set ingress.host=fast-cicd.example.com \
   --set config.cookieSecure=false   # 仅本地 HTTP 调试
 kubectl -n fast-cicd port-forward svc/fast-cicd 8080:80
 # 浏览器打开 http://127.0.0.1:8080
 ```
 
-默认镜像 tag 为 `v0.1.64`：`image.tag` / `runner.image.tag` 留空时 chart 取 `v<appVersion>`，与 release 流水线推送的 `vX.Y.Z` 一致（不会回退到 `latest`）。使用自建仓库（如腾讯云 CCR）或自定义版本时显式覆盖：
+默认镜像 tag 为 `v0.1.65`：`image.tag` / `runner.image.tag` 留空时 chart 取 `v<appVersion>`，与 release 流水线推送的 `vX.Y.Z` 一致（不会回退到 `latest`）。使用自建仓库（如腾讯云 CCR）或自定义版本时显式覆盖：
 
 ```bash
 helm install fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
-  --version 0.1.64 -n fast-cicd --create-namespace \
+  --version 0.1.65 -n fast-cicd --create-namespace \
   --set image.repository=ccr.ccs.tencentyun.com/<namespace>/fast-cicd \
-  --set image.tag=v0.1.64 \
+  --set image.tag=v0.1.65 \
   --set runner.image.repository=ccr.ccs.tencentyun.com/<namespace>/fast-cicd-runner \
-  --set runner.image.tag=v0.1.64
+  --set runner.image.tag=v0.1.65
 ```
 
 ### 方式 B：本地 Helm chart（当前仓库）
 
 ```bash
 # 1. 构建并推送两个镜像（只有这一步需要 Docker/BuildKit）
-docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.64 .
-docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:v0.1.64 .
-docker push registry.example.com/fast-cicd/fast-cicd:v0.1.64
-docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.64
+docker build -t registry.example.com/fast-cicd/fast-cicd:v0.1.65 .
+docker build -f Dockerfile.runner -t registry.example.com/fast-cicd/fast-cicd-runner:v0.1.65 .
+docker push registry.example.com/fast-cicd/fast-cicd:v0.1.65
+docker push registry.example.com/fast-cicd/fast-cicd-runner:v0.1.65
 
 # 2. 安装（示例 values 只使用保留域名，按需替换）
 helm install fast-cicd ./deploy/helm/fast-cicd \
@@ -134,7 +134,7 @@ helm install fast-cicd ./deploy/helm/fast-cicd \
   --set ingress.host=fast-cicd.example.com
 ```
 
-本地 chart 同样默认取 `v0.1.64`；自建仓库构建的镜像需与默认 tag 一致，或用 `--set image.repository=... --set image.tag=v0.1.64 --set runner.image.repository=... --set runner.image.tag=v0.1.64` 覆盖。
+本地 chart 同样默认取 `v0.1.65`；自建仓库构建的镜像需与默认 tag 一致，或用 `--set image.repository=... --set image.tag=v0.1.65 --set runner.image.repository=... --set runner.image.tag=v0.1.65` 覆盖。
 
 ### 方式 C：kustomize 离线
 
@@ -156,7 +156,7 @@ HARBOR_URL=https://harbor.example.com bash scripts/install-check.sh
 
 ```bash
 helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
-  --version 0.1.64 -n fast-cicd --reuse-values
+  --version 0.1.65 -n fast-cicd --reuse-values
 # 或：helm upgrade fast-cicd ./deploy/helm/fast-cicd -n fast-cicd -f <values> --reuse-values
 ```
 
@@ -174,7 +174,7 @@ P1-lite 只替换控制面 Deployment 中 `migrate` 与 `control-plane` 两个 i
 
 ```bash
 helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
-  --version 0.1.64 -n fast-cicd --reuse-values \
+  --version 0.1.65 -n fast-cicd --reuse-values \
   --set selfManagement.lite.enabled=true
   # 可选：--set selfManagement.lite.repository=<registry>/<repo>
 ```
@@ -183,7 +183,7 @@ helm upgrade fast-cicd oci://ghcr.io/s-khaon/charts/fast-cicd \
 - 私有仓库请配置 `imagePullSecrets`；chart 会把 `.Values.imagePullSecrets` 同时挂到控制面与 upgrader SA，Job 也会复制当前 Deployment 的 pull secrets。
 - 启用后控制面使用 dispatcher SA 创建 Job；Job 内 upgrader SA 只能 patch 指定 Deployment 的两个 image。
 - 平台管理员在控制台“设置与审计 → 平台升级”输入 `repo@sha256:<64hex>`，确认后 Job 执行并轮询 rollout/`readyz`；失败自动把镜像换回旧值。
-- **0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.64。0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。
+- **0.1.4 起可在页面自升级；0.1.3 及更早（尤其私有仓库）必须先 `helm upgrade` 到 0.1.4**，再在页面升级到 0.1.65。0.1.2 及更早没有 `self-upgrade` 子命令，同样必须先用 Helm。
 - **Helm 升级会覆盖镜像**：每次 `helm upgrade` 都会把 image 重置为 chart values；升级后需在页面重新应用期望 digest，或直接把 chart `image.tag` 设为期望版本。
 - 关闭 `selfManagement.lite.enabled` 时渲染结果与 v0.1.2 字节级一致，API 返回 `SELF_UPGRADE_DISABLED`。
 

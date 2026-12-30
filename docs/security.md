@@ -1,4 +1,4 @@
-# 安全模型（v0.1.64）
+# 安全模型（v0.1.65）
 
 ## 信任边界
 
@@ -344,7 +344,7 @@ namespace 列表通常被拒绝，此时接口返回 `limited=true` 且只显示
 - plan 在确认时生成，包含 `plan_hash`、`app_spec_hash`、`image_digest`、target、namespace、manifest 与 diff。
 - `plan_hash` 绑定签发时间，重新确认得到新 plan；字段改动、新 revision 或重新确认都会把旧 plan 标记为失效。
 - plan 默认 30 分钟过期；每次部署前重新校验 plan 未过期、未使用、未失效且操作者仍有权限，并在同一个事务中原子占用。
-- 渲染清单固定注入 `runAsNonRoot`、`allowPrivilegeEscalation: false` 与 `seccompProfile: RuntimeDefault`；不接受用户透传 securityContext。`volumes` 只接受对已有 PVC 的引用（`persistentVolumeClaim`），拒绝 hostPath/NFS/emptyDir/secret/configMap 等来源。
+- 渲染清单固定注入 `runAsNonRoot`、`allowPrivilegeEscalation: false` 与 `seccompProfile: RuntimeDefault`；不接受用户透传 securityContext。`volumes` 支持已有 PVC 引用（`persistent_volume_claim`）与受限 hostPath（`host_path`，仅允许安全绝对路径与 Directory/File 类型，拒绝 `/`、`/etc`、`/proc`、`/sys`、`/dev`、`/var/run` 等系统路径及 Socket/CharDevice/BlockDevice），拒绝 NFS/emptyDir/secret/configMap 等其他来源。
 
 ## 部署执行（M3）
 

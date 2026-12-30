@@ -29,7 +29,7 @@
 |---|---|---|
 | 5 类仓库生成 AppSpec，必填自动填充率 ≥ 80%，错误值不被标为高置信度 | `ExtractFacts` + `BuildBaseline`；AI 仅补缺口且置信度 ≤ 0.65 | `go test ./internal/appspec`（`TestFiveRepoAutoFill`） |
 | 每个字段可看到来源（文件 + 行号） | YAML/Dockerfile 解析记录行号，证据写入 `evidence_json` | `go test ./internal/appspec` |
-| 6 类输入被语义校验拦截 | 端口 ⊆ EXPOSE、镜像 digest、privileged、hostPath、hostNetwork、host 冲突 | `go test ./internal/appspec`（`TestValidateSemanticInterceptions`） |
+| 6 类输入被语义校验拦截 | 端口 ⊆ EXPOSE、镜像 digest、privileged、非准入 hostPath 注入、hostNetwork、host 冲突 | `go test ./internal/appspec`（`TestValidateSemanticInterceptions`） |
 | 同一 AppSpec 渲染两次字节一致 | 固定模板、固定 labels、无时间戳/随机数 | `go test ./internal/appspec`（`TestRenderDeterministic`） |
 | 未确认 spec 无法部署；伪造/过期 plan 被拒绝 | deploy 入口只接受未过期、未使用、未失效且 hash 匹配的 plan | `go test ./internal/api`（`TestM3PlanExpiredAndUsedRejected`） |
 | AI 服务没有 kubeconfig、没有 apply 调用 | 发送给模型的内容仅为 Facts + AppSpec 骨架；HTTP Provider 无 apply 路径 | `go test ./internal/ai` |

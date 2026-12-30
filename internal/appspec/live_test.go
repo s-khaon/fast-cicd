@@ -51,7 +51,7 @@ func TestBuildBaselineWithLiveInheritsClusterState(t *testing.T) {
 			TLS:      true,
 		},
 		Strategy:     &Strategy{Type: "RollingUpdate", MaxSurge: "25%", MaxUnavailable: "0"},
-		Volumes:      []Volume{{Name: "data", PersistentVolumeClaim: PersistentVolumeClaim{ClaimName: "web-data"}}},
+		Volumes:      []Volume{{Name: "data", PersistentVolumeClaim: &PersistentVolumeClaim{ClaimName: "web-data"}}},
 		VolumeMounts: []VolumeMount{{Name: "data", MountPath: "/data"}},
 		ConfigMaps:   []ConfigMap{{Name: "web-config", Data: map[string]string{"APP_MODE": "prod"}}},
 		Secrets:      []ManagedSecret{{Name: "web-secret", StringData: map[string]string{"PASSWORD": "cluster-secret-value"}}},

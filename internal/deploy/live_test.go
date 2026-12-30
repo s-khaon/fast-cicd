@@ -163,7 +163,7 @@ func TestReadLiveExtractsDeploymentServiceIngressAndManagedObjects(t *testing.T)
 	if live.Ingress == nil || !live.Ingress.Enabled || live.Ingress.Host != "web.prod.example.com" || live.Ingress.TLSSecret != "web-tls" {
 		t.Fatalf("ingress = %+v", live.Ingress)
 	}
-	if len(live.Volumes) != 1 || live.Volumes[0].PersistentVolumeClaim.ClaimName != "web-data" || len(live.VolumeMounts) != 1 {
+	if len(live.Volumes) != 1 || live.Volumes[0].PersistentVolumeClaim == nil || live.Volumes[0].PersistentVolumeClaim.ClaimName != "web-data" || len(live.VolumeMounts) != 1 {
 		t.Fatalf("volumes = %+v mounts=%+v", live.Volumes, live.VolumeMounts)
 	}
 	if len(live.ConfigMaps) != 1 || live.ConfigMaps[0].Name != "web-config" || live.ConfigMaps[0].MountPath != "/etc/web" || live.ConfigMaps[0].Data["APP_MODE"] != "prod" {
@@ -173,6 +173,51 @@ func TestReadLiveExtractsDeploymentServiceIngressAndManagedObjects(t *testing.T)
 		t.Fatalf("secrets = %+v", live.Secrets)
 	}
 }
+
+func TestReadLiveHostPathVolume(t *testing.T) {
+	ctx := context.Background()
+	labels := map[string]string{"app.kubernetes.io/name": "web", "app.kubernetes.io/instance": "web"}
+	replicas := int32(1)
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "app-a", Labels: labels},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: &replicas,
+			Selector: &metav1.LabelSelector{MatchLabels: labels},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: labels},
+				Spec: corev1.PodSpec{
+					Volumes: []corev1.Volume{{
+						Name: "data",
+						VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
+							Path: "/data/esp-control-web", Type: hostPathTypePtr(corev1.HostPathDirectoryOrCreate),
+						}},
+					}},
+					Containers: []corev1.Container{{
+						Name:  "web",
+						Image: "ccr.ccs.tencentyun.com/skhaon/esp-control-web:v0.2.0",
+						VolumeMounts: []corev1.VolumeMount{{
+							Name: "data", MountPath: "/data",
+						}},
+					}},
+				},
+			},
+		},
+	}
+	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "app-a"}}
+	cluster := NewKubeClusterWithClients(kube.AuthPayload{}, fake.NewSimpleClientset(dep, svc), nil)
+	live, err := cluster.ReadLive(ctx, "app-a", "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(live.Volumes) != 1 || live.Volumes[0].HostPath == nil || live.Volumes[0].HostPath.Path != "/data/esp-control-web" || live.Volumes[0].HostPath.Type != "DirectoryOrCreate" {
+		t.Fatalf("volumes = %+v", live.Volumes)
+	}
+	if len(live.VolumeMounts) != 1 || live.VolumeMounts[0].MountPath != "/data" {
+		t.Fatalf("mounts = %+v", live.VolumeMounts)
+	}
+}
+
+func hostPathTypePtr(t corev1.HostPathType) *corev1.HostPathType { return &t }
 
 func TestReadLiveNotFoundReturnsFoundFalse(t *testing.T) {
 	cluster := NewKubeClusterWithClients(kube.AuthPayload{}, fake.NewSimpleClientset(), nil)

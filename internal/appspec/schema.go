@@ -83,7 +83,11 @@ const SchemaJSON = `{
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "persistent_volume_claim"],
+        "required": ["name"],
+        "oneOf": [
+          {"required": ["persistent_volume_claim"]},
+          {"required": ["host_path"]}
+        ],
         "properties": {
           "name": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"},
           "persistent_volume_claim": {
@@ -93,6 +97,15 @@ const SchemaJSON = `{
             "properties": {
               "claim_name": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"},
               "read_only": {"type": "boolean"}
+            }
+          },
+          "host_path": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path"],
+            "properties": {
+              "path": {"type": "string", "pattern": "^/"},
+              "type": {"type": "string", "enum": ["", "DirectoryOrCreate", "Directory", "FileOrCreate", "File"]}
             }
           }
         }
@@ -501,8 +514,19 @@ func volumeSchemaIssues(spec AppSpec) []SchemaProblem {
 			add(field+".name", CodeVolumeInvalid, "存储卷名重复")
 		}
 		names[volume.Name] = true
-		if !labelPattern.MatchString(volume.PersistentVolumeClaim.ClaimName) {
+		if (volume.PersistentVolumeClaim == nil) == (volume.HostPath == nil) {
+			add(field, CodeVolumeInvalid, "存储卷必须在 persistent_volume_claim 与 host_path 中二选一")
+		}
+		if volume.PersistentVolumeClaim != nil && !labelPattern.MatchString(volume.PersistentVolumeClaim.ClaimName) {
 			add(field+".persistent_volume_claim.claim_name", CodeVolumeInvalid, "claimName 必须是合法 DNS label")
+		}
+		if volume.HostPath != nil {
+			if !ValidHostPath(volume.HostPath.Path) {
+				add(field+".host_path.path", CodeVolumeInvalid, "hostPath 必须是安全的绝对路径（禁止 /、/etc、/proc、/sys、/dev、/var/run 等系统路径与 ..）")
+			}
+			if !SupportedHostPathType(volume.HostPath.Type) {
+				add(field+".host_path.type", CodeVolumeInvalid, "hostPath type 仅支持 DirectoryOrCreate、Directory、FileOrCreate、File")
+			}
 		}
 	}
 	paths := map[string]bool{}
@@ -539,6 +563,35 @@ func volumeSchemaIssues(spec AppSpec) []SchemaProblem {
 		}
 	}
 	return problems
+}
+
+// SupportedHostPathType 仅允许目录/普通文件类 hostPath，拒绝 Socket/CharDevice/BlockDevice。
+func SupportedHostPathType(t string) bool {
+	switch t {
+	case "", "DirectoryOrCreate", "Directory", "FileOrCreate", "File":
+		return true
+	}
+	return false
+}
+
+// ValidHostPath 校验宿主机路径为绝对路径且不落入系统敏感目录。
+func ValidHostPath(path string) bool {
+	if !strings.HasPrefix(path, "/") || containsDotDot(path) {
+		return false
+	}
+	cleaned := strings.TrimSuffix(path, "/")
+	if cleaned == "" {
+		return false
+	}
+	for _, blocked := range []string{
+		"/boot", "/dev", "/etc", "/proc", "/root", "/run", "/sys",
+		"/var/run", "/var/lib/kubelet", "/var/lib/rancher", "/var/lib/docker", "/var/lib/containerd",
+	} {
+		if cleaned == blocked || strings.HasPrefix(cleaned, blocked+"/") {
+			return false
+		}
+	}
+	return true
 }
 
 // forbiddenMountPath 禁止挂载到根与系统目录，避免覆盖容器运行所需路径。

@@ -65,7 +65,7 @@ QUEUED → DEPLOYING → SUCCEEDED
 | `PVC_NOT_FOUND` | 引用的 PVC 不存在 | 先 `kubectl apply` PVC，确认与 target 同 namespace |
 | `PVC_NOT_BOUND` | PVC 未绑定 PV | `kubectl get pvc` 查看 StorageClass/容量，`Bound` 后重试 |
 
-存储卷只引用已有 PVC，平台不创建、不扩容、不删除 PVC，也不做快照与备份；写法、校验与 RWO 注意事项见 [storage.md](storage.md)。
+存储卷支持引用已有 PVC 或受限 hostPath（宿主机目录），平台不创建、不扩容、不删除 PVC，也不管理宿主机目录或做备份；写法、校验与注意事项见 [storage.md](storage.md)。
 
 自动回滚仅覆盖 `CRASH_LOOP_BACKOFF`、`READINESS_TIMEOUT`、`ROLLOUT_TIMEOUT`；其余失败保持 `FAILED`，由用户决定手动回滚或修复后重试。
 

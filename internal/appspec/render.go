@@ -250,13 +250,18 @@ type k8sPodSpec struct {
 	ImagePullSecrets []k8sLocalObjectReference `yaml:"imagePullSecrets,omitempty"`
 }
 
-// k8sVolume 只渲染 persistentVolumeClaim / configMap / secret，
-// 因此不会出现 hostPath 等宿主访问。
+// k8sVolume 渲染 persistentVolumeClaim / hostPath / configMap / secret。
 type k8sVolume struct {
 	Name                  string                    `yaml:"name"`
 	PersistentVolumeClaim *k8sPersistentVolumeClaim `yaml:"persistentVolumeClaim,omitempty"`
+	HostPath              *k8sHostPath              `yaml:"hostPath,omitempty"`
 	ConfigMap             *k8sConfigMapVolume       `yaml:"configMap,omitempty"`
 	Secret                *k8sSecretVolume          `yaml:"secret,omitempty"`
+}
+
+type k8sHostPath struct {
+	Path string `yaml:"path"`
+	Type string `yaml:"type,omitempty"`
 }
 
 type k8sConfigMapVolume struct {
@@ -489,7 +494,7 @@ func buildDeployment(spec AppSpec, meta k8sMetadata, labels, annotations map[str
 	}
 }
 
-// buildVolumes 按 name 排序生成 Pod 级 PVC 引用，保证同一输入两次渲染字节一致。
+// buildVolumes 按 name 排序生成 Pod 级卷引用，保证同一输入两次渲染字节一致。
 func buildVolumes(volumes []Volume) []k8sVolume {
 	if len(volumes) == 0 {
 		return nil
@@ -498,13 +503,17 @@ func buildVolumes(volumes []Volume) []k8sVolume {
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
 	out := make([]k8sVolume, 0, len(sorted))
 	for _, v := range sorted {
-		out = append(out, k8sVolume{
-			Name: v.Name,
-			PersistentVolumeClaim: &k8sPersistentVolumeClaim{
+		volume := k8sVolume{Name: v.Name}
+		switch {
+		case v.PersistentVolumeClaim != nil:
+			volume.PersistentVolumeClaim = &k8sPersistentVolumeClaim{
 				ClaimName: v.PersistentVolumeClaim.ClaimName,
 				ReadOnly:  v.PersistentVolumeClaim.ReadOnly,
-			},
-		})
+			}
+		case v.HostPath != nil:
+			volume.HostPath = &k8sHostPath{Path: v.HostPath.Path, Type: v.HostPath.Type}
+		}
+		out = append(out, volume)
 	}
 	return out
 }

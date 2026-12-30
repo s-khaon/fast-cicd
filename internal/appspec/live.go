@@ -339,7 +339,17 @@ func cloneSecrets(in []ManagedSecret) []ManagedSecret {
 
 func cloneVolumes(in []Volume) []Volume {
 	out := make([]Volume, len(in))
-	copy(out, in)
+	for i, item := range in {
+		out[i] = item
+		if item.PersistentVolumeClaim != nil {
+			pvc := *item.PersistentVolumeClaim
+			out[i].PersistentVolumeClaim = &pvc
+		}
+		if item.HostPath != nil {
+			hp := *item.HostPath
+			out[i].HostPath = &hp
+		}
+	}
 	return out
 }
 

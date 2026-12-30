@@ -240,6 +240,9 @@ func (s *Server) executeDeployment(ctx context.Context, deployment model.Deploym
 		preflightIn.Hosts = []string{appSpec.Ingress.Host}
 	}
 	for _, volume := range appSpec.Volumes {
+		if volume.PersistentVolumeClaim == nil {
+			continue
+		}
 		preflightIn.PVCs = append(preflightIn.PVCs, deploy.PVCClaim{
 			ClaimName: volume.PersistentVolumeClaim.ClaimName,
 			ReadOnly:  volume.PersistentVolumeClaim.ReadOnly,
