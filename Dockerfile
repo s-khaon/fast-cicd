@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # syntax=docker/dockerfile:1
 
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 # 平台会注入 GOPROXY 构建参数；显式声明后 RUN 才能读到并避免走默认 proxy.golang.org。
