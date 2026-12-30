@@ -74,8 +74,9 @@ func init() {
 		"deploy": {
 			"plan": {mutating: true, flags: map[string]flagKind{
 				"project": flagString, "environment": flagString, "build": flagString, "artifact": flagString,
-				"ingress-host": flagString, "sync-cluster": flagBool, "spec-file": flagString, "ai-provider": flagString,
-			}, usage: "fast-cicd deploy plan --project <project-id> --environment <env> --build <build-id> [--artifact <artifact-id>] [--ingress-host <host>] [--sync-cluster=false] [--spec-file <appspec-patch.json>] [--json]",
+				"ingress-host": flagString, "sync-cluster": flagBool, "spec-file": flagString,
+				"set-env": flagMulti, "unset-env": flagMulti, "ai-provider": flagString,
+			}, usage: "fast-cicd deploy plan --project <project-id> --environment <env> [--build <build-id>] [--artifact <artifact-id>] [--ingress-host <host>] [--sync-cluster=false] [--spec-file <appspec-patch.json>] [--set-env KEY=VALUE|KEY=@secret/NAME/KEY|KEY=@configmap/NAME/KEY ...] [--unset-env KEY ...] [--json]",
 				run: runDeployPlan},
 			"show-plan": {flags: map[string]flagKind{}, usage: "fast-cicd deploy show-plan <plan-hash> [--json]", run: runDeployShowPlan},
 			"diff":      {flags: map[string]flagKind{}, usage: "fast-cicd deploy diff <plan-hash> [--json]", run: runDeployDiff},
@@ -209,6 +210,123 @@ func mergeSpecPatch(base, patch map[string]any) map[string]any {
 	return out
 }
 
+// envOverrides 保存 --set-env / --unset-env 解析结果，按变量名合并，保留其余 env 与 Secret 引用。
+type envOverrides struct {
+	sets   []map[string]any
+	unsets map[string]bool
+}
+
+func (o envOverrides) enabled() bool {
+	return len(o.sets) > 0 || len(o.unsets) > 0
+}
+
+func (o envOverrides) note() string {
+	names := map[string]bool{}
+	for _, entry := range o.sets {
+		if name := stringField(entry, "name"); name != "" {
+			names[name] = true
+		}
+	}
+	for name := range o.unsets {
+		names[name] = true
+	}
+	list := make([]string, 0, len(names))
+	for name := range names {
+		list = append(list, name)
+	}
+	sort.Strings(list)
+	return "更新环境变量: " + strings.Join(list, ", ")
+}
+
+func (o envOverrides) apply(spec map[string]any) {
+	entries := make([]any, 0, len(o.sets)+8)
+	if existing, ok := spec["env"].([]any); ok {
+		for _, raw := range existing {
+			entry := mapOf(raw)
+			name := stringField(entry, "name")
+			if name != "" && o.unsets[name] {
+				continue
+			}
+			entries = append(entries, raw)
+		}
+	}
+	for _, set := range o.sets {
+		name := stringField(set, "name")
+		replaced := false
+		for i, raw := range entries {
+			if stringField(mapOf(raw), "name") == name {
+				entries[i] = set
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			entries = append(entries, set)
+		}
+	}
+	spec["env"] = entries
+}
+
+func parseEnvOverrides(setFlags, unsetFlags []string) (envOverrides, error) {
+	o := envOverrides{unsets: map[string]bool{}}
+	for _, raw := range unsetFlags {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			return o, fmt.Errorf("--unset-env 需要非空变量名")
+		}
+		o.unsets[name] = true
+	}
+	index := map[string]int{}
+	for _, raw := range setFlags {
+		eq := strings.Index(raw, "=")
+		if eq <= 0 {
+			return o, fmt.Errorf("--set-env 格式应为 KEY=VALUE、KEY=@secret/NAME/KEY 或 KEY=@configmap/NAME/KEY")
+		}
+		name := strings.TrimSpace(raw[:eq])
+		if name == "" {
+			return o, fmt.Errorf("--set-env 的变量名不能为空")
+		}
+		if o.unsets[name] {
+			return o, fmt.Errorf("变量 %s 不能同时出现在 --set-env 与 --unset-env 中", name)
+		}
+		value := raw[eq+1:]
+		entry := map[string]any{"name": name}
+		switch {
+		case strings.HasPrefix(value, "@secret/"):
+			ref, err := parseEnvRef(value, "@secret/")
+			if err != nil {
+				return o, err
+			}
+			entry["secret_ref"] = map[string]any{"name": ref[0], "key": ref[1]}
+		case strings.HasPrefix(value, "@configmap/"):
+			ref, err := parseEnvRef(value, "@configmap/")
+			if err != nil {
+				return o, err
+			}
+			entry["config_map_ref"] = map[string]any{"name": ref[0], "key": ref[1]}
+		default:
+			entry["value"] = value
+		}
+		if idx, ok := index[name]; ok {
+			o.sets[idx] = entry
+			continue
+		}
+		index[name] = len(o.sets)
+		o.sets = append(o.sets, entry)
+	}
+	return o, nil
+}
+
+func parseEnvRef(raw, prefix string) ([2]string, error) {
+	var zero [2]string
+	rest := strings.TrimPrefix(raw, prefix)
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+		return zero, fmt.Errorf("--set-env 引用格式应为 %sNAME/KEY", prefix)
+	}
+	return [2]string{strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])}, nil
+}
+
 func mapOf(v any) map[string]any {
 	m, _ := v.(map[string]any)
 	if m == nil {
@@ -229,6 +347,43 @@ func entityOf(v any, key string) map[string]any {
 func itemsOf(v any) []any {
 	items, _ := mapOf(v)["items"].([]any)
 	return items
+}
+
+func anyItems(v any) []any {
+	items, _ := v.([]any)
+	return items
+}
+
+// resolveLatestBuildID 在未显式传 --build 时解析默认构建：
+// 传了 --artifact 就反查所属构建，否则使用最近一次成功构建。
+func (a *App) resolveLatestBuildID(ctx context.Context, base, artifactID string) (string, *CodedError) {
+	if artifactID != "" {
+		data, _, ce := a.doJSON(ctx, http.MethodGet, base+"/images", nil, nil, "")
+		if ce != nil {
+			return "", ce
+		}
+		for _, raw := range itemsOf(data) {
+			item := mapOf(raw)
+			if stringField(item, "id") != artifactID {
+				continue
+			}
+			if bid := stringField(item, "build_id"); bid != "" {
+				return bid, nil
+			}
+		}
+		return "", &CodedError{ExitCode: 2, Code: "BUILD_NOT_FOUND", Message: "未找到 artifact " + artifactID + " 对应的构建，请显式传 --build"}
+	}
+	data, _, ce := a.doJSON(ctx, http.MethodGet, base+"/builds", url.Values{"status": {"SUCCEEDED"}, "limit": {"1"}}, nil, "")
+	if ce != nil {
+		return "", ce
+	}
+	items := itemsOf(data)
+	if len(items) > 0 {
+		if bid := stringField(mapOf(items[0]), "id"); bid != "" {
+			return bid, nil
+		}
+	}
+	return "", &CodedError{ExitCode: 2, Code: "BUILD_NOT_FOUND", Message: "未找到成功构建，请先执行 fast-cicd build trigger 或显式传 --build"}
 }
 
 func stringField(m map[string]any, keys ...string) string {
@@ -630,7 +785,7 @@ func runBuildCancel(a *App, _ *Flags, pos []string, idem func(bool) (string, err
 // ---- deploy ----
 
 func runDeployPlan(a *App, f *Flags, _ []string, idem func(bool) (string, error)) int {
-	usage := "fast-cicd deploy plan --project <project-id> --environment <env> --build <build-id> [--artifact <artifact-id>]"
+	usage := "fast-cicd deploy plan --project <project-id> --environment <env> [--build <build-id>]"
 	pid := f.String("project")
 	if ce := requireFlag(pid, "project", usage); ce != nil {
 		return a.failCoded(ce)
@@ -639,9 +794,9 @@ func runDeployPlan(a *App, f *Flags, _ []string, idem func(bool) (string, error)
 	if ce := requireFlag(env, "environment", usage); ce != nil {
 		return a.failCoded(ce)
 	}
-	buildID := f.String("build")
-	if ce := requireFlag(buildID, "build", usage); ce != nil {
-		return a.failCoded(ce)
+	envOverrides, oerr := parseEnvOverrides(f.Multi("set-env"), f.Multi("unset-env"))
+	if oerr != nil {
+		return a.failUsage(oerr.Error())
 	}
 	ctx, cancel := a.newCtx()
 	defer cancel()
@@ -649,12 +804,21 @@ func runDeployPlan(a *App, f *Flags, _ []string, idem func(bool) (string, error)
 	if ce != nil {
 		return a.failCoded(ce)
 	}
+	buildID := f.String("build")
+	artifactID := f.String("artifact")
+	if buildID == "" {
+		var resolveErr *CodedError
+		buildID, resolveErr = a.resolveLatestBuildID(ctx, base, artifactID)
+		if resolveErr != nil {
+			return a.failCoded(resolveErr)
+		}
+	}
 	genBody := map[string]any{
 		"build_id":    buildID,
 		"environment": env,
 	}
-	if v := f.String("artifact"); v != "" {
-		genBody["artifact_id"] = v
+	if artifactID != "" {
+		genBody["artifact_id"] = artifactID
 	}
 	if v := f.String("ingress-host"); v != "" {
 		genBody["ingress_host"] = v
@@ -680,34 +844,45 @@ func runDeployPlan(a *App, f *Flags, _ []string, idem func(bool) (string, error)
 	if specID == "" {
 		return a.emitTaskFailure("INVALID_RESPONSE", "生成 spec 响应缺少 spec id", nil, meta)
 	}
-	if specFile := f.String("spec-file"); specFile != "" {
-		raw, rerr := os.ReadFile(filepath.Clean(specFile))
-		if rerr != nil {
-			return a.failUsage("读取 --spec-file 失败: " + rerr.Error())
-		}
-		var patchObj map[string]any
-		if jerr := json.Unmarshal(raw, &patchObj); jerr != nil {
-			return a.failUsage("--spec-file 必须是合法 JSON 对象")
-		}
-		// --spec-file 允许只写要修改的字段（如 config_maps / secrets / env_from / env），
-		// 在刚生成的完整 AppSpec 上做合并补丁，避免覆盖新构建产物或丢失其他配置。
+	specFile := f.String("spec-file")
+	if specFile != "" || envOverrides.enabled() {
 		baseSpec := mapOf(mapOf(mapOf(genData)["spec"])["app_spec"])
-		patchSpec := patchObj
-		note := ""
-		if inner, ok := patchObj["app_spec"]; ok {
-			if m, ok := inner.(map[string]any); ok {
-				patchSpec = m
-			} else {
-				return a.failUsage("--spec-file 的 app_spec 必须是 JSON 对象")
-			}
-			if rawNote, ok := patchObj["note"]; ok {
-				note, _ = rawNote.(string)
-			}
-		}
 		if len(baseSpec) == 0 {
-			return a.emitTaskFailure("INVALID_RESPONSE", "生成 spec 响应缺少 app_spec，无法应用 --spec-file", nil, meta)
+			return a.emitTaskFailure("INVALID_RESPONSE", "生成 spec 响应缺少 app_spec，无法应用修改", nil, meta)
 		}
-		patchBody := map[string]any{"app_spec": mergeSpecPatch(baseSpec, patchSpec)}
+		merged := baseSpec
+		note := ""
+		if specFile != "" {
+			raw, rerr := os.ReadFile(filepath.Clean(specFile))
+			if rerr != nil {
+				return a.failUsage("读取 --spec-file 失败: " + rerr.Error())
+			}
+			var patchObj map[string]any
+			if jerr := json.Unmarshal(raw, &patchObj); jerr != nil {
+				return a.failUsage("--spec-file 必须是合法 JSON 对象")
+			}
+			// --spec-file 允许只写要修改的字段（如 config_maps / secrets / env_from / env），
+			// 在刚生成的完整 AppSpec 上做合并补丁，避免覆盖新构建产物或丢失其他配置。
+			patchSpec := patchObj
+			if inner, ok := patchObj["app_spec"]; ok {
+				if m, ok := inner.(map[string]any); ok {
+					patchSpec = m
+				} else {
+					return a.failUsage("--spec-file 的 app_spec 必须是 JSON 对象")
+				}
+				if rawNote, ok := patchObj["note"]; ok {
+					note, _ = rawNote.(string)
+				}
+			}
+			merged = mergeSpecPatch(baseSpec, patchSpec)
+		}
+		if envOverrides.enabled() {
+			envOverrides.apply(merged)
+			if note == "" {
+				note = envOverrides.note()
+			}
+		}
+		patchBody := map[string]any{"app_spec": merged}
 		if note != "" {
 			patchBody["note"] = note
 		}
@@ -733,6 +908,10 @@ func runDeployPlan(a *App, f *Flags, _ []string, idem func(bool) (string, error)
 	planHash := stringField(mapOf(mapOf(planData)["plan"]), "plan_hash")
 	return a.emitOK(planData, pmeta, func() {
 		fmt.Fprintf(a.stdout, "plan_hash: %s\n", planHash)
+		for _, raw := range anyItems(mapOf(planData)["plan_warnings"]) {
+			w := mapOf(raw)
+			fmt.Fprintf(a.stdout, "plan_warning: %s %s\n", stringField(w, "code"), stringField(w, "message"))
+		}
 		if manifest := stringField(mapOf(planData), "manifest"); manifest != "" {
 			fmt.Fprintln(a.stdout, manifest)
 		}

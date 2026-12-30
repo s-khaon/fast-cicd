@@ -23,6 +23,14 @@ type RenderOptions struct {
 
 const managedByLabel = "fast-cicd"
 
+// SelectorLabels 返回 Deployment/Service 的稳定 selector 标签集合。
+func SelectorLabels(appName string) map[string]string {
+	return map[string]string{
+		"app.kubernetes.io/name":     appName,
+		"app.kubernetes.io/instance": appName,
+	}
+}
+
 // Render 用固定模板渲染 Deployment / Service / Ingress。
 // 输出不包含时间戳、随机数或 map 遍历顺序，同一输入必定字节一致。
 func Render(spec AppSpec, opts RenderOptions) ([]byte, error) {
@@ -479,11 +487,8 @@ func buildDeployment(spec AppSpec, meta k8sMetadata, labels, annotations map[str
 		Kind:       "Deployment",
 		Metadata:   meta,
 		Spec: deploymentSpec{
-			Replicas: spec.Replicas,
-			Selector: k8sSelector{MatchLabels: map[string]string{
-				"app.kubernetes.io/name":     spec.App.Name,
-				"app.kubernetes.io/instance": spec.App.Name,
-			}},
+			Replicas:                spec.Replicas,
+			Selector:                k8sSelector{MatchLabels: SelectorLabels(spec.App.Name)},
 			Strategy:                strategy,
 			ProgressDeadlineSeconds: progressDeadline,
 			Template: k8sPodTemplate{
@@ -585,12 +590,9 @@ func buildService(spec AppSpec, meta k8sMetadata, labels map[string]string) k8sO
 		Kind:       "Service",
 		Metadata:   meta,
 		Spec: serviceSpec{
-			Type: "ClusterIP",
-			Selector: map[string]string{
-				"app.kubernetes.io/name":     spec.App.Name,
-				"app.kubernetes.io/instance": spec.App.Name,
-			},
-			Ports: svcPorts,
+			Type:     "ClusterIP",
+			Selector: SelectorLabels(spec.App.Name),
+			Ports:    svcPorts,
 		},
 	}
 }

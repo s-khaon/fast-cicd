@@ -230,11 +230,12 @@ func (s *Server) executeDeployment(ctx context.Context, deployment model.Deploym
 	}
 	appSpec, _ := appspec.ParseSpec(spec.AppSpecJSON)
 	preflightIn := deploy.PreflightInput{
-		Namespace: current.Namespace,
-		AppName:   current.AppName,
-		Replicas:  appSpec.Replicas,
-		Requests:  appSpec.Resources.Requests,
-		Limits:    appSpec.Resources.Limits,
+		Namespace:        current.Namespace,
+		AppName:          current.AppName,
+		Replicas:         appSpec.Replicas,
+		Requests:         appSpec.Resources.Requests,
+		Limits:           appSpec.Resources.Limits,
+		ExpectedSelector: appspec.SelectorLabels(appSpec.App.Name),
 	}
 	if appSpec.Ingress.Enabled && appSpec.Ingress.Host != "" {
 		preflightIn.Hosts = []string{appSpec.Ingress.Host}

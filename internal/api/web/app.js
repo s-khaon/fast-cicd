@@ -395,6 +395,7 @@ const ERROR_HELP = {
   ROLLOUT_TIMEOUT: { title: "Rollout 等待超时", what: "Deployment 在允许时间内没有完成可用副本更新。", steps: ["查看 Pod 状态与事件", "检查资源配额、调度与镜像拉取", "必要时回滚到上一 revision"] },
   NAMESPACE_NOT_FOUND: { title: "namespace 不存在", what: "target 指向的 namespace 在集群中不存在。", steps: ["kubectl create namespace <ns> 或修正 target 配置", "确认 namespace 与项目一致", "重新部署"] },
   HOST_CONFLICT: { title: "Ingress 域名冲突", what: "集群中已有其他 Ingress 使用相同 host/path。", steps: ["换一个唯一域名", "或先清理冲突的 Ingress", "重新生成 DeployPlan 后部署"] },
+  SELECTOR_IMMUTABLE: { title: "Deployment selector 不可变", what: "集群中已有同名 Deployment 的 selector 与 fast-cicd 渲染结果不一致，无法原地更新。", steps: ["首次接入旧项目时，确认可短暂中断后删除旧 Deployment", "重新生成 DeployPlan 再部署", "后续由 fast-cicd 管理的 Deployment 不会再触发"] },
   NO_PREVIOUS_REVISION: { title: "没有可回滚的 revision", what: "当前部署是首个 revision，或历史 revision 不可用。", steps: ["首个部署无法回滚，请修正后重新部署", "后续 revision 可在部署详情回滚"] },
   DEPLOY_INTERRUPTED: { title: "部署被中断", what: "控制面重启或心跳超时，部署被标记为失败。", steps: ["确认集群中当前工作负载状态", "在部署详情点「重试部署」重新生成计划", "持续出现请检查控制面稳定性"] },
   DEPLOY_IN_PROGRESS: { title: "已有进行中的部署", what: "同一应用同时只允许一个部署在执行。", steps: ["等待当前部署结束后重试", "在部署列表确认是否有卡住的任务", "不要重复点击确认部署"] },
@@ -4409,6 +4410,10 @@ function renderWizard() {
   const approvalNotice = wizard.step === 4 && pendingEnv && pendingEnv.approval_required
     ? notice("warn", `部署环境 <b>${esc(pendingEnv.name)}</b> 开启了审批保护：需要 <b>${esc(String(pendingEnv.approval_count || 1))}</b> 位不同审批人同意（发起人不能审批自己的请求）；点击部署后只提交审批，审批通过后才会部署。`)
     : "";
+  const planWarnings = Array.isArray(wizard.planWarnings) ? wizard.planWarnings : [];
+  const planWarningsNotice = planWarnings.length
+    ? notice("warn", `<b>预检提示</b>：apply 前需要先处理以下集群冲突<ul>${planWarnings.map((w) => `<li><code>${esc(w.code || "")}</code> ${esc(w.message || "")}</li>`).join("")}</ul>`)
+    : "";
 
   const footer = `<div class="wizard-footer">
       <span class="hint">步骤 ${wizard.step}/4 · ${esc(stepLabels[wizard.step - 1])}</span>
@@ -4426,6 +4431,7 @@ function renderWizard() {
     `)}
     ${wizard.error ? notice("err", esc(wizard.error)) : ""}
     ${approvalNotice}
+    ${planWarningsNotice}
     <div class="wizard-progress card">${steps}</div>
     <div class="wizard-body step-panel">${body}</div>
     ${footer}`;
@@ -6510,7 +6516,7 @@ function renderCliAccess() {
   const canRead = can("agent_token.read");
   const canManage = can("agent_token.manage");
   const serverUrl = location.origin;
-  const version = state.serverVersion || "0.1.65";
+  const version = state.serverVersion || "0.1.66";
   const installCommand = cliInstallCommand(serverUrl);
   const docsUrl = `${serverUrl}/cli.md`;
   const prompt = cliAgentPrompt(serverUrl);
@@ -9876,6 +9882,7 @@ async function autoDemoWizard() {
     const data = await api(`/specs/${wizard.specId}/confirm`, { method: "POST", body: {} });
     wizard.plan = { ...data.plan, manifest: data.manifest, diff: data.diff };
     wizard.planState = data.state;
+    wizard.planWarnings = data.plan_warnings || [];
     wizard.validation = { ...(wizard.validation || {}), status: "CONFIRMED" };
     wizard.step = 4;
     wizard.dirty = false;
@@ -9896,6 +9903,7 @@ async function saveWizardSpec(announce) {
   });
   wizard.raw = data.spec.app_spec;
   wizard.specId = data.spec.id;
+  wizard.planWarnings = [];
   wizard.validation = data.validation;
   wizard.evidence = data.evidence;
   wizard.dirty = false;
@@ -9947,6 +9955,7 @@ async function wizardConfirm(button) {
     const data = await api(`/specs/${wizard.specId}/confirm`, { method: "POST", body: {} });
     wizard.plan = { ...data.plan, manifest: data.manifest, diff: data.diff };
     wizard.planState = data.state;
+    wizard.planWarnings = data.plan_warnings || [];
     wizard.validation = { ...(wizard.validation || {}), status: "CONFIRMED" };
     wizard.dirty = false;
     wizard.step = 4;

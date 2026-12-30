@@ -39,10 +39,19 @@ QUEUED → DEPLOYING → SUCCEEDED
 | 引用的 PVC | AppSpec `volumes` 引用的 PVC 必须存在且 `Bound`；只 `get`，不创建/删除 | `PVC_NOT_FOUND` / `PVC_NOT_BOUND` |
 | ResourceQuota | 读取 namespace 内全部 ResourceQuota 的 `status.hard/used`，按 `replicas × (requests/limits)` 计算新增占用，并抵扣同名 Deployment 的旧占用 | `QUOTA_EXCEEDED` |
 | Ingress host 冲突 | 列出 namespace 内 Ingress，host 被其他 Ingress 占用即中止；同名 Ingress 视为自身更新 | `HOST_CONFLICT` |
+| Deployment selector 不可变 | 读取同名 Deployment；已存在且 `spec.selector.matchLabels` 与当前 AppSpec 生成的稳定 selector 不一致时中止 | `SELECTOR_IMMUTABLE` |
 | 镜像仓库可达 | 以项目 registry 凭证请求 `https://<registry>/v2/`（5s 超时） | `REGISTRY_UNREACHABLE` / `REGISTRY_AUTH` |
 | imagePullSecret | apply 前创建/更新 `fast-cicd-registry` | `IMAGE_PULL_SECRET_FAILED` |
 
 预检失败发生在 apply 之前，因此不会产生半部署（不会出现只更新了部分资源的中间状态）。
+
+## Plan 前置冲突提示
+
+`confirmSpec` 生成 DeployPlan 时会同时做只读检查，并在响应 `plan_warnings` 中返回不阻断 plan 的冲突提示（CLI `deploy plan` 打印为 `plan_warning: <code> <message>`，控制台部署向导同样展示）：
+
+- `HOST_CONFLICT`：namespace 内其他 Ingress 已占用目标 host；
+- `SELECTOR_IMMUTABLE`：同名 Deployment 已存在但 selector 与当前 AppSpec 不一致（Kubernetes 不允许原地修改，apply 预检也会以 `SELECTOR_IMMUTABLE` 中止，需要先删除旧 Deployment 再重建）；
+- `SERVICE_SELECTOR_MISMATCH`：同名 Service 已存在但 selector 未指向当前 AppSpec 的 Pod 标签，apply 后会被更新，但滚动期间可能出现短暂流量不匹配，建议确认或先删除旧 Service。
 
 ## 失败分类
 
@@ -51,6 +60,7 @@ QUEUED → DEPLOYING → SUCCEEDED
 | `PREFLIGHT_FAILED` | 预检内部错误（如读取 quota 失败） | 查看详情，检查 API Server 与权限 |
 | `QUOTA_EXCEEDED` | 配额不足 | 降低 replicas/资源或扩容配额 |
 | `HOST_CONFLICT` | Ingress host 被占用 | 修改 ingress.host 或清理冲突 Ingress |
+| `SELECTOR_IMMUTABLE` | 同名 Deployment selector 与当前 AppSpec 不一致 | 确认旧 Deployment 可删除后删除并由本次部署重建 |
 | `NAMESPACE_NOT_FOUND` | namespace 不存在/不可见 | 确认 target 的 namespace 与凭证 |
 | `RBAC_DENIED` | 缺少 verb | 按 `docs/security.md` 补齐 Role |
 | `REGISTRY_UNREACHABLE` / `REGISTRY_AUTH` | 仓库不可达/凭证错误 | 检查 Harbor 地址、网络与 robot 账号 |

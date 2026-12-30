@@ -804,12 +804,35 @@ func (s *Server) handleConfirmSpec(w http.ResponseWriter, r *http.Request) {
 	s.transition(r, spec.SpaceID, "deployment_spec", spec.ID, spec.Status, model.SpecConfirmed)
 	s.audit(r, &spec.SpaceID, "spec.confirm", "deploy_plan", savedPlan.PlanHash, "SUCCESS")
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"plan":     savedPlan,
-		"spec":     maskDeploymentSpec(updated),
-		"manifest": savedPlan.ManifestYAML,
-		"diff":     savedPlan.DiffYAML,
-		"state":    appspec.EvaluatePlan(s.now(), savedPlan.ExpiresAt, savedPlan.InvalidatedAt, savedPlan.UsedAt),
+		"plan":          savedPlan,
+		"spec":          maskDeploymentSpec(updated),
+		"manifest":      savedPlan.ManifestYAML,
+		"diff":          savedPlan.DiffYAML,
+		"state":         appspec.EvaluatePlan(s.now(), savedPlan.ExpiresAt, savedPlan.InvalidatedAt, savedPlan.UsedAt),
+		"plan_warnings": s.planWarnings(r.Context(), target, namespace, current),
 	})
+}
+
+// planWarnings 在生成 DeployPlan 时提前检查线上 host/selector 冲突，失败不影响 plan 生成。
+func (s *Server) planWarnings(ctx context.Context, target model.Target, namespace string, current appspec.AppSpec) []deploy.PlanWarning {
+	warnings := []deploy.PlanWarning{}
+	cluster, err := s.clusterForDeployment(ctx, target)
+	if err != nil {
+		return warnings
+	}
+	in := deploy.PreflightInput{
+		Namespace:        namespace,
+		AppName:          current.App.Name,
+		ExpectedSelector: appspec.SelectorLabels(current.App.Name),
+	}
+	if current.Ingress.Enabled && current.Ingress.Host != "" {
+		in.Hosts = []string{current.Ingress.Host}
+	}
+	out, err := cluster.PlanWarnings(ctx, in)
+	if err != nil || len(out) == 0 {
+		return warnings
+	}
+	return out
 }
 
 // planForSpec 基于 spec 重新渲染清单并生成 DeployPlan。

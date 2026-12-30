@@ -18,6 +18,7 @@ const (
 	ErrPreflight           = "PREFLIGHT_FAILED"
 	ErrQuotaExceeded       = "QUOTA_EXCEEDED"
 	ErrHostConflict        = "HOST_CONFLICT"
+	ErrSelectorImmutable   = "SELECTOR_IMMUTABLE"
 	ErrNamespaceNotFound   = "NAMESPACE_NOT_FOUND"
 	ErrRBACDenied          = "RBAC_DENIED"
 	ErrRegistryUnreachable = "REGISTRY_UNREACHABLE"
@@ -118,6 +119,14 @@ type PreflightInput struct {
 	ImageDigest     string
 	// PVCs 是 AppSpec 引用的已有 PVC；预检只读取，不创建也不修改。
 	PVCs []PVCClaim
+	// ExpectedSelector 是渲染后的 Deployment selector；与集群已有 Deployment 不一致时无法原地更新。
+	ExpectedSelector map[string]string
+}
+
+// PlanWarning 是 DeployPlan 阶段提前暴露的集群冲突提示。
+type PlanWarning struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 // PVCClaim 是预检需要确认已 Bound 的 PVC 引用。
@@ -217,6 +226,8 @@ type Event struct {
 // Cluster 是部署执行所需的集群能力，KubeCluster 为真实实现，FakeCluster 用于测试。
 type Cluster interface {
 	Preflight(ctx context.Context, in PreflightInput) (PreflightResult, error)
+	// PlanWarnings 只读检查目标 namespace 的 host/selector 冲突，供 DeployPlan 阶段提示。
+	PlanWarnings(ctx context.Context, in PreflightInput) ([]PlanWarning, error)
 	GetPVC(ctx context.Context, namespace, claimName string) (PVCStatus, error)
 	EnsureImagePullSecret(ctx context.Context, namespace, name string, auth RegistryAuth) error
 	Apply(ctx context.Context, namespace string, manifest []byte) error

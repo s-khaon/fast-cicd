@@ -227,7 +227,7 @@ Token 的操作审计复用现有 `/audit-events`，按 `actor_type=agent_token`
     "expires_at": "2027-03-01T00:00:00Z"
   },
   "server": {
-    "version": "v0.1.65",
+    "version": "v0.1.66",
     "api_version": "v1",
     "openapi": "/api/v1/openapi.yaml"
   }
@@ -360,7 +360,7 @@ Token 不允许写入命令行日志或 JSON 输出；CLI 必须把 `Authorizati
   "meta": {
     "request_id": "01J...",
     "server": "https://cicd.petpat.top",
-    "server_version": "v0.1.65"
+    "server_version": "v0.1.66"
   }
 }
 ```
@@ -447,7 +447,8 @@ fast-cicd build cancel <build-id> [--idempotency-key <key>] [--json]
 ```bash
 # 生成 spec、确认并生成 plan（无副作用；不创建部署）
 fast-cicd deploy plan --project <project-id> --environment <env> \
-  --build <build-id> --artifact <artifact-id> \
+  [--build <build-id>] [--artifact <artifact-id>] \
+  [--set-env KEY=VALUE]... [--unset-env KEY]... \
   [--ingress-host <host>] [--sync-cluster=false] \
   [--spec-file <appspec-patch.json>] [--json]
 
@@ -466,7 +467,10 @@ fast-cicd deploy promote --project <project-id> --to <env> \
 
 约定：
 
-- `deploy plan` 内部顺序调用 `generateSpec` →（可选 `patchSpec`）→ `confirmSpec`；任一失败非零退出。需要修改 AppSpec 时通过 `--spec-file` 传入局部补丁，或直接调用 REST `patchSpec`。
+- `deploy plan` 内部顺序调用 `generateSpec` →（可选 `patchSpec`）→ `confirmSpec`；任一失败非零退出。需要修改 AppSpec 时通过 `--spec-file` 传入局部补丁、用 `--set-env`/`--unset-env` 增量修改环境变量，或直接调用 REST `patchSpec`。
+- `--build` 可省略：传入 `--artifact` 时按该 artifact 反查 `build_id`，否则取项目最近一次 `SUCCEEDED` 构建；找不到返回 `BUILD_NOT_FOUND`（退出码 2）。构建状态非成功时不会自动选取。
+- `--set-env KEY=VALUE` 按环境变量 `name` 合并：保留未提及的 env 与 `env_from`/Secret 引用，同 KEY 重复 set 时后者生效；value 支持明文、`@secret/<name>/<key>`（写入 `secret_ref`）、`@configmap/<name>/<key>`（写入 `config_map_ref`）。`--unset-env KEY` 可重复；同一 KEY 同时出现在 set 与 unset 中会报参数错误。两者均在 `--spec-file` 合并结果之上应用，数组字段仍遵循 `--spec-file` 的整体替换语义。
+- `confirm` 响应新增 `plan_warnings` 数组（`{code, message}`），用于在真正 apply 前提示目标集群冲突：`HOST_CONFLICT`（Ingress host 被其他 Ingress 占用）、`SELECTOR_IMMUTABLE`（同名 Deployment 的 selector 与当前 AppSpec 不一致）、`SERVICE_SELECTOR_MISMATCH`（同名 Service 的 selector 不一致）。警告不阻止生成 plan，但 CLI 会输出 `plan_warning: <code> <message>`，建议修复后再执行 `deploy apply`；warnings 读取失败不影响 plan 生成。
 - `--spec-file` 支持完整 AppSpec 或 `{"app_spec": {...}, "note": "..."}` 包装，也支持只写要变更的字段：CLI 会将其与刚生成的完整 AppSpec 合并（对象递归合并、数组/标量整体替换、`null` 删除字段），因此不会覆盖新构建镜像，也无需复制整份 spec。例如只改为 ConfigMap/Secret 注入并清空明文 env：
 
 ```json
@@ -580,7 +584,7 @@ fast-cicd approval cancel <approval-id> --project <project-id> \
   "meta": {
     "request_id": "01J...",
     "server": "https://cicd.petpat.top",
-    "server_version": "v0.1.65"
+    "server_version": "v0.1.66"
   }
 }
 ```

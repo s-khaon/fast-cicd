@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -92,6 +93,9 @@ func (c *KubeCluster) Preflight(ctx context.Context, in PreflightInput) (Preflig
 	}
 	result.Quota = quota
 	if err := c.checkHostConflict(ctx, in); err != nil {
+		return result, err
+	}
+	if err := c.checkDeploymentSelector(ctx, in); err != nil {
 		return result, err
 	}
 	if in.Registry != nil && in.Registry.Registry != "" {
@@ -798,6 +802,97 @@ func (c *KubeCluster) checkHostConflict(ctx context.Context, in PreflightInput) 
 		}
 	}
 	return nil
+}
+
+// checkDeploymentSelector 检查已有 Deployment 的 selector 是否与平台渲染结果一致。
+// selector 不可变，旧项目首次接入时若不一致，必须在 apply 前删除旧 Deployment。
+func (c *KubeCluster) checkDeploymentSelector(ctx context.Context, in PreflightInput) error {
+	if len(in.ExpectedSelector) == 0 {
+		return nil
+	}
+	dep, err := c.cs.AppsV1().Deployments(in.Namespace).Get(ctx, in.AppName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if apierrors.IsForbidden(err) {
+			return NewError(ErrRBACDenied, "无权读取 Deployment "+in.AppName, "请在 target SA 的 Role 增加 deployments 的 get（只读）")
+		}
+		return NewError(ErrPreflight, "读取 Deployment "+in.AppName+" 失败")
+	}
+	if dep.Spec.Selector == nil || !maps.Equal(dep.Spec.Selector.MatchLabels, in.ExpectedSelector) {
+		return NewError(ErrSelectorImmutable, "现有 Deployment "+in.AppName+" 的 selector 与 fast-cicd 不一致，apply 前需删除旧 Deployment 后重建")
+	}
+	return nil
+}
+
+// PlanWarnings 只读检查集群中会导致 apply 失败或残留旧 selector 的冲突，供 DeployPlan 阶段提前提示。
+func (c *KubeCluster) PlanWarnings(ctx context.Context, in PreflightInput) ([]PlanWarning, error) {
+	warnings := []PlanWarning{}
+	if len(in.Hosts) > 0 {
+		ingresses, err := c.cs.NetworkingV1().Ingresses(in.Namespace).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			if apierrors.IsForbidden(err) {
+				return warnings, NewError(ErrRBACDenied, "无权读取 Ingress，无法检查 host 冲突")
+			}
+			return warnings, NewError(ErrPreflight, "读取 Ingress 失败")
+		}
+		hostSet := map[string]bool{}
+		for _, h := range in.Hosts {
+			hostSet[strings.ToLower(h)] = true
+		}
+		reported := map[string]bool{}
+		for _, ing := range ingresses.Items {
+			if ing.Name == in.AppName {
+				continue
+			}
+			for _, rule := range ing.Spec.Rules {
+				host := strings.ToLower(rule.Host)
+				if rule.Host == "" || !hostSet[host] || reported[host+"/"+ing.Name] {
+					continue
+				}
+				reported[host+"/"+ing.Name] = true
+				warnings = append(warnings, PlanWarning{
+					Code:    ErrHostConflict,
+					Message: "Ingress host " + rule.Host + " 已被 " + ing.Name + " 占用；apply 前需先删除旧 Ingress " + ing.Name,
+				})
+			}
+		}
+	}
+	if len(in.ExpectedSelector) > 0 {
+		dep, err := c.cs.AppsV1().Deployments(in.Namespace).Get(ctx, in.AppName, metav1.GetOptions{})
+		switch {
+		case err == nil:
+			if dep.Spec.Selector == nil || !maps.Equal(dep.Spec.Selector.MatchLabels, in.ExpectedSelector) {
+				warnings = append(warnings, PlanWarning{
+					Code:    ErrSelectorImmutable,
+					Message: "现有 Deployment " + in.AppName + " 的 selector 与 fast-cicd 不一致，apply 前需删除旧 Deployment 后重建",
+				})
+			}
+		case apierrors.IsNotFound(err):
+		case apierrors.IsForbidden(err):
+			return warnings, NewError(ErrRBACDenied, "无权读取 Deployment "+in.AppName, "请在 target SA 的 Role 增加 deployments 的 get（只读）")
+		default:
+			return warnings, NewError(ErrPreflight, "读取 Deployment "+in.AppName+" 失败")
+		}
+		if svc, serr := c.cs.CoreV1().Services(in.Namespace).Get(ctx, in.AppName, metav1.GetOptions{}); serr == nil {
+			if !maps.Equal(svc.Spec.Selector, in.ExpectedSelector) {
+				warnings = append(warnings, PlanWarning{
+					Code:    "SERVICE_SELECTOR_MISMATCH",
+					Message: "现有 Service " + in.AppName + " 的 selector 与 fast-cicd 不一致，建议在首次迁移时一并删除旧 Service 后重建",
+				})
+			}
+		} else if !apierrors.IsNotFound(serr) && !apierrors.IsForbidden(serr) {
+			return warnings, NewError(ErrPreflight, "读取 Service "+in.AppName+" 失败")
+		}
+	}
+	sort.SliceStable(warnings, func(i, j int) bool {
+		if warnings[i].Code != warnings[j].Code {
+			return warnings[i].Code < warnings[j].Code
+		}
+		return warnings[i].Message < warnings[j].Message
+	})
+	return warnings, nil
 }
 
 func aggregateUsage(in PreflightInput) map[string]resourceQuantity {

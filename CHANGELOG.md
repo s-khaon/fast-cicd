@@ -5,6 +5,15 @@
 
 ## [Unreleased]
 
+## [0.1.66] - 2026-12-30
+
+### Added
+
+- CLI `deploy plan` 新增 `--set-env KEY=VALUE` 与 `--unset-env KEY`，按环境变量 `name` 增量合并并兼容 `@secret/<name>/<key>`、`@configmap/<name>/<key>` 引用，修改单个 env 时不再提交完整数组。
+- `deploy plan` 的 `--build` 改为可选：未指定时按 `--artifact` 反查构建，或自动取项目最近一次成功构建。
+- `confirmSpec` 响应新增 `plan_warnings`，在 apply 前提示 `HOST_CONFLICT`、`SELECTOR_IMMUTABLE`、`SERVICE_SELECTOR_MISMATCH`；CLI 输出 `plan_warning` 行，控制台部署向导同步展示警告，错误帮助补充 selector 迁移说明。
+- 部署预检新增同名 Deployment selector 不可变检查（`SELECTOR_IMMUTABLE`），AppSpec 渲染统一复用 `appspec.SelectorLabels`。
+
 ## [0.1.65] - 2026-12-30
 
 ### Added

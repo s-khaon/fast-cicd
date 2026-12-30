@@ -952,3 +952,25 @@ func TestM3AutoDeploySkipReasonForNeedsInput(t *testing.T) {
 		t.Fatalf("skip reason = %q", reason)
 	}
 }
+
+func TestM3ConfirmSpecIncludesPlanWarnings(t *testing.T) {
+	st := newM2Store()
+	srv, token, spaceID, seeded, fake := newM3Server(t, st, map[string]string{
+		"Dockerfile": "FROM node:20\nEXPOSE 3000\n",
+	})
+	fake.PlanWarningsOut = []deploy.PlanWarning{{Code: deploy.ErrHostConflict, Message: "Ingress host 已被旧 Ingress 占用"}}
+	h := srv.Handler()
+	generated := generateSpec(t, h, token, spaceID, seeded.project.ID, map[string]any{})
+	rec := doRequest(t, h, http.MethodPost, "/api/v1/specs/"+generated.Spec.ID.String()+"/confirm", map[string]any{}, token)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("confirm = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	warnings, _ := body["plan_warnings"].([]any)
+	if len(warnings) != 1 || warnings[0].(map[string]any)["code"] != deploy.ErrHostConflict {
+		t.Fatalf("plan_warnings = %#v", body["plan_warnings"])
+	}
+}

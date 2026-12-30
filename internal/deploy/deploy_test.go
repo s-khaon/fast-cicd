@@ -110,6 +110,100 @@ func TestCheckHostConflict(t *testing.T) {
 	}
 }
 
+func TestCheckDeploymentSelector(t *testing.T) {
+	ctx := context.Background()
+	expected := map[string]string{
+		"app.kubernetes.io/name":     "web",
+		"app.kubernetes.io/instance": "web",
+	}
+	legacy := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "app-a"},
+		Spec: appsv1.DeploymentSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "img:1"}}},
+			},
+		},
+	}
+	cluster := &KubeCluster{cs: fake.NewSimpleClientset(legacy)}
+	in := PreflightInput{Namespace: "app-a", AppName: "web", ExpectedSelector: expected}
+	if err := cluster.checkDeploymentSelector(ctx, in); err == nil || AsError(err).Code != ErrSelectorImmutable {
+		t.Fatalf("legacy selector should fail with SELECTOR_IMMUTABLE: %v", err)
+	}
+	managed := legacy.DeepCopy()
+	managed.Name = "web2"
+	managed.Spec.Selector.MatchLabels = expected
+	cluster = &KubeCluster{cs: fake.NewSimpleClientset(managed)}
+	if err := cluster.checkDeploymentSelector(ctx, PreflightInput{Namespace: "app-a", AppName: "web2", ExpectedSelector: expected}); err != nil {
+		t.Fatalf("managed selector should pass: %v", err)
+	}
+	if err := cluster.checkDeploymentSelector(ctx, PreflightInput{Namespace: "app-a", AppName: "missing", ExpectedSelector: expected}); err != nil {
+		t.Fatalf("missing deployment should pass: %v", err)
+	}
+}
+
+func TestPlanWarnings(t *testing.T) {
+	pathType := networkingv1.PathTypePrefix
+	ing := &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{Name: "legacy-ing", Namespace: "app-a"},
+		Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{
+			Host: "mini.petpat.top",
+			IngressRuleValue: networkingv1.IngressRuleValue{HTTP: &networkingv1.HTTPIngressRuleValue{
+				Paths: []networkingv1.HTTPIngressPath{{Path: "/", PathType: &pathType}},
+			}},
+		}}},
+	}
+	legacyDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "app-a"},
+		Spec: appsv1.DeploymentSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "img:1"}}},
+			},
+		},
+	}
+	legacySvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "app-a"},
+		Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "web"}},
+	}
+	cluster := &KubeCluster{cs: fake.NewSimpleClientset(ing, legacyDep, legacySvc)}
+	expected := map[string]string{
+		"app.kubernetes.io/name":     "web",
+		"app.kubernetes.io/instance": "web",
+	}
+	warnings, err := cluster.PlanWarnings(context.Background(), PreflightInput{
+		Namespace: "app-a", AppName: "web", Hosts: []string{"mini.petpat.top"}, ExpectedSelector: expected,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	codes := map[string]bool{}
+	for _, w := range warnings {
+		codes[w.Code] = true
+	}
+	for _, want := range []string{ErrHostConflict, ErrSelectorImmutable, "SERVICE_SELECTOR_MISMATCH"} {
+		if !codes[want] {
+			t.Fatalf("missing warning %s in %+v", want, warnings)
+		}
+	}
+
+	cleanDep := legacyDep.DeepCopy()
+	cleanDep.Name = "clean"
+	cleanDep.Spec.Selector.MatchLabels = expected
+	cleanSvc := legacySvc.DeepCopy()
+	cleanSvc.Name = "clean"
+	cleanSvc.Spec.Selector = expected
+	cleanCluster := &KubeCluster{cs: fake.NewSimpleClientset(cleanDep, cleanSvc)}
+	warnings, err = cleanCluster.PlanWarnings(context.Background(), PreflightInput{
+		Namespace: "app-a", AppName: "clean", ExpectedSelector: expected,
+	})
+	if err != nil || len(warnings) != 0 {
+		t.Fatalf("clean cluster should have no warnings: warnings=%+v err=%v", warnings, err)
+	}
+}
+
 func TestInspectDeployment(t *testing.T) {
 	replicas := int32(2)
 	dep := &appsv1.Deployment{

@@ -16,6 +16,8 @@ type FakeCluster struct {
 	mu sync.Mutex
 
 	PreflightErr    error
+	PlanWarningsOut []PlanWarning
+	PlanWarningsErr error
 	EnsureSecretErr error
 	ApplyErr        error
 	Rollout         RolloutResult
@@ -87,6 +89,16 @@ func (f *FakeCluster) Preflight(_ context.Context, in PreflightInput) (Preflight
 		}
 	}
 	return PreflightResult{NamespaceExists: true}, nil
+}
+
+// PlanWarnings 返回预设的 plan 阶段冲突提示。
+func (f *FakeCluster) PlanWarnings(_ context.Context, _ PreflightInput) ([]PlanWarning, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.PlanWarningsErr != nil {
+		return nil, f.PlanWarningsErr
+	}
+	return append([]PlanWarning(nil), f.PlanWarningsOut...), nil
 }
 
 // GetPVC 返回内存中的 PVC 状态；不存在或未 Bound 时返回稳定错误码。

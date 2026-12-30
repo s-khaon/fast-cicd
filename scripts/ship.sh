@@ -78,7 +78,7 @@ usage() {
   cat <<'EOF'
 用法: bash scripts/ship.sh [选项]
 
-使用部署在 K3s 的 fast-cicd 服务构建自身镜像并发布当前 VERSION（例如 0.1.65 -> tag v0.1.65）：
+使用部署在 K3s 的 fast-cicd 服务构建自身镜像并发布当前 VERSION（例如 0.1.66 -> tag v0.1.66）：
   release-check -> 平台 Build API 触发自身多 Dockerfile 构建 -> 校验 artifact
   -> Runner 排空并等待活跃构建结束 -> Helm 原子升级 -> 健康校验 -> 推送 tag
 
