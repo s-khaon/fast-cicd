@@ -17,7 +17,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -o /out/fast-cicd ./cmd/fast-cicd
 
 # 运行阶段使用 Docker Hub 的 alpine（可走 registry mirror），避免 gcr.io 在受限网络下无法拉取。
-FROM docker.io/library/alpine:3.21
+FROM docker.io/library/alpine:3.25
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/fast-cicd /fast-cicd
 USER 65532:65532
